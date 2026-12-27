@@ -1,4 +1,4 @@
-pub(crate) mod review;
+pub mod review;
 #[cfg(test)]
 mod live;
 
@@ -12,7 +12,6 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tauri::{ipc::Channel, AppHandle, Runtime, State};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::time::Instant;
@@ -20,20 +19,22 @@ use uuid::Uuid;
 
 use crate::change_request;
 use crate::error::AppError;
+use crate::git::ops::Backend;
 use crate::git::clone_task::{Phase as ClonePhase, Progress as CloneProgress, Task as CloneTask};
 use crate::remote_ssh::{self, AgentArtifact, AgentProbe, RemoteSsh};
 use crate::remote_worktree_transport::{AgentTransport, ScopedChild};
 use crate::state::{AppStore, SshTarget};
 use crate::terminal::TerminalActivity;
+use crate::Channel;
 
 const FLAG: &str = "--twiglane-remote-v1";
 /// v2 差异一页的解析行数：分页只切远端行窗口，前端看到的仍是拼接后的完整 unified 文本。
 const V2_DIFF_PAGE_LINES: u64 = 2000;
 
 type Result<T> = std::result::Result<T, AppError>;
-type Managed<'a> = State<'a, Arc<RemoteWorktrees>>;
+type Managed<'a> = &'a Arc<RemoteWorktrees>;
 
-pub(crate) struct RemoteWorktrees {
+pub struct RemoteWorktrees {
     data: PathBuf,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     /// 打开仓库前的目录浏览会话：只有传输与 hello，没有仓库会话，也不承载任何写入。
@@ -52,7 +53,7 @@ struct TerminalRecord {
 }
 
 impl RemoteWorktrees {
-    pub(crate) fn new(data: PathBuf) -> Self {
+    pub fn new(data: PathBuf) -> Self {
         Self {
             data,
             sessions: Mutex::default(),
@@ -105,13 +106,13 @@ impl RemoteWorktrees {
         }).collect()
     }
 
-    pub(crate) fn active_terminals(&self) -> Vec<TerminalActivity> {
+    pub fn active_terminals(&self) -> Vec<TerminalActivity> {
         self.terminal_targets().iter().map(|(connection, id, session)| {
             terminal_activity(connection, id, session)
         }).collect()
     }
 
-    pub(crate) async fn terminate_terminals(&self) -> Result<Vec<TerminalActivity>> {
+    pub async fn terminate_terminals(&self) -> Result<Vec<TerminalActivity>> {
         let mut terminated = Vec::new();
         let mut first_error = None;
         for (connection, id, session) in self.terminal_targets() {
@@ -994,7 +995,7 @@ fn publish(
     sent: Option<u64>,
     total: Option<u64>,
 ) {
-    let _ = channel.send(Progress {
+    channel.send(Progress {
         phase,
         sent_bytes: sent,
         total_bytes: total,
@@ -1312,7 +1313,7 @@ async fn plan_v2(
         .ok_or_else(|| remote_error("target_unavailable"))?;
     check_target(&target, &request.target_revision)?;
     if source.is_some() {
-        let _ = progress.send(Progress {
+        progress.send(Progress {
             phase: "connecting",
             host_name: Some(target.name.clone()),
             sent_bytes: None,
@@ -1922,8 +1923,7 @@ fn native_targets(store: &AppStore) -> Vec<Target> {
     store.remote_ssh_targets().iter().map(Target::native).collect()
 }
 
-#[tauri::command]
-pub async fn remote_worktree_targets(backend: State<'_, Arc<crate::git::ops::Backend>>) -> Result<Vec<Target>> {
+pub async fn remote_worktree_targets(backend: &Arc<Backend>) -> Result<Vec<Target>> {
     let mut native = native_targets(&backend.store);
     let cli_targets = match connector().await {
         Ok(helper) => list(&helper).await,
@@ -1937,13 +1937,12 @@ pub async fn remote_worktree_targets(backend: State<'_, Arc<crate::git::ops::Bac
     Ok(native)
 }
 
-#[tauri::command]
 pub async fn remote_worktree_open(
     state: Managed<'_>,
     // 本机 v2 组件要经自有主机簿与自有 SSH 规则拉起，因此这条命令拿得到这两份状态；
     // 前端契约不变（State 参数由 Tauri 注入，不进入 invoke 参数）。
-    backend: State<'_, Arc<crate::git::ops::Backend>>,
-    ssh: State<'_, Arc<RemoteSsh>>,
+    backend: &Arc<Backend>,
+    ssh: &Arc<RemoteSsh>,
     request: OpenRequest,
     on_progress: Channel<Progress>,
 ) -> Result<Value> {
@@ -1985,8 +1984,8 @@ pub async fn remote_worktree_open(
             return Err(AppError::new("remote_busy", "其他远端连接仍在进行。"));
         }
         // 状态句柄不能跨线程：先把 Arc 复制进任务，再在任务里借出。
-        let backend = Arc::clone(backend.inner());
-        let ssh = Arc::clone(ssh.inner());
+        let backend = Arc::clone(backend);
+        let ssh = Arc::clone(ssh);
         let journal_base = state.data.clone();
         let join = tokio::spawn(async move {
             let access = V2Access::new(&backend.store, &ssh);
@@ -2084,7 +2083,6 @@ pub async fn remote_worktree_open(
     }))
 }
 
-#[tauri::command]
 pub fn remote_worktree_cancel_open(state: Managed<'_>, request_id: String) {
     if let Some(task) = CloneTask::get(&format!("remote:{request_id}")) {
         // 在连接阶段点击取消、但已切换到克隆执行阶段时不能丢弃原回执。
@@ -2094,16 +2092,6 @@ pub fn remote_worktree_cancel_open(state: Managed<'_>, request_id: String) {
     if let Some(abort) = state.openings.lock().unwrap().remove(&request_id) {
         abort.abort();
     }
-}
-
-#[tauri::command(rename_all = "camelCase")]
-pub(crate) fn clone_task_progress(task_id: String) -> Option<CloneProgress> {
-    CloneTask::get(&task_id).map(|task| task.snapshot())
-}
-
-#[tauri::command(rename_all = "camelCase")]
-pub(crate) fn cancel_clone_task(task_id: String) -> bool {
-    CloneTask::get(&task_id).is_some_and(|task| task.request_cancel())
 }
 
 /// 一台主机上的目录浏览会话：持有传输与私有会话目录，关闭选择器即关闭。
@@ -2182,7 +2170,7 @@ async fn browse_establish(
     access: &V2Access<'_>,
 ) -> Result<Establish> {
     let open = request.as_open();
-    let progress = Channel::new(|_| Ok(()));
+    let progress = Channel::new(|_| ());
     let plan = plan_v2(explicit_helper, access, &open, None, &progress).await?;
     establish(&plan, &open, confirm, &progress, access).await
 }
@@ -2333,11 +2321,10 @@ impl RemoteWorktrees {
 /// 为目录浏览建立 SSH 传输并握手，不打开任何仓库。需要首次安装组件时返回
 /// `install_required`，确认后带 `confirmationId` 再调用一次（与打开仓库同一套确认）。
 /// 进行中的建连可以用 `remote_worktree_cancel_open(requestId)` 取消。
-#[tauri::command]
 pub async fn remote_ssh_browse_open(
     state: Managed<'_>,
-    backend: State<'_, Arc<crate::git::ops::Backend>>,
-    ssh: State<'_, Arc<RemoteSsh>>,
+    backend: &Arc<Backend>,
+    ssh: &Arc<RemoteSsh>,
     request: BrowseOpenRequest,
 ) -> Result<Value> {
     if !uuid(&request.request_id) {
@@ -2358,8 +2345,8 @@ pub async fn remote_ssh_browse_open(
         if full {
             return Err(browse_busy());
         }
-        let backend = Arc::clone(backend.inner());
-        let ssh = Arc::clone(ssh.inner());
+        let backend = Arc::clone(backend);
+        let ssh = Arc::clone(ssh);
         let join = tokio::spawn(async move {
             let access = V2Access::new(&backend.store, &ssh);
             browse_establish(None, &request, confirm, &access).await
@@ -2382,7 +2369,6 @@ pub async fn remote_ssh_browse_open(
 }
 
 /// 列出浏览会话里的一个远端目录；`path` 缺省时列远端用户的主目录。只读。
-#[tauri::command]
 pub async fn remote_ssh_browse_list(
     state: Managed<'_>,
     browse_id: String,
@@ -2414,7 +2400,6 @@ fn check_listing(listed: &Value, requested: Option<&str>) -> Result<()> {
 }
 
 /// 关闭浏览会话并结束其传输；已关闭的会话再关一次也是成功。
-#[tauri::command]
 pub async fn remote_ssh_browse_close(state: Managed<'_>, browse_id: String) -> Result<()> {
     state.browse_close(&browse_id).await;
     Ok(())
@@ -2496,11 +2481,10 @@ async fn reconnect_session(
 
 /// 断线后原地重建同一会话的传输：会话 ID 不变，旧传输关闭，旧终端记录作废。
 /// 返回与打开相同形状的摘要，并带回持久的 `pendingWrite`，由前端先核对再恢复写入。
-#[tauri::command]
 pub async fn remote_worktree_reconnect(
     state: Managed<'_>,
-    backend: State<'_, Arc<crate::git::ops::Backend>>,
-    ssh: State<'_, Arc<RemoteSsh>>,
+    backend: &Arc<Backend>,
+    ssh: &Arc<RemoteSsh>,
     session_id: String,
     on_progress: Channel<Progress>,
 ) -> Result<Value> {
@@ -2518,8 +2502,8 @@ pub async fn remote_worktree_reconnect(
         if openings.contains_key(&key) {
             return Err(AppError::new("remote_busy", "这个远端仓库正在重连。"));
         }
-        let backend = Arc::clone(backend.inner());
-        let ssh = Arc::clone(ssh.inner());
+        let backend = Arc::clone(backend);
+        let ssh = Arc::clone(ssh);
         let previous = Arc::clone(&old);
         let progress = on_progress.clone();
         let join = tokio::spawn(async move {
@@ -2580,14 +2564,12 @@ pub async fn remote_worktree_reconnect(
 }
 
 /// 取消尚在进行的重连：只终止重连任务，旧会话保持断线只读。
-#[tauri::command]
 pub fn remote_worktree_cancel_reconnect(state: Managed<'_>, session_id: String) {
     if let Some(abort) = state.openings.lock().unwrap().remove(&format!("reconnect:{session_id}")) {
         abort.abort();
     }
 }
 
-#[tauri::command]
 pub async fn remote_worktree_close(state: Managed<'_>, session_id: String) -> Result<()> {
     let session = state.sessions.lock().unwrap().remove(&session_id);
     state.terminals.lock().unwrap().retain(|(connection, _), _| connection != &session_id);
@@ -2597,12 +2579,10 @@ pub async fn remote_worktree_close(state: Managed<'_>, session_id: String) -> Re
     Ok(())
 }
 
-#[tauri::command]
 pub async fn remote_worktree_status(state: Managed<'_>, session_id: String) -> Result<Value> {
     state.session(&session_id)?.status().await
 }
 
-#[tauri::command]
 pub async fn remote_worktree_events(state: Managed<'_>, session_id: String) -> Result<Value> {
     let session = state.session(&session_id)?;
     let (mut events, overflow, disconnected) = session.agent.next_events().await;
@@ -2626,7 +2606,6 @@ pub async fn remote_worktree_events(state: Managed<'_>, session_id: String) -> R
     Ok(json!({"events": events, "overflow": overflow, "disconnected": disconnected}))
 }
 
-#[tauri::command]
 pub async fn remote_worktree_cancel_reads(state: Managed<'_>, session_id: String, request_id: Option<u64>) -> Result<()> {
     state.session(&session_id)?.agent.cancel_reads(request_id).await;
     Ok(())
@@ -2783,9 +2762,8 @@ async fn diff_v2(session: &Session, request: &DiffRequest) -> Result<Value> {
     Ok(page)
 }
 
-#[tauri::command]
 pub async fn remote_worktree_diff(state: Managed<'_>, request: DiffRequest) -> Result<Value> {
-    diff_call(&state, request).await
+    diff_call(state, request).await
 }
 
 /* ------------------------------------------------------------------ *
@@ -3068,12 +3046,12 @@ fn optional_unsupported(op: &str, response: Result<Value>) -> Result<Value> {
 /// R6：桌面端为远端仓库导出完整变更日志时的分块来源：逐块调用 agent 的只读 `changelogChunk`，
 /// 由 `git::changelog::export_from_chunks` 在本机流式写出。旧组件没有这项能力时按
 /// `remote_unsupported` 提示升级。
-pub(crate) struct RemoteChangelogSource {
+pub struct RemoteChangelogSource {
     session: Arc<Session>,
 }
 
 /// 按会话取分块来源；审查会话同样核对绑定，与桥接调用一致。
-pub(crate) fn changelog_source(state: &RemoteWorktrees, session_id: &str) -> Result<RemoteChangelogSource> {
+pub fn changelog_source(state: &RemoteWorktrees, session_id: &str) -> Result<RemoteChangelogSource> {
     let session = state.session(session_id)?;
     if let Some(id) = &session.review_id {
         state.reviews.lock().unwrap().check_bound(id, session_id, &session)?;
@@ -3288,10 +3266,9 @@ async fn bridge_call(state: &RemoteWorktrees, request: CallRequest) -> Result<Va
     finish_write(state, &session, &journal, &pending, response, false, None).await
 }
 
-#[tauri::command]
 pub async fn remote_worktree_call(
     state: Managed<'_>,
-    backend: State<'_, Arc<crate::git::ops::Backend>>,
+    backend: &Arc<Backend>,
     mut request: CallRequest,
 ) -> Result<Value> {
     match request.op.as_str() {
@@ -3332,12 +3309,12 @@ pub async fn remote_worktree_call(
             let fields = request.fields.as_object_mut().ok_or_else(|| remote_error("remote_request"))?;
             let known = backend.store.workspace_locations(&session.project_host_id());
             fields.insert("known".into(), json!(known.into_iter().take(400).collect::<Vec<_>>()));
-            bridge_call(&state, request).await
+            bridge_call(state, request).await
         }
         "worktreeRemoveTarget" | "worktreeRemoveWithBranches" => {
             let target = state.session(&request.session_id)?.target.target_id.clone();
             let path = request.fields["target"].as_str().map(str::to_owned);
-            let result = bridge_call(&state, request).await?;
+            let result = bridge_call(state, request).await?;
             if result["state"] == "completed" {
                 if let Some(path) = path {
                     let _ = backend.store.forget_remote_recent(&target, &path);
@@ -3355,17 +3332,17 @@ pub async fn remote_worktree_call(
                 .and_then(|value| value.as_str().map(|s| s.trim().to_owned()))
                 .filter(|path| !path.is_empty());
             if let Some(target) = dest_path.as_deref() {
-                crate::validate_local_save_path(target)?;
+                crate::git::local_save::validate_local_save_path(target)?;
             }
-            let result = bridge_call(&state, request).await?;
+            let result = bridge_call(state, request).await?;
             if let Some(target) = dest_path {
                 let text = result["patch"]["patchText"]
                     .as_str()
                     .ok_or_else(protocol_mismatch)?
                     .as_bytes()
                     .to_vec();
-                tauri::async_runtime::spawn_blocking(move || {
-                    crate::write_bounded_local_file(
+                tokio::task::spawn_blocking(move || {
+                    crate::git::local_save::write_bounded_local_file(
                         &target,
                         &text,
                         crate::git::patch::MAX_PATCH_BYTES,
@@ -3377,7 +3354,7 @@ pub async fn remote_worktree_call(
             }
             Ok(result)
         }
-        _ => bridge_call(&state, request).await,
+        _ => bridge_call(state, request).await,
     }
 }
 
@@ -3454,14 +3431,13 @@ enum ChangeRequestCredential {
     Delete,
 }
 
-#[tauri::command]
-pub async fn remote_change_request<R: Runtime>(
-    app: AppHandle<R>,
-    backend: State<'_, Arc<crate::git::ops::Backend>>,
+pub async fn remote_change_request(
+    opener: impl change_request::WebOpener,
+    backend: &Arc<Backend>,
     state: Managed<'_>,
     request: RemoteChangeRequest,
 ) -> Result<Value> {
-    crate::git::ops::require_change_requests(backend.inner())?;
+    crate::git::ops::require_change_requests(backend)?;
     let session = state.session(&request.session_id)?;
     if let Some(id) = &session.review_id {
         state.reviews.lock().unwrap().check_bound(id, &request.session_id, &session)?;
@@ -3476,12 +3452,12 @@ pub async fn remote_change_request<R: Runtime>(
     let http = change_request::Http::default_app()?;
     match request.action {
         ChangeRequestAction::Prepare { remote, gitlab_instance_url } => {
-            let store = &backend.inner().store;
+            let store = &backend.store;
             let saved = |host: &str| store.gitlab_instance_for(host);
             let prepared = change_request::prepare_for_saved(
                 &git, remote.as_deref(), &http, gitlab_instance_url.as_deref(), &saved,
             ).await?;
-            crate::remember_gitlab_instance(backend.inner(), gitlab_instance_url.is_some(), &prepared);
+            change_request::remember_gitlab_instance(backend, gitlab_instance_url.is_some(), &prepared);
             Ok(json!(prepared))
         }
         ChangeRequestAction::OpenWeb { remote, expected, target_branch, title, body } => {
@@ -3494,7 +3470,7 @@ pub async fn remote_change_request<R: Runtime>(
             };
             let store = change_request::KeyringStore::new();
             let pending = change_request::web_for_with_store(&git, &input, &http, Some(&store), Some(&expected)).await?;
-            Ok(json!(change_request::complete_fallback(&crate::OpenerHandle(app), pending)?))
+            Ok(json!(change_request::complete_fallback(&opener, pending)?))
         }
         ChangeRequestAction::Create { remote, expected, target_branch, title, body } => {
             let input = change_request::CreateInput {
@@ -3509,7 +3485,7 @@ pub async fn remote_change_request<R: Runtime>(
             let outcome = match decision {
                 change_request::CreateDecision::Created(outcome) => outcome,
                 change_request::CreateDecision::Fallback(pending) => {
-                    change_request::complete_fallback(&crate::OpenerHandle(app), pending)?
+                    change_request::complete_fallback(&opener, pending)?
                 }
             };
             Ok(json!(outcome))
@@ -3536,14 +3512,12 @@ pub struct RemoteFileCopyRequest {
     reveal: bool,
 }
 
-#[tauri::command]
-pub async fn remote_worktree_file_copy<R: Runtime>(
-    app: AppHandle<R>,
+pub async fn remote_worktree_file_copy<E>(
     state: Managed<'_>,
     request: RemoteFileCopyRequest,
+    // 用系统程序打开副本，第二个参数为真时改为在文件管理器中显示。
+    open: impl FnOnce(&Path, bool) -> std::result::Result<(), E> + Send,
 ) -> Result<()> {
-    use tauri_plugin_opener::OpenerExt;
-
     let session = state.session(&request.session_id)?;
     if let Some(id) = &session.review_id {
         state.reviews.lock().unwrap().check_bound(id, &request.session_id, &session)?;
@@ -3611,12 +3585,7 @@ pub async fn remote_worktree_file_copy<R: Runtime>(
     {
         return Err(stale());
     }
-    let result = if request.reveal {
-        app.opener().reveal_item_in_dir(&path)
-    } else {
-        app.opener().open_path(path.to_string_lossy(), None::<&str>)
-    };
-    result.map_err(|_| AppError::new("open_failed", "系统无法打开远端文件的本机副本。"))?;
+    open(&path, request.reveal).map_err(|_| AppError::new("open_failed", "系统无法打开远端文件的本机副本。"))?;
     state.file_copies.lock().unwrap().push(folder);
     Ok(())
 }
@@ -4262,10 +4231,9 @@ async fn finish_write(
     Ok(completed)
 }
 
-#[tauri::command]
 pub async fn remote_worktree_write(
     state: Managed<'_>,
-    backend: State<'_, Arc<crate::git::ops::Backend>>,
+    backend: &Arc<Backend>,
     request: WriteRequest,
 ) -> Result<Value> {
     let session = state.session(&request.session_id)?;
@@ -4340,13 +4308,12 @@ pub async fn remote_worktree_write(
         save_pending(&journal, &pending)?;
     }
     let response = session.agent.rpc(request.op.name(), fields).await;
-    finish_write(&state, &session, &journal, &pending, response, false, Some(&backend.store)).await
+    finish_write(state, &session, &journal, &pending, response, false, Some(&backend.store)).await
 }
 
-#[tauri::command]
 pub async fn remote_worktree_recover(
     state: Managed<'_>,
-    backend: State<'_, Arc<crate::git::ops::Backend>>,
+    backend: &Arc<Backend>,
     session_id: String,
     operation_id: String,
 ) -> Result<Value> {
@@ -4358,7 +4325,7 @@ pub async fn remote_worktree_recover(
             .unwrap()
             .check_bound(id, &session_id, &session)?;
     }
-    recover_pending(&state, &session, &operation_id, Some(&backend.store)).await
+    recover_pending(state, &session, &operation_id, Some(&backend.store)).await
 }
 
 async fn recover_pending(
@@ -5544,7 +5511,7 @@ esac
             project_host_id: None,
             project_batch: false,
         };
-        let progress = Channel::new(|_| Ok(()));
+        let progress = Channel::new(|_| ());
         let absent = connect(Some(&helper), &request, None, None, &progress, &access).await.err().unwrap();
         assert_eq!(absent.code, "cliora_incompatible");
         write("version.json", json!({"protocol":1,"capabilities":["agentV2"]}));
@@ -5625,7 +5592,7 @@ esac
             default_path: None, enabled: true, shared_host_id: None, revision: 0,
         }).unwrap();
         let old = reconnect_target(Target::native(&host));
-        let progress = Channel::new(|_| Ok(()));
+        let progress = Channel::new(|_| ());
 
         // 总开关关闭：不可重试。
         let error = reconnect_session(&old, None, None, &progress, &access).await.err().unwrap();
@@ -5670,7 +5637,7 @@ esac
         ]);
         let access = V2Access { store: &store, ssh: &ssh, v2_dir: None };
         let old = reconnect_target(Target::native(&host));
-        let error = reconnect_session(&old, None, None, &Channel::new(|_| Ok(())), &access).await.err().unwrap();
+        let error = reconnect_session(&old, None, None, &Channel::new(|_| ()), &access).await.err().unwrap();
         assert_eq!(error.code, "ssh_host_key_untrusted");
         assert!(RECONNECT_FINAL_CODES.contains(&error.code.as_str()));
         old.agent.close().await;
@@ -5764,12 +5731,9 @@ esac
         };
         let phases = Arc::new(Mutex::new(Vec::<String>::new()));
         let recorded = Arc::clone(&phases);
-        let progress: Channel<Progress> = Channel::new(move |body| {
-            if let tauri::ipc::InvokeResponseBody::Json(text) = body {
-                let value: Value = serde_json::from_str(&text).unwrap();
-                recorded.lock().unwrap().push(value["phase"].as_str().unwrap().to_owned());
-            }
-            Ok(())
+        let progress: Channel<Progress> = Channel::new(move |progress| {
+            let value = serde_json::to_value(progress).unwrap();
+            recorded.lock().unwrap().push(value["phase"].as_str().unwrap().to_owned());
         });
         let Opened::Worktree(original, _) = connect(Some(&helper), &request, None, None, &progress, &access).await.unwrap() else {
             panic!("fixture opens the repository");
@@ -5913,7 +5877,7 @@ esac
         // 浏览的确认只对浏览有效：拿去打开仓库会被当成目标已变化。
         let offer = state.take_install(true, Some(&confirmation)).unwrap();
         let open = OpenRequest { path: "/repo".into(), allow_install: true, ..request.as_open() };
-        let error = connect(Some(&helper), &open, Some(offer.clone()), None, &Channel::new(|_| Ok(())), &access).await.err().unwrap();
+        let error = connect(Some(&helper), &open, Some(offer.clone()), None, &Channel::new(|_| ()), &access).await.err().unwrap();
         assert_eq!(error.code, "target_changed");
         assert!(state.take_install(true, Some(&confirmation)).is_none(), "一次确认只能取出一次");
         // 确认后的浏览请求走同一安装路径（本用例的连接器在 install-v2 上记下写入并失败）。
@@ -6414,7 +6378,7 @@ printf '{"installed":true,"agentSha256":"%s"}\n' "$5"
             digest_signature: "YXR0".into(),
         };
         let command = component_command(&helper, "install-v2", "host-a", &"a".repeat(64), &artifact).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), upload(command, &artifact, &Channel::new(|_| Ok(()))))
+        tokio::time::timeout(Duration::from_secs(5), upload(command, &artifact, &Channel::new(|_| ())))
             .await.expect("installer did not receive EOF").unwrap();
         assert_eq!(std::fs::read(dir.path().join("received")).unwrap(), artifact.bytes);
     }

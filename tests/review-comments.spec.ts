@@ -2,7 +2,7 @@
  * 任务审阅意见（R5 的准备侧）：添加、编辑、删除、预览与范围失效。
  *
  * 这里只验前端运行期状态：什么算一条意见、上限、范围变化后旧意见不再对应新行号。
- * 真实交接文件、权限、digest 与深链由 Rust 侧（src-tauri/src/cliora_feedback.rs）覆盖。
+ * 真实交接文件、权限、digest 与深链由 Rust 侧（src-tauri/crates/twiglane-integrations/src/cliora_feedback.rs）覆盖。
  */
 import { beforeEach, expect, it } from "vitest";
 import { runSteps, STEP_TIMEOUT } from "./helpers/steps";

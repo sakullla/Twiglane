@@ -11,11 +11,11 @@ use crate::model::{GitActivityEntry, GitActivityKind, GitActivitySource, GitActi
 use crate::redact::{redact_arg, redact_excerpt};
 
 /// 每个仓库最多保留的活动日志条数（内存环形缓冲，不落盘）。
-pub const MAX_ACTIVITY_ENTRIES_PER_REPO: usize = 200;
+pub(crate) const MAX_ACTIVITY_ENTRIES_PER_REPO: usize = 200;
 /// 单条活动日志 stdout / stderr 摘要字节上限（2 KiB）。
-pub const MAX_ACTIVITY_EXCERPT_BYTES: usize = 2 * 1024;
+pub(crate) const MAX_ACTIVITY_EXCERPT_BYTES: usize = 2 * 1024;
 /// 内存态活动日志最多同时保留的仓库数量；超出时按 LRU 淘汰最久未使用的仓库。
-pub const MAX_ACTIVITY_REPOS: usize = 24;
+pub(crate) const MAX_ACTIVITY_REPOS: usize = 24;
 
 #[derive(Default)]
 struct ActivityRepos {
@@ -97,11 +97,11 @@ impl ActivityLogStore {
         Self::with_source(GitActivitySource::Local)
     }
 
-    pub fn with_source(source: GitActivitySource) -> Self {
+    pub(crate) fn with_source(source: GitActivitySource) -> Self {
         Self::with_source_and_cap(source, MAX_ACTIVITY_REPOS)
     }
 
-    pub fn with_source_and_cap(source: GitActivitySource, max_repos: usize) -> Self {
+    pub(crate) fn with_source_and_cap(source: GitActivitySource, max_repos: usize) -> Self {
         Self {
             next_id: AtomicU64::new(1),
             source,
@@ -111,7 +111,7 @@ impl ActivityLogStore {
     }
 
     /// 记录一次 `ProcessRunner` / `run_process` 的执行结果。
-    pub fn record_outcome(
+    pub(crate) fn record_outcome(
         &self,
         repo_key: &str,
         kind: GitActivityKind,
@@ -190,7 +190,7 @@ impl ActivityLogStore {
 
     /// 记录一次流式或其他直接执行的仓库 Git 命令。
     #[allow(clippy::too_many_arguments)]
-    pub fn record_custom(
+    pub(crate) fn record_custom(
         &self,
         repo_key: &str,
         kind: GitActivityKind,
@@ -245,7 +245,7 @@ impl ActivityLogStore {
 
     /// 主动移除指定仓库的内存活动日志条目，释放其环形缓冲。若仓库原本存在则返回 `true`。
     #[allow(dead_code)]
-    pub fn prune_repo(&self, repo_key: &str) -> bool {
+    pub(crate) fn prune_repo(&self, repo_key: &str) -> bool {
         let mut repos = self
             .repos
             .lock()
@@ -255,7 +255,7 @@ impl ActivityLogStore {
 
     /// 当前内存中保留活动日志的仓库数。
     #[allow(dead_code)]
-    pub fn retained_repo_count(&self) -> usize {
+    pub(crate) fn retained_repo_count(&self) -> usize {
         self.repos
             .lock()
             .unwrap_or_else(|error| error.into_inner())

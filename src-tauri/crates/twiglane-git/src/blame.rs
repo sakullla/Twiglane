@@ -26,7 +26,7 @@ fn is_oid(text: &str) -> bool {
 }
 
 /// 同上，带只读选项：`-w`、`-M -C` 与仓库声明的忽略提交清单（只在文件存在时传入）。
-pub fn blame_command_with(
+pub(crate) fn blame_command_with(
     git: &Path,
     root: &Path,
     relative: &Path,
@@ -202,7 +202,7 @@ async fn run_blame(
 }
 
 /// 同上，并按现行号收集每一行的内容（去掉开头的制表符与行尾的 CR）。
-pub fn parse_blame_porcelain_with_text(bytes: &[u8], path: &str) -> (Vec<BlameCommit>, Vec<BlameRange>, u32, Vec<String>) {
+pub(crate) fn parse_blame_porcelain_with_text(bytes: &[u8], path: &str) -> (Vec<BlameCommit>, Vec<BlameRange>, u32, Vec<String>) {
     let text = String::from_utf8_lossy(bytes);
     let mut contents: Vec<String> = Vec::new();
     let mut commits: Vec<BlameCommit> = Vec::new();

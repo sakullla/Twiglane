@@ -1,11 +1,11 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-pub fn version_command(git: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn version_command(git: &Path) -> (PathBuf, Vec<OsString>) {
     (git.to_path_buf(), vec![OsString::from("--version")])
 }
 
-pub fn toplevel_command(git: &Path, path: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn toplevel_command(git: &Path, path: &Path) -> (PathBuf, Vec<OsString>) {
     (
         git.to_path_buf(),
         vec![
@@ -20,7 +20,7 @@ pub fn toplevel_command(git: &Path, path: &Path) -> (PathBuf, Vec<OsString>) {
     )
 }
 
-pub fn init_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn init_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     (
         git.to_path_buf(),
         vec![
@@ -39,7 +39,7 @@ pub fn init_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
 ///
 /// `--no-index`：这里只问"路径本身是否匹配排除规则"。Git 默认还会自己跳过索引里已有的路径，
 /// 但那个隐式行为不该成为"已跟踪文件不会被隐藏"的唯一依据；是否已跟踪由调用方按索引快照显式复核。
-pub fn ignore_check_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn ignore_check_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     (
         git.to_path_buf(),
         vec![
@@ -61,7 +61,7 @@ pub fn ignore_check_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>)
 /// 只读、不带 pathspec、不访问工作区：调用方按 repo_key + generation 缓存一份，
 /// 目录展开时只在内存里查表判断"这个直接子项是否已被跟踪"，
 /// 不会每展开一层就重跑一次全仓 Git 命令。
-pub fn index_paths_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn index_paths_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     (
         git.to_path_buf(),
         vec![
@@ -81,7 +81,7 @@ pub fn index_paths_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) 
 ///
 /// 只读：不写索引、不改忽略规则、不进入 .git 内部。目录范围交给 Git 的 pathspec 前缀判断，
 /// 而不是先枚举全仓再在内存里过滤，保证目录 scope 不会隐式扫描其他目录。
-pub fn list_paths_command(
+pub(crate) fn list_paths_command(
     git: &Path,
     root: &Path,
     directory: Option<&Path>,
@@ -107,7 +107,7 @@ pub fn list_paths_command(
 ///
 /// 与上面的枚举分开执行、由调用方合并去重：--ignored 只过滤 --others，
 /// 混在一条命令里会让「已跟踪且匹配忽略规则」的路径来源不清。
-pub fn list_ignored_paths_command(
+pub(crate) fn list_ignored_paths_command(
     git: &Path,
     root: &Path,
     directory: Option<&Path>,
@@ -153,7 +153,7 @@ pub fn status_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     )
 }
 
-pub fn file_diff_command(
+pub(crate) fn file_diff_command(
     git: &Path,
     root: &Path,
     paths: &[PathBuf],
@@ -176,7 +176,7 @@ pub fn file_diff_command(
 
 /// 与 `file_diff_command` 相同，但上下文行数与 Diff 算法可调：「查看完整文件」用一个很大的值让 Git 输出整份文件。
 #[allow(clippy::too_many_arguments)]
-pub fn file_diff_command_with_context(
+pub(crate) fn file_diff_command_with_context(
     git: &Path,
     root: &Path,
     paths: &[PathBuf],
@@ -195,7 +195,7 @@ pub fn file_diff_command_with_context(
 /// 任务净差异：起点提交直接对工作区，因此同时含后续提交、暂存与未暂存改动的结果。
 /// 参数与 `file_diff_command_with_context` 一致，只多一个起点提交。
 #[allow(clippy::too_many_arguments)]
-pub fn task_diff_command(
+pub(crate) fn task_diff_command(
     git: &Path,
     root: &Path,
     baseline: &str,
@@ -291,7 +291,7 @@ fn diff_command(
 /// 当前工作区也有该文件但路径未在索引中跟踪的场景（如删除后经工作区恢复或重建未跟踪文件）。
 #[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
-pub fn no_index_files_diff_command(
+pub(crate) fn no_index_files_diff_command(
     git: &Path,
     root: &Path,
     old_path: &Path,
@@ -324,7 +324,7 @@ pub fn no_index_files_diff_command(
 }
 
 #[allow(dead_code)]
-pub fn add_command(git: &Path, root: &Path, paths: &[PathBuf]) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn add_command(git: &Path, root: &Path, paths: &[PathBuf]) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.push(OsString::from("add"));
     args.push(OsString::from("--"));
@@ -335,7 +335,7 @@ pub fn add_command(git: &Path, root: &Path, paths: &[PathBuf]) -> (PathBuf, Vec<
 }
 
 /// 通过 stdin（NUL 分隔）传入路径的 `git add`，彻底避开 Windows 32KB 命令行长度上限。
-pub fn add_stdin_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn add_stdin_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("add"),
@@ -346,7 +346,7 @@ pub fn add_stdin_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
 }
 
 #[allow(dead_code)]
-pub fn restore_staged_command(
+pub(crate) fn restore_staged_command(
     git: &Path,
     root: &Path,
     paths: &[PathBuf],
@@ -365,7 +365,7 @@ pub fn restore_staged_command(
 }
 
 /// 通过 stdin（NUL 分隔）传入路径的 `git restore --staged --source=HEAD`。
-pub fn restore_staged_stdin_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn restore_staged_stdin_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("restore"),
@@ -378,7 +378,7 @@ pub fn restore_staged_stdin_command(git: &Path, root: &Path) -> (PathBuf, Vec<Os
 }
 
 #[allow(dead_code)]
-pub fn unstage_unborn_command(
+pub(crate) fn unstage_unborn_command(
     git: &Path,
     root: &Path,
     paths: &[PathBuf],
@@ -397,7 +397,7 @@ pub fn unstage_unborn_command(
 }
 
 /// 通过 stdin（NUL 分隔）传入路径的 unborn 分支取消暂存 `git rm --cached`。
-pub fn unstage_unborn_stdin_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn unstage_unborn_stdin_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("rm"),
@@ -409,7 +409,7 @@ pub fn unstage_unborn_stdin_command(git: &Path, root: &Path) -> (PathBuf, Vec<Os
     (git.to_path_buf(), args)
 }
 
-pub fn apply_cached_command(
+pub(crate) fn apply_cached_command(
     git: &Path,
     root: &Path,
     reverse: bool,
@@ -432,7 +432,7 @@ pub fn apply_cached_command(
 
 /// 在工作区直接应用或逆向应用补丁（不带 `--cached`，无 shell）。
 /// 用于未暂存已跟踪文件的按块/按行放弃修改。
-pub fn apply_worktree_command(
+pub(crate) fn apply_worktree_command(
     git: &Path,
     root: &Path,
     reverse: bool,
@@ -452,12 +452,12 @@ pub fn apply_worktree_command(
     (git.to_path_buf(), args)
 }
 
-pub fn commit_command(git: &Path, root: &Path, message: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn commit_command(git: &Path, root: &Path, message: &str) -> (PathBuf, Vec<OsString>) {
     commit_command_with_options(git, root, message, &crate::model::CommitOptions::default())
 }
 
 /// R4：带提交选项的 `git commit`（`--signoff`、`-S`/`--no-gpg-sign`、`--allow-empty`、`--no-verify`）。
-pub fn commit_command_with_options(
+pub(crate) fn commit_command_with_options(
     git: &Path,
     root: &Path,
     message: &str,
@@ -485,7 +485,7 @@ pub fn commit_command_with_options(
 
 /// 修订当前 HEAD。`only` 为 true 时用 `--only` 保持原提交树和当前索引不变。
 /// 说明从 stdin 以 `-F -` 传入，避免 Windows 单个 `-m` 实参接近命令行上限时无法启动。
-pub fn commit_amend_command(
+pub(crate) fn commit_amend_command(
     git: &Path,
     root: &Path,
     only: bool,
@@ -501,7 +501,7 @@ pub fn commit_amend_command(
 }
 
 /// 修订只读取 HEAD 与父提交，避免非法 UTF-8 的说明主题让整个记录无法解析。
-pub fn amend_head_record_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn amend_head_record_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("log"),
@@ -512,7 +512,7 @@ pub fn amend_head_record_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsStr
 }
 
 /// 当前 HEAD 的完整说明。`%B` 不做展示截断；调用方负责大小与 UTF-8 边界。
-pub fn head_message_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn head_message_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("log"),
@@ -523,7 +523,7 @@ pub fn head_message_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>)
 }
 
 /// 暂存区快照：完整 raw 差异字节用于确认令牌，不截断。
-pub fn cached_raw_diff_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn cached_raw_diff_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("diff"),
@@ -547,19 +547,19 @@ pub fn common_dir_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     (git.to_path_buf(), args)
 }
 
-pub fn head_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn head_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([OsString::from("rev-parse"), OsString::from("HEAD")]);
     (git.to_path_buf(), args)
 }
 
-pub fn identity_command(git: &Path, root: &Path, variable: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn identity_command(git: &Path, root: &Path, variable: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([OsString::from("var"), OsString::from(variable)]);
     (git.to_path_buf(), args)
 }
 
-pub fn ls_files_command(git: &Path, root: &Path, relative: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn ls_files_command(git: &Path, root: &Path, relative: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("ls-files"),
@@ -571,7 +571,7 @@ pub fn ls_files_command(git: &Path, root: &Path, relative: &Path) -> (PathBuf, V
 }
 
 /// 克隆；`recurse_submodules` 为真时同时初始化并检出子模块（`--recurse-submodules`）。
-pub fn clone_command_with(
+pub(crate) fn clone_command_with(
     git: &Path,
     url: &str,
     destination: &Path,
@@ -590,7 +590,7 @@ pub fn clone_command_with(
 }
 
 /// 只读：列出顶层子模块及其状态（`-` 未初始化、` ` 已检出、`+` 指针不同、`U` 冲突）。
-pub fn submodule_status_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn submodule_status_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([OsString::from("submodule"), OsString::from("status")]);
     (git.to_path_buf(), args)
@@ -598,14 +598,14 @@ pub fn submodule_status_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsStri
 
 /// 只读：索引里未合并的条目（`<mode> <oid> <stage>\t<path>\0`）。较旧的 Git 在子模块冲突时
 /// `submodule status` 不一定给出 `U`，用它确认哪些 gitlink 仍在冲突。
-pub fn unmerged_entries_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn unmerged_entries_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([OsString::from("ls-files"), OsString::from("--unmerged"), OsString::from("-z")]);
     (git.to_path_buf(), args)
 }
 
 /// 只读：子模块在超级仓库索引里记录的提交（与 `submodule status` 同格式）。
-pub fn submodule_status_cached_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn submodule_status_cached_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([OsString::from("submodule"), OsString::from("status"), OsString::from("--cached")]);
     (git.to_path_buf(), args)
@@ -613,7 +613,7 @@ pub fn submodule_status_cached_command(git: &Path, root: &Path) -> (PathBuf, Vec
 
 /// 只读：更新前核对子模块内是否有未提交修改。`--ignore-submodules=none` 让仓库里
 /// `submodule.<name>.ignore` 之类的配置不能把子模块内的修改藏起来。
-pub fn submodule_dirty_command(git: &Path, root: &Path, paths: &[PathBuf]) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn submodule_dirty_command(git: &Path, root: &Path, paths: &[PathBuf]) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("status"),
@@ -631,7 +631,7 @@ pub fn submodule_dirty_command(git: &Path, root: &Path, paths: &[PathBuf]) -> (P
 
 /// 初始化并更新所选子模块：`--checkout` 固定为检出超级仓库记录的提交，不按仓库配置
 /// 走 merge/rebase/自定义命令；`--recursive` 让嵌套子模块随之就位。
-pub fn submodule_update_command(git: &Path, root: &Path, paths: &[PathBuf]) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn submodule_update_command(git: &Path, root: &Path, paths: &[PathBuf]) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("submodule"),
@@ -648,7 +648,7 @@ pub fn submodule_update_command(git: &Path, root: &Path, paths: &[PathBuf]) -> (
 }
 
 /// 读取生效的凭据助手配置（全局与仓库级）。
-pub fn credential_helper_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn credential_helper_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("config"),
@@ -659,19 +659,19 @@ pub fn credential_helper_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsStr
 }
 
 /// 把标准输入里的一组凭据交给凭据助手保存。
-pub fn credential_approve_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn credential_approve_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([OsString::from("credential"), OsString::from("approve")]);
     (git.to_path_buf(), args)
 }
 
-pub fn remote_verbose_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn remote_verbose_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([OsString::from("remote"), OsString::from("-v")]);
     (git.to_path_buf(), args)
 }
 
-pub fn remote_add_command(
+pub(crate) fn remote_add_command(
     git: &Path,
     root: &Path,
     name: &str,
@@ -688,7 +688,7 @@ pub fn remote_add_command(
     (git.to_path_buf(), args)
 }
 
-pub fn remote_set_url_command(
+pub(crate) fn remote_set_url_command(
     git: &Path,
     root: &Path,
     name: &str,
@@ -706,28 +706,28 @@ pub fn remote_set_url_command(
 }
 
 /// 重命名远程：Git 同时改写 `remote.<old>.*`、远程跟踪引用与 `branch.<b>.remote`（上游随之更新）。
-pub fn remote_rename_command(git: &Path, root: &Path, old: &str, new: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn remote_rename_command(git: &Path, root: &Path, old: &str, new: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend(["remote", "rename", "--", old, new].map(OsString::from));
     (git.to_path_buf(), args)
 }
 
 /// 删除远程：Git 同时删除它的跟踪引用，并清掉以它为上游的分支配置。
-pub fn remote_remove_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn remote_remove_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend(["remote", "remove", "--", name].map(OsString::from));
     (git.to_path_buf(), args)
 }
 
 /// 设置推送地址（`remote.<name>.pushurl`），获取地址不变。
-pub fn remote_set_push_url_command(git: &Path, root: &Path, name: &str, url: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn remote_set_push_url_command(git: &Path, root: &Path, name: &str, url: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend(["remote", "set-url", "--push", "--", name, url].map(OsString::from));
     (git.to_path_buf(), args)
 }
 
 /// 清除推送地址：之后推送回到获取地址。没有配置时 Git 以 5 退出，调用方按「本来就没有」处理。
-pub fn remote_unset_push_url_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn remote_unset_push_url_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("config"),
@@ -738,13 +738,13 @@ pub fn remote_unset_push_url_command(git: &Path, root: &Path, name: &str) -> (Pa
 }
 
 /// 读取每个本地分支配置的上游远程：`branch.<b>.remote`，以 NUL 分隔，键与值之间是换行。
-pub fn branch_remotes_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn branch_remotes_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend(["config", "-z", "--get-regexp", r"^branch\..*\.remote$"].map(OsString::from));
     (git.to_path_buf(), args)
 }
 
-pub fn fetch_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn fetch_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("fetch"),
@@ -785,7 +785,7 @@ pub(crate) fn batch_fast_forward_command(
     (git.to_path_buf(), args)
 }
 
-pub fn pull_ff_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn pull_ff_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("pull"),
@@ -808,7 +808,7 @@ pub(crate) fn fetch_refs_evidence_command(git: &Path, root: &Path) -> (PathBuf, 
     (git.to_path_buf(), args)
 }
 
-pub fn push_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn push_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend(["push", "--porcelain"].map(OsString::from));
     (git.to_path_buf(), args)
@@ -817,7 +817,7 @@ pub fn push_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
 /// 安全强推：唯一允许出现强推参数的命令。只带期望值的 `--force-with-lease=<远程引用>:<期望提交>`，
 /// 不带 `--force`/`-f`/无值 lease，refspec 不带 `+`；远程引用在期望值之后被别人更新时 Git 拒绝覆盖。
 /// 推送源是预览时已校验的完整提交标识，目的地是上游的完整远程引用名。
-pub fn force_push_with_lease_command(
+pub(crate) fn force_push_with_lease_command(
     git: &Path,
     root: &Path,
     remote: &str,
@@ -840,7 +840,7 @@ pub fn force_push_with_lease_command(
 }
 
 /// 读取某个提交范围的简要提交（完整标识、作者、时间、摘要），按 `--max-count` 截断。
-pub fn commit_brief_log_command(
+pub(crate) fn commit_brief_log_command(
     git: &Path,
     root: &Path,
     range: &str,
@@ -859,7 +859,7 @@ pub fn commit_brief_log_command(
 }
 
 /// 只读 `pull.rebase`：用于在分叉拉取时标注与仓库配置一致的选项，不改变任何配置。
-pub fn pull_rebase_config_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn pull_rebase_config_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend(["config", "--get", "--", "pull.rebase"].map(OsString::from));
     (git.to_path_buf(), args)
@@ -887,7 +887,7 @@ fn config_read_prefix(root: Option<&Path>) -> Vec<OsString> {
 
 /// 读取白名单 Git 配置项及作用域、来源文件。调用方传入严格锚定的白名单正则（`config::config_whitelist_regex`），
 /// 从源头避免输出 `credential.*` 或含凭据的远程 URL。无仓库时只读 system 与 global。
-pub fn git_config_list_command(
+pub(crate) fn git_config_list_command(
     git: &Path,
     root: Option<&Path>,
     whitelist_regex: &str,
@@ -905,7 +905,7 @@ pub fn git_config_list_command(
 }
 
 /// R8：只读全量配置（所有作用域、来源）；结果由调用方逐项脱敏后才返回界面。
-pub fn git_config_list_all_command(git: &Path, root: Option<&Path>) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn git_config_list_all_command(git: &Path, root: Option<&Path>) -> (PathBuf, Vec<OsString>) {
     let mut args = config_read_prefix(root);
     args.extend([
         OsString::from("config"),
@@ -919,7 +919,7 @@ pub fn git_config_list_all_command(git: &Path, root: Option<&Path>) -> (PathBuf,
 
 /// 按参数数组写入白名单 Git 配置项（调用方必须先经白名单校验；使用 `--replace-all` 兼容已有重复行）。
 #[allow(dead_code)]
-pub fn git_config_set_command(
+pub(crate) fn git_config_set_command(
     git: &Path,
     root: Option<&Path>,
     global: bool,
@@ -943,7 +943,7 @@ pub fn git_config_set_command(
 
 /// 按参数数组清除指定作用域下的白名单 Git 配置项。
 #[allow(dead_code)]
-pub fn git_config_unset_command(
+pub(crate) fn git_config_unset_command(
     git: &Path,
     root: Option<&Path>,
     global: bool,
@@ -964,7 +964,7 @@ pub fn git_config_unset_command(
 }
 
 /// R10：列出被忽略规则命中、但仍被跟踪的文件（NUL 分隔，调用方流式读取）。
-pub fn ignored_tracked_files_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn ignored_tracked_files_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("ls-files"),
@@ -978,7 +978,7 @@ pub fn ignored_tracked_files_command(git: &Path, root: &Path) -> (PathBuf, Vec<O
 
 /// R10：取消跟踪（只从索引移除，保留工作区文件）。路径经 stdin 以 NUL 分隔传入，避免参数过长；
 /// 全局 `--literal-pathspecs` 让路径按字面匹配。不加 `-q`：Git 逐条输出 `rm '<path>'` 供核对。
-pub fn untrack_paths_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn untrack_paths_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("rm"),
@@ -993,7 +993,7 @@ pub fn untrack_paths_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>
 
 /// 只读解析 `commit.template` 路径（`--path` 自动展开 `~`）。
 #[allow(dead_code)]
-pub fn commit_template_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn commit_template_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend(
         ["config", "--get", "--path", "--", "commit.template"].map(OsString::from),
@@ -1003,7 +1003,7 @@ pub fn commit_template_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsStrin
 
 /// 上游分支与本地分支不同名时（例如 feature 跟踪 origin/develop），`push.default=simple` 会拒绝推送。
 /// 这里只对这一次调用改用 `upstream` 模式，把当前分支推到它跟踪的那条远程分支；不改用户配置，也不强推。
-pub fn push_to_upstream_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn push_to_upstream_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("-c"),
@@ -1014,7 +1014,7 @@ pub fn push_to_upstream_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsStri
     (git.to_path_buf(), args)
 }
 
-pub fn publish_command(
+pub(crate) fn publish_command(
     git: &Path,
     root: &Path,
     remote: &str,
@@ -1033,7 +1033,7 @@ pub fn publish_command(
 }
 
 /// 把本地分支推送为远程上的（可能不同名的）新分支并建立跟踪：不强推。
-pub fn publish_as_command(
+pub(crate) fn publish_as_command(
     git: &Path,
     root: &Path,
     remote: &str,
@@ -1106,7 +1106,7 @@ pub(crate) fn push_continuation_command(
     (git.to_path_buf(), args)
 }
 
-pub fn set_upstream_to_command(
+pub(crate) fn set_upstream_to_command(
     git: &Path,
     root: &Path,
     upstream: &str,
@@ -1122,7 +1122,7 @@ pub fn set_upstream_to_command(
     (git.to_path_buf(), args)
 }
 
-pub fn delete_remote_branch_command(
+pub(crate) fn delete_remote_branch_command(
     git: &Path,
     root: &Path,
     remote: &str,
@@ -1140,7 +1140,7 @@ pub fn delete_remote_branch_command(
     (git.to_path_buf(), args)
 }
 
-pub fn branch_list_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn branch_list_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     let format = "%(refname)\u{1f}%(upstream:short)\u{1f}%(worktreepath)\u{1f}%(HEAD)\u{1f}%(objectname)\u{1f}%(symref:short)".to_string();
     args.extend([
@@ -1154,7 +1154,7 @@ pub fn branch_list_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) 
 }
 
 /// 列出已完整合入 `base`（完整引用名，例如 `refs/heads/main`）的本地和远程跟踪分支。
-pub fn merged_branches_command(git: &Path, root: &Path, base: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn merged_branches_command(git: &Path, root: &Path, base: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("for-each-ref"),
@@ -1168,7 +1168,7 @@ pub fn merged_branches_command(git: &Path, root: &Path, base: &str) -> (PathBuf,
     (git.to_path_buf(), args)
 }
 
-pub fn check_branch_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn check_branch_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("check-ref-format"),
@@ -1178,7 +1178,7 @@ pub fn check_branch_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Ve
     (git.to_path_buf(), args)
 }
 
-pub fn create_branch_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn create_branch_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("branch"),
@@ -1189,7 +1189,7 @@ pub fn create_branch_command(git: &Path, root: &Path, name: &str) -> (PathBuf, V
 }
 
 /// 从指定起点创建分支：`git branch --no-track -- <name> <start>`（起点已由调用方核对过）。
-pub fn create_branch_at_command(
+pub(crate) fn create_branch_at_command(
     git: &Path,
     root: &Path,
     name: &str,
@@ -1208,7 +1208,7 @@ pub fn create_branch_at_command(
 
 /// 新建分支并检出到新的附属工作区：`git worktree add -b <name> -- <path> <start>`。
 /// 不带 `--force`：目标已存在、分支已存在或已被其他工作区检出时由 Git 拒绝。
-pub fn worktree_add_command(
+pub(crate) fn worktree_add_command(
     git: &Path,
     root: &Path,
     name: &str,
@@ -1230,7 +1230,7 @@ pub fn worktree_add_command(
 
 /// R6：基于已有本地分支检出到新附属工作区：`git worktree add -- <path> <branch>`。
 #[allow(dead_code)]
-pub fn worktree_add_existing_command(
+pub(crate) fn worktree_add_existing_command(
     git: &Path,
     root: &Path,
     target: &Path,
@@ -1249,7 +1249,7 @@ pub fn worktree_add_existing_command(
 
 /// R6：以游离 HEAD 模式基于指定提交创建附属工作区：`git worktree add --detach -- <path> <commit>`。
 #[allow(dead_code)]
-pub fn worktree_add_detach_command(
+pub(crate) fn worktree_add_detach_command(
     git: &Path,
     root: &Path,
     target: &Path,
@@ -1269,7 +1269,7 @@ pub fn worktree_add_detach_command(
 
 /// R6：预览或执行失效工作区元数据清理：`git worktree prune [--dry-run] --verbose`。
 #[allow(dead_code)]
-pub fn worktree_prune_command(
+pub(crate) fn worktree_prune_command(
     git: &Path,
     root: &Path,
     dry_run: bool,
@@ -1285,7 +1285,7 @@ pub fn worktree_prune_command(
 
 /// R6：锁定附属工作区并可选附带原因：`git worktree lock [--reason <reason>] -- <path>`。
 #[allow(dead_code)]
-pub fn worktree_lock_command(
+pub(crate) fn worktree_lock_command(
     git: &Path,
     root: &Path,
     target: &Path,
@@ -1304,7 +1304,7 @@ pub fn worktree_lock_command(
 
 /// R6：解锁附属工作区：`git worktree unlock -- <path>`。
 #[allow(dead_code)]
-pub fn worktree_unlock_command(
+pub(crate) fn worktree_unlock_command(
     git: &Path,
     root: &Path,
     target: &Path,
@@ -1320,7 +1320,7 @@ pub fn worktree_unlock_command(
 }
 
 /// 重命名本地分支：`git branch -m -- <old> <new>`（不加 -M，目标已存在时由 Git 拒绝）。
-pub fn rename_branch_command(
+pub(crate) fn rename_branch_command(
     git: &Path,
     root: &Path,
     old: &str,
@@ -1337,7 +1337,7 @@ pub fn rename_branch_command(
     (git.to_path_buf(), args)
 }
 
-pub fn switch_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn switch_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("switch"),
@@ -1347,7 +1347,7 @@ pub fn switch_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<OsSt
     (git.to_path_buf(), args)
 }
 
-pub fn switch_track_command(
+pub(crate) fn switch_track_command(
     git: &Path,
     root: &Path,
     remote_branch: &str,
@@ -1363,7 +1363,7 @@ pub fn switch_track_command(
 }
 
 /// 以指定名称新建跟踪远程分支的本地分支并切换：`git switch -c <local> --track <remote/branch>`。
-pub fn switch_track_as_command(
+pub(crate) fn switch_track_as_command(
     git: &Path,
     root: &Path,
     local: &str,
@@ -1380,7 +1380,7 @@ pub fn switch_track_as_command(
     (git.to_path_buf(), args)
 }
 
-pub fn delete_branch_command(
+pub(crate) fn delete_branch_command(
     git: &Path,
     root: &Path,
     name: &str,
@@ -1398,7 +1398,7 @@ pub fn delete_branch_command(
 
 /// 一次读出全部本地分支相对上游的领先/落后：`for-each-ref` 只走一遍引用，几百个分支也只起一个进程。
 /// 字段：引用名、上游短名、`ahead N, behind M` / `gone`、上游所在远程名、上游在远程上的引用名。
-pub fn branch_tracking_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn branch_tracking_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     let format = "%(refname)\u{1f}%(upstream:short)\u{1f}%(upstream:track,nobracket)\u{1f}%(upstream:remotename)\u{1f}%(upstream:remoteref)\u{1f}%(push:remotename)".to_string();
     args.extend([
@@ -1412,7 +1412,7 @@ pub fn branch_tracking_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsStrin
 
 /// 不切换分支地快进一个本地分支：`git fetch -- <remote> <remoteref>:refs/heads/<name>`。
 /// refspec 不带 `+`，不能快进时由 Git 拒绝，本地分支保持原样。
-pub fn fetch_into_branch_command(
+pub(crate) fn fetch_into_branch_command(
     git: &Path,
     root: &Path,
     remote: &str,
@@ -1430,7 +1430,7 @@ pub fn fetch_into_branch_command(
 }
 
 /// 不切换分支地推送一个本地分支到它的上游：`git push -- <remote> refs/heads/<name>:<remoteref>`，不强推。
-pub fn push_branch_to_command(
+pub(crate) fn push_branch_to_command(
     git: &Path,
     root: &Path,
     remote: &str,
@@ -1452,9 +1452,9 @@ pub fn push_branch_to_command(
 /// 名称、对象类型、对象、解引用对象、打标签人、打标签时间、创建时间、标题、
 /// 目标提交标题（轻量/附注两种取法）、目标提交作者（两种）、目标提交时间（两种）、是否签名（有签名为 `1`）、正文。
 /// 正文放最后，按字段数切分时即使正文里含分隔符也不会错位。
-pub const TAG_LIST_FIELDS: usize = 15;
+pub(crate) const TAG_LIST_FIELDS: usize = 15;
 
-pub fn tag_list_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn tag_list_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     let format = [
         "%(refname:short)",
@@ -1486,7 +1486,7 @@ pub fn tag_list_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     (git.to_path_buf(), args)
 }
 
-pub fn check_tag_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn check_tag_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("check-ref-format"),
@@ -1496,7 +1496,7 @@ pub fn check_tag_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<O
 }
 
 #[allow(dead_code)]
-pub fn create_tag_command(
+pub(crate) fn create_tag_command(
     git: &Path,
     root: &Path,
     name: &str,
@@ -1507,7 +1507,7 @@ pub fn create_tag_command(
 }
 
 /// R6：创建轻量、附注（`-a`）或签名（`-s`）标签。
-pub fn create_tag_command_with_sign(
+pub(crate) fn create_tag_command_with_sign(
     git: &Path,
     root: &Path,
     name: &str,
@@ -1538,7 +1538,7 @@ pub fn create_tag_command_with_sign(
     (git.to_path_buf(), args)
 }
 
-pub fn delete_tag_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn delete_tag_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("tag"),
@@ -1549,7 +1549,7 @@ pub fn delete_tag_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<
     (git.to_path_buf(), args)
 }
 
-pub fn push_tag_command(
+pub(crate) fn push_tag_command(
     git: &Path,
     root: &Path,
     remote: &str,
@@ -1568,7 +1568,7 @@ pub fn push_tag_command(
 
 /// R6：受保护删除远程标签：`git push --porcelain --delete -- <remote> refs/tags/<name>`。
 #[allow(dead_code)]
-pub fn delete_remote_tag_command(
+pub(crate) fn delete_remote_tag_command(
     git: &Path,
     root: &Path,
     remote: &str,
@@ -1608,8 +1608,8 @@ fn null_device() -> &'static str {
     }
 }
 
-pub const HISTORY_PAGE_SIZE: u32 = 100;
-pub const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+pub(crate) const HISTORY_PAGE_SIZE: u32 = 100;
+pub(crate) const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 fn history_format() -> OsString {
     OsString::from("--pretty=format:%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s%x1e")
@@ -1617,7 +1617,7 @@ fn history_format() -> OsString {
 
 /// 历史读取范围。默认是当前 HEAD，不再带 `--all`。
 #[derive(Clone, Debug, Default)]
-pub struct HistoryLog {
+pub(crate) struct HistoryLog {
     pub scope_all: bool,
     pub revision: Option<String>,
     /// R6：多分支叠加查询的已校验完整引用列表（在 `--` 之前展开为独立参数）。
@@ -1647,7 +1647,7 @@ pub struct HistoryLog {
     pub exclude_remotes: bool,
 }
 
-pub fn history_log_command(git: &Path, root: &Path, log: &HistoryLog) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn history_log_command(git: &Path, root: &Path, log: &HistoryLog) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.push(OsString::from("log"));
     args.push(OsString::from("--date=unix"));
@@ -1727,11 +1727,11 @@ pub fn history_log_command(git: &Path, root: &Path, log: &HistoryLog) -> (PathBu
 
 /// R5 行历史自定义提交头标记（与 diff 行正交，避免被文件内容伪造）。
 #[allow(dead_code)]
-pub const LINE_HISTORY_MARKER: &str = "TWIGLANE_LH";
+pub(crate) const LINE_HISTORY_MARKER: &str = "TWIGLANE_LH";
 
 /// R5：`git log -L <start>,<end>:<file>` 选区行历史命令构造器。
 #[allow(dead_code)]
-pub fn line_history_command(
+pub(crate) fn line_history_command(
     git: &Path,
     root: &Path,
     relative: &Path,
@@ -1758,13 +1758,13 @@ pub fn line_history_command(
     (git.to_path_buf(), args)
 }
 
-pub fn show_current_branch_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn show_current_branch_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([OsString::from("branch"), OsString::from("--show-current")]);
     (git.to_path_buf(), args)
 }
 
-pub fn local_branch_names_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn local_branch_names_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("for-each-ref"),
@@ -1774,7 +1774,7 @@ pub fn local_branch_names_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsSt
     (git.to_path_buf(), args)
 }
 
-pub fn verify_local_branch_command(
+pub(crate) fn verify_local_branch_command(
     git: &Path,
     root: &Path,
     name: &str,
@@ -1783,7 +1783,7 @@ pub fn verify_local_branch_command(
 }
 
 /// R6：校验完整分支引用（调用方保证以 `refs/heads/` 或 `refs/remotes/` 开头，绝不以 `-` 开头）。
-pub fn verify_branch_ref_command(
+pub(crate) fn verify_branch_ref_command(
     git: &Path,
     root: &Path,
     full_ref: &str,
@@ -1799,7 +1799,7 @@ pub fn verify_branch_ref_command(
 }
 
 /// 先输出 HEAD，再输出上游。在没有可解析的上游时，Git 仍保留先输出的 HEAD。
-pub fn unpushed_tips_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn unpushed_tips_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("rev-parse"),
@@ -1812,7 +1812,7 @@ pub fn unpushed_tips_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>
     (git.to_path_buf(), args)
 }
 
-pub fn history_details_command(
+pub(crate) fn history_details_command(
     git: &Path,
     root: &Path,
     oids: &[String],
@@ -1832,7 +1832,7 @@ pub fn history_details_command(
 }
 
 /// 区间内的提交数：有起点时 `<base>..<head>`，否则 `<head>` 可达的全部提交（只用于已校验的提交标识）。
-pub fn rev_list_count_command(
+pub(crate) fn rev_list_count_command(
     git: &Path,
     root: &Path,
     base: Option<&str>,
@@ -1848,7 +1848,7 @@ pub fn rev_list_count_command(
     (git.to_path_buf(), args)
 }
 
-pub fn ancestor_command(
+pub(crate) fn ancestor_command(
     git: &Path,
     root: &Path,
     ancestor: &str,
@@ -1865,7 +1865,7 @@ pub fn ancestor_command(
 }
 
 /// 两个提交之间新增了多少提交（`from..to`，只用于已校验的提交标识）。
-pub fn commits_between_count_command(
+pub(crate) fn commits_between_count_command(
     git: &Path,
     root: &Path,
     from: &str,
@@ -1880,7 +1880,7 @@ pub fn commits_between_count_command(
     (git.to_path_buf(), args)
 }
 
-pub fn cherry_pick_range_command(
+pub(crate) fn cherry_pick_range_command(
     git: &Path,
     root: &Path,
     oids: &[String],
@@ -1893,7 +1893,7 @@ pub fn cherry_pick_range_command(
     (git.to_path_buf(), args)
 }
 
-pub fn detach_at_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn detach_at_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("switch"),
@@ -1904,7 +1904,7 @@ pub fn detach_at_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<Os
     (git.to_path_buf(), args)
 }
 
-pub fn commit_header_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn commit_header_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("log"),
@@ -1917,7 +1917,7 @@ pub fn commit_header_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Ve
     (git.to_path_buf(), args)
 }
 
-pub fn commit_detail_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn commit_detail_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("log"),
@@ -1931,7 +1931,7 @@ pub fn commit_detail_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Ve
 
 /// 读取提交对象原文，只用来判断头部是否带签名（`gpgsig`/`gpgsig-sha256`）。
 /// `%G?` 在未配置 `gpg.ssh.allowedSignersFile` 时对已签名提交也返回 `N`，不能单靠它区分“未签名”。
-pub fn commit_object_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn commit_object_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("cat-file"),
@@ -1942,7 +1942,7 @@ pub fn commit_object_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Ve
 }
 
 /// 让 Git 校验提交签名：结果码、签名者、密钥与指纹，以 0x1f 分隔。
-pub fn commit_signature_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn commit_signature_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("log"),
@@ -1955,7 +1955,7 @@ pub fn commit_signature_command(git: &Path, root: &Path, oid: &str) -> (PathBuf,
     (git.to_path_buf(), args)
 }
 
-pub fn any_commit_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn any_commit_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("rev-list"),
@@ -1966,7 +1966,7 @@ pub fn any_commit_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     (git.to_path_buf(), args)
 }
 
-pub fn ref_labels_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn ref_labels_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("for-each-ref"),
@@ -1981,7 +1981,7 @@ pub fn ref_labels_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     (git.to_path_buf(), args)
 }
 
-pub fn diff_tree_command(
+pub(crate) fn diff_tree_command(
     git: &Path,
     root: &Path,
     parent: Option<&str>,
@@ -2007,7 +2007,7 @@ pub fn diff_tree_command(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn commit_diff_command(
+pub(crate) fn commit_diff_command(
     git: &Path,
     root: &Path,
     parent: &str,
@@ -2043,7 +2043,7 @@ pub fn commit_diff_command(
     (git.to_path_buf(), args)
 }
 
-pub fn commit_numstat_command(
+pub(crate) fn commit_numstat_command(
     git: &Path,
     root: &Path,
     parent: &str,
@@ -2065,7 +2065,7 @@ pub fn commit_numstat_command(
     (git.to_path_buf(), args)
 }
 
-pub fn stash_list_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn stash_list_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("stash"),
@@ -2087,7 +2087,7 @@ fn stash_prefix(root: &Path) -> Vec<OsString> {
 }
 
 #[allow(dead_code)]
-pub fn stash_push_command(
+pub(crate) fn stash_push_command(
     git: &Path,
     root: &Path,
     include_untracked: bool,
@@ -2097,7 +2097,7 @@ pub fn stash_push_command(
 }
 
 /// R3：支持局部路径（`:(literal)` 前缀防 pathspec magic）、`--staged` 与 `--keep-index` 的 `git stash push`。
-pub fn stash_push_options_command(
+pub(crate) fn stash_push_options_command(
     git: &Path,
     root: &Path,
     include_untracked: bool,
@@ -2134,7 +2134,7 @@ pub fn stash_push_options_command(
 
 /// R3：从指定 `stash@{index}` 创建并切换到新分支：`git stash branch <branch> <stash_ref>`。
 #[allow(dead_code)]
-pub fn stash_branch_command(
+pub(crate) fn stash_branch_command(
     git: &Path,
     root: &Path,
     branch_name: &str,
@@ -2150,7 +2150,7 @@ pub fn stash_branch_command(
     (git.to_path_buf(), args)
 }
 
-pub fn stash_apply_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn stash_apply_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = stash_prefix(root);
     args.extend([
         OsString::from("stash"),
@@ -2160,7 +2160,7 @@ pub fn stash_apply_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<
     (git.to_path_buf(), args)
 }
 
-pub fn stash_drop_command(git: &Path, root: &Path, stash_ref: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn stash_drop_command(git: &Path, root: &Path, stash_ref: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = stash_prefix(root);
     args.extend([
         OsString::from("stash"),
@@ -2171,7 +2171,7 @@ pub fn stash_drop_command(git: &Path, root: &Path, stash_ref: &str) -> (PathBuf,
 }
 
 /// 工作区或暂存区全部文件的 `--numstat -z`。重命名记录是 `added\tdeleted\t\0old\0new\0`。
-pub fn numstat_command(git: &Path, root: &Path, staged: bool) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn numstat_command(git: &Path, root: &Path, staged: bool) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.push(OsString::from("diff"));
     if staged {
@@ -2186,7 +2186,7 @@ pub fn numstat_command(git: &Path, root: &Path, staged: bool) -> (PathBuf, Vec<O
 }
 
 /// 任务净状态的文件队列：起点提交对工作区的名称与状态（含重命名检测）。
-pub fn task_name_status_command(
+pub(crate) fn task_name_status_command(
     git: &Path,
     root: &Path,
     baseline: &str,
@@ -2208,7 +2208,7 @@ pub fn task_name_status_command(
 }
 
 /// 与 `task_name_status_command` 同一范围的增删行数：二进制记作两个 `-`。
-pub fn task_numstat_command(
+pub(crate) fn task_numstat_command(
     git: &Path,
     root: &Path,
     baseline: &str,
@@ -2230,7 +2230,7 @@ pub fn task_numstat_command(
 }
 
 /// 单条路径的状态：任务快照只关心这一条路径的两侧状态、未跟踪与冲突。
-pub fn path_status_command(git: &Path, root: &Path, relative: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn path_status_command(git: &Path, root: &Path, relative: &Path) -> (PathBuf, Vec<OsString>) {
     let (program, mut args) = status_command(git, root);
     args.push(OsString::from("--"));
     args.push(relative.as_os_str().to_os_string());
@@ -2238,7 +2238,7 @@ pub fn path_status_command(git: &Path, root: &Path, relative: &Path) -> (PathBuf
 }
 
 /// 某个提交（或树）里一条路径的条目：任务快照用它给出起点侧的内容版本。
-pub fn ls_tree_entry_command(
+pub(crate) fn ls_tree_entry_command(
     git: &Path,
     root: &Path,
     tree: &str,
@@ -2257,7 +2257,7 @@ pub fn ls_tree_entry_command(
 }
 
 /// 工作区文件的内容版本：只算对象 id，不加 `-w`，因此不写对象库。只读通道用。
-pub fn read_object_hash_command(
+pub(crate) fn read_object_hash_command(
     git: &Path,
     root: &Path,
     relative: &Path,
@@ -2280,7 +2280,7 @@ pub(super) fn task_scope_command(git: &Path, root: &Path, arguments: &[&str]) ->
     (git.to_path_buf(), args)
 }
 
-pub fn rev_parse_command(git: &Path, root: &Path, revision: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn rev_parse_command(git: &Path, root: &Path, revision: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("rev-parse"),
@@ -2292,7 +2292,7 @@ pub fn rev_parse_command(git: &Path, root: &Path, revision: &str) -> (PathBuf, V
 
 /// 仓库的提交缩写长度：`rev-parse --short` 按 core.abbrev 取值，未设置时由 Git 按对象数自动放长（最少 7 位），
 /// 与 `git log --oneline` 的显示一致。只读，不写入仓库。
-pub fn abbrev_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn abbrev_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("rev-parse"),
@@ -2304,7 +2304,7 @@ pub fn abbrev_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     (git.to_path_buf(), args)
 }
 
-pub fn ignored_files_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn ignored_files_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("ls-files"),
@@ -2316,7 +2316,7 @@ pub fn ignored_files_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>
     (git.to_path_buf(), args)
 }
 
-pub fn merge_no_commit_command(git: &Path, root: &Path, branch: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn merge_no_commit_command(git: &Path, root: &Path, branch: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("merge"),
@@ -2329,7 +2329,7 @@ pub fn merge_no_commit_command(git: &Path, root: &Path, branch: &str) -> (PathBu
     (git.to_path_buf(), args)
 }
 
-pub fn merge_ff_only_command(git: &Path, root: &Path, branch: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn merge_ff_only_command(git: &Path, root: &Path, branch: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("merge"),
@@ -2342,7 +2342,7 @@ pub fn merge_ff_only_command(git: &Path, root: &Path, branch: &str) -> (PathBuf,
 }
 
 /// R2：压缩合并（Squash Merge）：将来源分支的净改动汇总到当前分支暂存区，不自动创建提交。
-pub fn merge_squash_command(git: &Path, root: &Path, branch: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn merge_squash_command(git: &Path, root: &Path, branch: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("merge"),
@@ -2354,7 +2354,7 @@ pub fn merge_squash_command(git: &Path, root: &Path, branch: &str) -> (PathBuf, 
 }
 
 /// R2：安全中止冲突中的 Squash 合并：`git reset --merge HEAD`。
-pub fn reset_merge_head_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn reset_merge_head_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("reset"),
@@ -2365,7 +2365,7 @@ pub fn reset_merge_head_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsStri
 }
 
 /// `target..source` 上待带入的提交（最新在前），格式与历史列表一致。
-pub fn merge_incoming_log_command(
+pub(crate) fn merge_incoming_log_command(
     git: &Path,
     root: &Path,
     target: &str,
@@ -2385,7 +2385,7 @@ pub fn merge_incoming_log_command(
 }
 
 /// 输出 `<只在 target 的提交数>\t<只在 source 的提交数>`。
-pub fn merge_divergence_command(
+pub(crate) fn merge_divergence_command(
     git: &Path,
     root: &Path,
     target: &str,
@@ -2403,7 +2403,7 @@ pub fn merge_divergence_command(
 }
 
 /// 两个分支的共同祖先（只取一个）。
-pub fn merge_base_command(
+pub(crate) fn merge_base_command(
     git: &Path,
     root: &Path,
     target: &str,
@@ -2419,7 +2419,7 @@ pub fn merge_base_command(
 }
 
 /// 包含某个提交的本地与远程分支。
-pub fn branches_containing_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn branches_containing_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("for-each-ref"),
@@ -2432,7 +2432,7 @@ pub fn branches_containing_command(git: &Path, root: &Path, oid: &str) -> (PathB
 }
 
 /// 把当前分支推送到指定远程的同名分支；不强推，不改上游。
-pub fn push_to_remote_command(
+pub(crate) fn push_to_remote_command(
     git: &Path,
     root: &Path,
     remote: &str,
@@ -2450,7 +2450,7 @@ pub fn push_to_remote_command(
 }
 
 /// 来源相对共同祖先改了哪些文件（即合并会带入的文件）。
-pub fn merge_incoming_files_command(
+pub(crate) fn merge_incoming_files_command(
     git: &Path,
     root: &Path,
     target: &str,
@@ -2469,7 +2469,7 @@ pub fn merge_incoming_files_command(
 }
 
 /// 不碰工作区与索引的试合并（Git 2.38+）：退出码 0 无冲突、1 有冲突，其余视为无法预测。
-pub fn merge_tree_command(
+pub(crate) fn merge_tree_command(
     git: &Path,
     root: &Path,
     target: &str,
@@ -2488,21 +2488,21 @@ pub fn merge_tree_command(
     (git.to_path_buf(), args)
 }
 
-pub fn merge_abort_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn merge_abort_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([OsString::from("merge"), OsString::from("--abort")]);
     (git.to_path_buf(), args)
 }
 
 /// 沿用变基或拣选已经准备好的说明，不打开编辑器，也不改写说明。
-pub fn commit_no_edit_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn commit_no_edit_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([OsString::from("commit"), OsString::from("--no-edit")]);
     (git.to_path_buf(), args)
 }
 
 /// 非交互变基。不传 `--interactive`，也不提供逐条挑选、压缩或跳过。
-pub fn rebase_command(git: &Path, root: &Path, base: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn rebase_command(git: &Path, root: &Path, base: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("rebase"),
@@ -2512,13 +2512,13 @@ pub fn rebase_command(git: &Path, root: &Path, base: &str) -> (PathBuf, Vec<OsSt
     (git.to_path_buf(), args)
 }
 
-pub fn rebase_continue_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn rebase_continue_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([OsString::from("rebase"), OsString::from("--continue")]);
     (git.to_path_buf(), args)
 }
 
-pub fn rebase_abort_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn rebase_abort_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([OsString::from("rebase"), OsString::from("--abort")]);
     (git.to_path_buf(), args)
@@ -2528,7 +2528,7 @@ pub fn rebase_abort_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>)
 /// `rebase_editor`）。关掉 autosquash/autostash，并在 Git 支持时关掉 update-refs 与 rebase-merges
 /// （`rebase.rebaseMerges=true` 会生成 label/reset 指令，与确认的计划不符），只改写当前分支。
 /// `base` 由调用方校验为完整提交标识。不跳过、不推送。
-pub fn interactive_rebase_command(
+pub(crate) fn interactive_rebase_command(
     git: &Path,
     root: &Path,
     base: &str,
@@ -2553,7 +2553,7 @@ pub fn interactive_rebase_command(
 }
 
 /// 交互式变基计划的提交：`%H \x1f %P \x1f %an \x1f %at \x1f %B \x1e`，由新到旧。只读。
-pub fn interactive_rebase_log_command(
+pub(crate) fn interactive_rebase_log_command(
     git: &Path,
     root: &Path,
     range: &str,
@@ -2573,7 +2573,7 @@ pub fn interactive_rebase_log_command(
 }
 
 /// 各远程上与当前分支同名的远程跟踪引用（`refs/remotes/*/<branch>`）。只读，用于查本地推送记录。
-pub fn remote_branch_refs_command(git: &Path, root: &Path, branch: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn remote_branch_refs_command(git: &Path, root: &Path, branch: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("for-each-ref"),
@@ -2583,13 +2583,13 @@ pub fn remote_branch_refs_command(git: &Path, root: &Path, branch: &str) -> (Pat
     (git.to_path_buf(), args)
 }
 
-pub fn cherry_pick_continue_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn cherry_pick_continue_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([OsString::from("cherry-pick"), OsString::from("--continue")]);
     (git.to_path_buf(), args)
 }
 
-pub fn cherry_pick_abort_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn cherry_pick_abort_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([OsString::from("cherry-pick"), OsString::from("--abort")]);
     (git.to_path_buf(), args)
@@ -2597,7 +2597,7 @@ pub fn cherry_pick_abort_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsStr
 
 /// 多提交还原按参数顺序（调用方已按由新到旧排好）生成逆向提交。
 /// `--no-edit` 沿用 Git 生成的 `Revert "..."` 说明，不打开编辑器；不跳过、不推送。
-pub fn revert_command(git: &Path, root: &Path, oids: &[String]) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn revert_command(git: &Path, root: &Path, oids: &[String]) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([OsString::from("revert"), OsString::from("--no-edit")]);
     for oid in oids {
@@ -2606,19 +2606,19 @@ pub fn revert_command(git: &Path, root: &Path, oids: &[String]) -> (PathBuf, Vec
     (git.to_path_buf(), args)
 }
 
-pub fn revert_continue_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn revert_continue_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([OsString::from("revert"), OsString::from("--continue")]);
     (git.to_path_buf(), args)
 }
 
-pub fn revert_abort_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn revert_abort_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([OsString::from("revert"), OsString::from("--abort")]);
     (git.to_path_buf(), args)
 }
 
-pub fn unmerged_index_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn unmerged_index_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("ls-files"),
@@ -2629,7 +2629,7 @@ pub fn unmerged_index_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString
 }
 
 /// 批量查对象类型与大小：对象名逐行从 stdin 写入，输出与输入逐行对应。
-pub fn batch_check_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn batch_check_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("cat-file"),
@@ -2639,7 +2639,7 @@ pub fn batch_check_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) 
 }
 
 /// 大批同一版本的大小一次遍历目录，避免逐个 `<tree>:<path>` 重复解压、查找树。
-pub fn tree_sizes_command(git: &Path, root: &Path, tree: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn tree_sizes_command(git: &Path, root: &Path, tree: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("ls-tree"),
@@ -2652,7 +2652,7 @@ pub fn tree_sizes_command(git: &Path, root: &Path, tree: &str) -> (PathBuf, Vec<
     (git.to_path_buf(), args)
 }
 
-pub fn cat_blob_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn cat_blob_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("cat-file"),
@@ -2663,7 +2663,7 @@ pub fn cat_blob_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsS
 }
 
 #[allow(dead_code)]
-pub fn cat_file_size_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn cat_file_size_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("cat-file"),
@@ -2673,7 +2673,7 @@ pub fn cat_file_size_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Ve
     (git.to_path_buf(), args)
 }
 
-pub fn git_path_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn git_path_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("rev-parse"),
@@ -2685,7 +2685,7 @@ pub fn git_path_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<Os
 
 /// 在主仓库里删除一个附属工作区。路径是规范化后的绝对路径，不会被当成选项。
 /// `force` 时加一个 `--force`：丢弃其中未提交的改动；锁定的工作区仍然拒绝。
-pub fn worktree_remove_command(
+pub(crate) fn worktree_remove_command(
     git: &Path,
     anchor: &Path,
     common_git_dir: Option<&Path>,
@@ -2709,7 +2709,7 @@ pub fn worktree_remove_command(
 
 /// 枚举主仓库及其附属工作区：`--porcelain` 直接给出路径、HEAD、分支、锁定与可清理状态。
 /// 只读：不 prune、不改写任何工作区元数据。
-pub fn worktree_list_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn worktree_list_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("worktree"),
@@ -2719,7 +2719,7 @@ pub fn worktree_list_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>
     (git.to_path_buf(), args)
 }
 
-pub fn git_paths_command(git: &Path, root: &Path, names: &[&str]) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn git_paths_command(git: &Path, root: &Path, names: &[&str]) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.push(OsString::from("rev-parse"));
     for name in names {
@@ -2728,7 +2728,7 @@ pub fn git_paths_command(git: &Path, root: &Path, names: &[&str]) -> (PathBuf, V
     (git.to_path_buf(), args)
 }
 
-pub fn head_record_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn head_record_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("log"),
@@ -2738,13 +2738,13 @@ pub fn head_record_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) 
     (git.to_path_buf(), args)
 }
 
-pub fn remote_names_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn remote_names_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([OsString::from("remote")]);
     (git.to_path_buf(), args)
 }
 
-pub fn fetch_one_command(git: &Path, root: &Path, remote: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn fetch_one_command(git: &Path, root: &Path, remote: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("fetch"),
@@ -2756,7 +2756,7 @@ pub fn fetch_one_command(git: &Path, root: &Path, remote: &str) -> (PathBuf, Vec
     (git.to_path_buf(), args)
 }
 
-pub fn ls_remote_tags_command(git: &Path, root: &Path, remote: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn ls_remote_tags_command(git: &Path, root: &Path, remote: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("ls-remote"),
@@ -2767,7 +2767,7 @@ pub fn ls_remote_tags_command(git: &Path, root: &Path, remote: &str) -> (PathBuf
     (git.to_path_buf(), args)
 }
 
-pub fn remote_tracking_command(git: &Path, root: &Path, remote: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn remote_tracking_command(git: &Path, root: &Path, remote: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("for-each-ref"),
@@ -2779,7 +2779,7 @@ pub fn remote_tracking_command(git: &Path, root: &Path, remote: &str) -> (PathBu
 
 /// MR 草稿：来源远程跟踪分支相对目标多出的非合并提交，标题与正文用 0x1f 分隔、
 /// 每条以 0x1e 结束。两端都是完整的 refs/remotes/... 引用，不会被当成选项。
-pub fn change_request_log_command(
+pub(crate) fn change_request_log_command(
     git: &Path,
     root: &Path,
     target_ref: &str,
@@ -2799,13 +2799,13 @@ pub fn change_request_log_command(
     (git.to_path_buf(), args)
 }
 
-pub fn verify_ref_command(git: &Path, root: &Path, reference: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn verify_ref_command(git: &Path, root: &Path, reference: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend(["show-ref", "--verify", "--quiet", "--", reference].map(OsString::from));
     (git.to_path_buf(), args)
 }
 
-pub fn push_reflog_command(git: &Path, root: &Path, refname: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn push_reflog_command(git: &Path, root: &Path, refname: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("reflog"),
@@ -2816,7 +2816,7 @@ pub fn push_reflog_command(git: &Path, root: &Path, refname: &str) -> (PathBuf, 
     (git.to_path_buf(), args)
 }
 
-pub fn branch_contains_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn branch_contains_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("branch"),
@@ -2827,7 +2827,7 @@ pub fn branch_contains_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, 
     (git.to_path_buf(), args)
 }
 
-pub fn cached_diff_quiet_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn cached_diff_quiet_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("diff"),
@@ -2837,7 +2837,7 @@ pub fn cached_diff_quiet_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsStr
     (git.to_path_buf(), args)
 }
 
-pub fn reset_soft_command(git: &Path, root: &Path, parent: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn reset_soft_command(git: &Path, root: &Path, parent: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("reset"),
@@ -2849,7 +2849,7 @@ pub fn reset_soft_command(git: &Path, root: &Path, parent: &str) -> (PathBuf, Ve
 
 /// HEAD 的操作记录（reflog），最新的在前。`--date=unix` 让 `%gd` 带出记录时间：`HEAD@{<秒>}`。
 /// 只读，不写入仓库。
-pub fn reflog_list_command(git: &Path, root: &Path, limit: usize) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn reflog_list_command(git: &Path, root: &Path, limit: usize) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("reflog"),
@@ -2866,7 +2866,7 @@ pub fn reflog_list_command(git: &Path, root: &Path, limit: usize) -> (PathBuf, V
 
 /// 操作记录恢复：只用 `reset --keep`，不使用 `--hard`/`--mixed`。
 /// `--keep` 遇到会被覆盖的本地改动时整体拒绝，不丢任何未提交内容。`target` 由调用方校验为完整提交标识。
-pub fn reset_keep_command(git: &Path, root: &Path, target: &str) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn reset_keep_command(git: &Path, root: &Path, target: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("reset"),
@@ -2879,7 +2879,7 @@ pub fn reset_keep_command(git: &Path, root: &Path, target: &str) -> (PathBuf, Ve
 /// R1：受保护任意提交重置（`--soft` / `--mixed` / `--hard`）。
 /// 与 `reset_soft_command`（撤销最近提交）及 `reset_keep_command`（操作记录恢复）严格独立。
 #[allow(dead_code)]
-pub fn reset_branch_command(
+pub(crate) fn reset_branch_command(
     git: &Path,
     root: &Path,
     mode: crate::model::ResetMode,
@@ -2896,7 +2896,7 @@ pub fn reset_branch_command(
 
 /// R7：导出工作区或暂存区未提交改动为标准 Unified Diff 补丁（含 `--binary`）。
 #[allow(dead_code)]
-pub fn export_worktree_patch_command(
+pub(crate) fn export_worktree_patch_command(
     git: &Path,
     root: &Path,
     staged_only: bool,
@@ -2929,7 +2929,7 @@ pub fn export_worktree_patch_command(
 
 /// R4：导出任意两个树/提交之间的完整二进制补丁（供储藏 `parent1..oid` 与 `EMPTY_TREE_OID..parent3` 拼接）。
 #[allow(dead_code)]
-pub fn export_tree_diff_patch_command(
+pub(crate) fn export_tree_diff_patch_command(
     git: &Path,
     root: &Path,
     base: &str,
@@ -2951,7 +2951,7 @@ pub fn export_tree_diff_patch_command(
 
 /// R7：导出单个提交为标准 mailbox/format-patch 格式补丁（stdout 输出，含 `--binary`）。
 #[allow(dead_code)]
-pub fn format_patch_single_command(
+pub(crate) fn format_patch_single_command(
     git: &Path,
     root: &Path,
     oid: &str,
@@ -2969,7 +2969,7 @@ pub fn format_patch_single_command(
 
 /// R7：只读统计补丁涉及的文件清单与增删行数（stdin 传入补丁文本）。
 #[allow(dead_code)]
-pub fn apply_patch_numstat_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn apply_patch_numstat_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("apply"),
@@ -2981,7 +2981,7 @@ pub fn apply_patch_numstat_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsS
 
 /// R7：预检或应用补丁（工作区、`--index` 或 `--3way`，stdin 传入补丁文本）。
 #[allow(dead_code)]
-pub fn apply_patch_command(
+pub(crate) fn apply_patch_command(
     git: &Path,
     root: &Path,
     mode: crate::model::PatchApplyMode,
@@ -3003,7 +3003,7 @@ pub fn apply_patch_command(
     (git.to_path_buf(), args)
 }
 
-pub fn checkout_index_stage_command(
+pub(crate) fn checkout_index_stage_command(
     git: &Path,
     root: &Path,
     stage: &str,
@@ -3020,7 +3020,7 @@ pub fn checkout_index_stage_command(
     (git.to_path_buf(), args)
 }
 
-pub fn hash_object_command(git: &Path, root: &Path, path: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn hash_object_command(git: &Path, root: &Path, path: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("hash-object"),
@@ -3031,7 +3031,7 @@ pub fn hash_object_command(git: &Path, root: &Path, path: &Path) -> (PathBuf, Ve
     (git.to_path_buf(), args)
 }
 
-pub fn update_index_info_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn update_index_info_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("update-index"),
@@ -3040,7 +3040,7 @@ pub fn update_index_info_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsStr
     (git.to_path_buf(), args)
 }
 
-pub fn checkout_side_command(
+pub(crate) fn checkout_side_command(
     git: &Path,
     root: &Path,
     side: &str,
@@ -3056,7 +3056,7 @@ pub fn checkout_side_command(
     (git.to_path_buf(), args)
 }
 
-pub fn remove_path_command(git: &Path, root: &Path, paths: &[PathBuf]) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn remove_path_command(git: &Path, root: &Path, paths: &[PathBuf]) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("rm"),
@@ -3069,7 +3069,7 @@ pub fn remove_path_command(git: &Path, root: &Path, paths: &[PathBuf]) -> (PathB
     (git.to_path_buf(), args)
 }
 
-pub fn restore_worktree_command(
+pub(crate) fn restore_worktree_command(
     git: &Path,
     root: &Path,
     paths: &[PathBuf],
@@ -3088,7 +3088,7 @@ pub fn restore_worktree_command(
     (git.to_path_buf(), args)
 }
 
-pub fn head_match_command(
+pub(crate) fn head_match_command(
     git: &Path,
     root: &Path,
     cached: bool,
@@ -3110,7 +3110,7 @@ pub fn head_match_command(
     (git.to_path_buf(), args)
 }
 
-pub fn clean_files_command(git: &Path, root: &Path, paths: &[PathBuf]) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn clean_files_command(git: &Path, root: &Path, paths: &[PathBuf]) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
         OsString::from("clean"),
@@ -3125,7 +3125,7 @@ pub fn clean_files_command(git: &Path, root: &Path, paths: &[PathBuf]) -> (PathB
 
 /// R3：枚举 `refs/bisect/` 下的全部二分排查标记（bad / good-* / skip-*），兼容外部终端启动的 bisect。
 #[allow(dead_code)]
-pub fn bisect_refs_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn bisect_refs_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("for-each-ref"),
@@ -3137,7 +3137,7 @@ pub fn bisect_refs_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) 
 
 /// R3：只读计算剩余待测提交数与估计步数（`git rev-list --bisect-vars <bad> --not <good...>`）。
 #[allow(dead_code)]
-pub fn bisect_vars_command(
+pub(crate) fn bisect_vars_command(
     git: &Path,
     root: &Path,
     bad_oid: &str,
@@ -3158,7 +3158,7 @@ pub fn bisect_vars_command(
 
 /// R3：启动 Git Bisect（`git bisect start <bad> <good>`），仅传递参数数组。
 #[allow(dead_code)]
-pub fn bisect_start_command(
+pub(crate) fn bisect_start_command(
     git: &Path,
     root: &Path,
     bad_oid: &str,
@@ -3176,7 +3176,7 @@ pub fn bisect_start_command(
 
 /// R3：标记二分排查结果（`git bisect good|bad|skip [oid]`）。
 #[allow(dead_code)]
-pub fn bisect_mark_command(
+pub(crate) fn bisect_mark_command(
     git: &Path,
     root: &Path,
     verdict: &str,
@@ -3192,7 +3192,7 @@ pub fn bisect_mark_command(
 
 /// R3：结束并重置 Git Bisect，回到 `BISECT_START` 记录的原分支/提交。
 #[allow(dead_code)]
-pub fn bisect_reset_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+pub(crate) fn bisect_reset_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = stash_prefix(root);
     args.extend([OsString::from("bisect"), OsString::from("reset")]);
     (git.to_path_buf(), args)
@@ -3200,7 +3200,7 @@ pub fn bisect_reset_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>)
 
 /// R4：只读 `git clean -n` 预览命令（绝不传 `-f` / `-ff`，天然跳过嵌套 Git 仓库）。
 #[allow(dead_code)]
-pub fn clean_preview_command(
+pub(crate) fn clean_preview_command(
     git: &Path,
     root: &Path,
     include_directories: bool,
@@ -3229,7 +3229,7 @@ pub fn clean_preview_command(
 
 /// R4：精确路径清理未跟踪文件（单 `-f`，绝不传 `-ff` 以跳过嵌套 Git 仓库）。
 #[allow(dead_code)]
-pub fn clean_untracked_command(
+pub(crate) fn clean_untracked_command(
     git: &Path,
     root: &Path,
     include_directories: bool,
@@ -3253,7 +3253,7 @@ pub fn clean_untracked_command(
 
 // cdylib 不会把仅测试调用算作可达，避免 dead_code 挡住 clippy。
 #[allow(dead_code)]
-pub fn assert_structured(program: &Path, args: &[OsString]) {
+pub(crate) fn assert_structured(program: &Path, args: &[OsString]) {
     let name = program
         .file_name()
         .and_then(|name| name.to_str())

@@ -1,0 +1,40 @@
+[package]
+name = "twiglane-integrations"
+version = "0.0.0"
+description = "Twiglane change requests, external tools, Cliora reviews and shared projects"
+edition = "2021"
+publish = false
+license = "UNLICENSED"
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+dirs = { workspace = true }
+dunce = { workspace = true }
+# 平台令牌只进系统钥匙串：v1 能力在 macOS 用 Keychain Services、Windows 用 Credential
+# Manager、*nix 用 Secret Service，并由该 feature 自动选择平台 store。
+keyring = { version = "4.2.0", default-features = false, features = ["v1"] }
+reqwest = { workspace = true, features = ["json"] }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
+twiglane-core = { workspace = true }
+twiglane-git = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Registry"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+twiglane-git = { workspace = true, features = ["test-support"] }

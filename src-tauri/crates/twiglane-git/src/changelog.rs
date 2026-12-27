@@ -38,13 +38,13 @@ use crate::model::{
 use crate::redact::redact_error_text;
 
 /// 剪贴板目标的提交数上限（初定值，实测后调参）。
-pub const CLIPBOARD_MAX_COMMITS: u64 = 5_000;
+pub(crate) const CLIPBOARD_MAX_COMMITS: u64 = 5_000;
 /// 剪贴板目标的输出字节上限。
-pub const CLIPBOARD_MAX_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const CLIPBOARD_MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// 远端 `changelogChunk` 每块最多返回的提交数（远低于 4 MiB 响应上限）。
 pub const CHUNK_LIMIT: u32 = 2_000;
 /// 远端一块的元数据字节预算：超过即提前结束这一块（下一块从实际条数继续），保证响应 < 4 MiB。
-pub const CHUNK_MAX_BYTES: usize = 3 * 1024 * 1024;
+pub(crate) const CHUNK_MAX_BYTES: usize = 3 * 1024 * 1024;
 /// 分块里单条说明 / 作者名的字符上限（只影响远端传输，正常提交远小于此）。
 const CHUNK_FIELD_MAX_CHARS: usize = 4_096;
 

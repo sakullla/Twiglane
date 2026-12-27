@@ -21,7 +21,7 @@ use crate::model::{
 };
 
 /// 列表最多返回的记录数。
-pub const REFLOG_LIMIT: usize = 100;
+pub(crate) const REFLOG_LIMIT: usize = 100;
 /// 预览里每一侧最多列出的提交数。
 const PREVIEW_LIMIT: usize = 100;
 const MAX_LISTED_PATHS: usize = 200;

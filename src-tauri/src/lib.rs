@@ -1,22 +1,15 @@
-mod change_request;
 mod cli;
-mod cliora;
-mod cliora_feedback;
+mod cliora_launch;
 mod exit_guard;
-mod external_tools;
 mod measure;
-mod remote_ssh;
-#[doc(hidden)]
-pub use remote_ssh::handle_ssh_host_key_callback;
-pub use git::rebase_editor::handle_rebase_editor;
-mod remote_ssh_sync;
-mod remote_worktree;
-pub mod remote_worktree_transport;
+mod remote_commands;
 mod terminal_events;
 mod update;
-mod workspaces;
 
+pub use git::rebase_editor::handle_rebase_editor;
 pub use measure::mark_process_start;
+#[doc(hidden)]
+pub use remote_ssh::handle_ssh_host_key_callback;
 
 use update::update_install_supported;
 
@@ -26,8 +19,10 @@ mod security;
 pub use twiglane_git::benchmark_git;
 
 // 共用包保持原有模块名，桌面端代码仍按 crate::git、crate::model 等路径引用。
-use twiglane_core::{atomic, error, model, redact, shutdown, state, watch, workspace_model};
-use twiglane_git::{self as git, remote_provision};
+use twiglane_core::{error, model, redact, shutdown, state, watch};
+use twiglane_git as git;
+use twiglane_integrations::{change_request, cliora, cliora_feedback, external_tools, workspaces};
+use twiglane_remote::{remote_ssh, remote_ssh_sync, remote_worktree};
 use twiglane_terminal as terminal;
 #[cfg(test)]
 use twiglane_git::test_support;
@@ -39,6 +34,7 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, Runtime, State, WindowEvent};
 
 use crate::error::AppError;
+use crate::git::local_save::{validate_local_save_path, write_bounded_local_file};
 use crate::git::ops::{self, Backend};
 use crate::git::runner::RealRunner;
 use crate::model::{
@@ -111,7 +107,7 @@ pub fn run() {
             app.manage(backend);
             app.manage(Arc::new(remote_worktree::RemoteWorktrees::new(dir.join("remote-worktrees"))));
             // Twiglane 自有 SSH 主机簿：产物目录随发行包，测试/开发可用环境变量指定。
-            let agent_artifacts = remote_ssh::RemoteSsh::artifacts_for(app.handle(), &dir);
+            let agent_artifacts = remote_ssh::RemoteSsh::artifacts_for(app.path().resource_dir().ok(), &dir);
             app.manage(Arc::new(remote_ssh::RemoteSsh::new(agent_artifacts)));
             // host-sync 会话与 helper 指向同一目录：桌面退出后仍能按 sessionRef 结算。
             app.manage(Arc::new(remote_ssh_sync::HostSync::new(
@@ -143,39 +139,39 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            remote_worktree::review::remote_review_begin,
-            remote_worktree::review::remote_review_accept,
-            remote_worktree::review::remote_review_end,
-            remote_worktree::review::remote_review_return,
-            remote_worktree::remote_worktree_targets,
-            remote_worktree::remote_worktree_open,
-            remote_worktree::remote_worktree_cancel_open,
-            remote_worktree::clone_task_progress,
-            remote_worktree::cancel_clone_task,
-            remote_worktree::remote_ssh_browse_open,
-            remote_worktree::remote_ssh_browse_list,
-            remote_worktree::remote_ssh_browse_close,
-            remote_worktree::remote_worktree_reconnect,
-            remote_worktree::remote_worktree_cancel_reconnect,
-            remote_worktree::remote_worktree_close,
-            remote_worktree::remote_worktree_status,
-            remote_worktree::remote_worktree_diff,
-            remote_worktree::remote_worktree_write,
-            remote_worktree::remote_worktree_recover,
-            remote_worktree::remote_worktree_call,
-            remote_worktree::remote_change_request,
-            remote_worktree::remote_worktree_file_copy,
-            remote_worktree::remote_worktree_events,
-            remote_worktree::remote_worktree_cancel_reads,
-            remote_ssh::remote_ssh_settings,
-            remote_ssh::set_remote_ssh_enabled,
-            remote_ssh::remote_ssh_save_target,
-            remote_ssh::remote_ssh_delete_target,
-            remote_ssh::remote_ssh_set_password,
-            remote_ssh::remote_ssh_delete_password,
-            remote_ssh::remote_ssh_test,
-            remote_ssh::remote_ssh_cancel,
-            remote_ssh::remote_ssh_install_agent,
+            remote_commands::remote_review_begin,
+            remote_commands::remote_review_accept,
+            remote_commands::remote_review_end,
+            remote_commands::remote_review_return,
+            remote_commands::remote_worktree_targets,
+            remote_commands::remote_worktree_open,
+            remote_commands::remote_worktree_cancel_open,
+            remote_commands::clone_task_progress,
+            remote_commands::cancel_clone_task,
+            remote_commands::remote_ssh_browse_open,
+            remote_commands::remote_ssh_browse_list,
+            remote_commands::remote_ssh_browse_close,
+            remote_commands::remote_worktree_reconnect,
+            remote_commands::remote_worktree_cancel_reconnect,
+            remote_commands::remote_worktree_close,
+            remote_commands::remote_worktree_status,
+            remote_commands::remote_worktree_diff,
+            remote_commands::remote_worktree_write,
+            remote_commands::remote_worktree_recover,
+            remote_commands::remote_worktree_call,
+            remote_commands::remote_change_request,
+            remote_commands::remote_worktree_file_copy,
+            remote_commands::remote_worktree_events,
+            remote_commands::remote_worktree_cancel_reads,
+            remote_commands::remote_ssh_settings,
+            remote_commands::set_remote_ssh_enabled,
+            remote_commands::remote_ssh_save_target,
+            remote_commands::remote_ssh_delete_target,
+            remote_commands::remote_ssh_set_password,
+            remote_commands::remote_ssh_delete_password,
+            remote_commands::remote_ssh_test,
+            remote_commands::remote_ssh_cancel,
+            remote_commands::remote_ssh_install_agent,
             detect_git,
             set_git_executable,
             clear_git_executable,
@@ -497,7 +493,7 @@ fn cliora_review_receipt<R: Runtime>(
         url
     };
     // 回执只是告诉 cliora 结果，用户此刻要在 Twiglane 里审查：不把 cliora 切到前台。
-    cliora::notify_cliora(&app, &url)
+    cliora_launch::notify_cliora(&app, &url)
 }
 
 /// Hydrate the running process's bounded source state after a webview reload. No disk restore.
@@ -582,7 +578,7 @@ fn prepare_review_feedback<R: Runtime>(
     };
     let written = cliora_feedback::prepare(&cliora_feedback::feedback_dir(), feedback)?;
     let url = cliora_feedback::feedback_url(&written)?;
-    cliora::open_checked_cliora(&app, &url)?;
+    cliora_launch::open_checked_cliora(&app, &url)?;
     Ok(cliora_feedback::PreparedFeedback {
         feedback_id: written.feedback_id,
         digest: written.digest,
@@ -671,7 +667,7 @@ async fn cliora_review_return<R: Runtime>(
     };
     let url = cliora::source_event_url(&request, Some(revision), cliora::returned_url(&declaration)?)?;
     sources.remember_return(revision, &declaration)?;
-    cliora::open_in_cliora(&app, &url)?;
+    cliora_launch::open_in_cliora(&app, &url)?;
     Ok(ClioraReturnSent {
         worktree_state: worktree_state.as_str(),
         uncommitted: uncommitted.map(|count| u32::try_from(count).unwrap_or(u32::MAX)),
@@ -3351,23 +3347,8 @@ async fn change_request_prepare(
     let prepared = change_request::prepare(
         backend, &path, remote.as_deref(), generation, request_id, gitlab_instance_url.as_deref(),
     ).await?;
-    remember_gitlab_instance(backend, gitlab_instance_url.is_some(), &prepared);
+    change_request::remember_gitlab_instance(backend, gitlab_instance_url.is_some(), &prepared);
     Ok(prepared)
-}
-
-/// 用户本次手填的自建 GitLab 地址确认成功后记下来，下次同一远程主机自动沿用。
-/// 记不住只影响下次是否要再填一次，不影响这次创建。
-pub(crate) fn remember_gitlab_instance(
-    backend: &Backend,
-    manual: bool,
-    prepared: &change_request::ChangeRequestPrepare,
-) {
-    if !manual || prepared.remote_host.is_empty() {
-        return;
-    }
-    if let Some(url) = prepared.gitlab_instance_url() {
-        let _ = backend.store.save_gitlab_instance(&prepared.remote_host, url);
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3653,54 +3634,6 @@ async fn terminate_terminals<R: Runtime>(
 
 /// R11：本地审阅 Markdown 导出文件大小上限（4 MiB）。
 const MAX_REVIEW_MARKDOWN_BYTES: usize = 4 * 1024 * 1024;
-
-pub(crate) fn validate_local_save_path(path: &str) -> Result<PathBuf, AppError> {
-    let target = ops::validate_input_path(path)?;
-    if target.is_dir() {
-        return Err(AppError::new(
-            "not_file",
-            "目标路径是目录，未写入文件。",
-        ));
-    }
-    let Some(parent) = target.parent() else {
-        return Err(AppError::new(
-            "invalid_path",
-            "目标文件路径缺少父目录，未写入文件。",
-        ));
-    };
-    if !parent.exists() || !parent.is_dir() {
-        return Err(AppError::new(
-            "path_missing",
-            "目标目录不存在，未写入文件。",
-        ));
-    }
-    Ok(target)
-}
-
-pub(crate) fn write_bounded_local_file(
-    path: &str,
-    bytes: &[u8],
-    max_bytes: usize,
-    label: &str,
-) -> Result<(PathBuf, u64), AppError> {
-    if bytes.len() > max_bytes {
-        return Err(AppError::new(
-            "file_too_large",
-            format!("{label}超过 4 MiB 上限，未写入文件。"),
-        ));
-    }
-    let target = validate_local_save_path(path)?;
-    crate::atomic::atomic_write(&target, bytes).map_err(|error| {
-        AppError::new(
-            "file_write_failed",
-            format!(
-                "无法保存{label}：{}",
-                crate::redact::redact_error_text(&error.to_string())
-            ),
-        )
-    })?;
-    Ok((target, bytes.len() as u64))
-}
 
 fn read_bounded_patch_file(path: &str) -> Result<crate::model::ReadPatchFileResult, AppError> {
     use std::io::Read;
@@ -6450,5 +6383,5 @@ async fn workspace_preview_link(state: State<'_, Arc<Backend>>, url: String) -> 
 }
 #[tauri::command]
 fn workspace_open_in_cliora<R: Runtime>(app: AppHandle<R>, path: String, repository_id: String) -> Result<(), AppError> {
-    workspaces::open_in_cliora(&app, &path, &repository_id)
+    cliora_launch::open_workspace(&app, &path, &repository_id)
 }

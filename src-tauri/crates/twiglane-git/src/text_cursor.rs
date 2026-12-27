@@ -16,7 +16,7 @@ struct Entry {
 }
 
 impl TextCursorCache {
-    pub fn nearest(&self, path: &Path, version: &str, line: u64) -> (u64, u64) {
+    pub(crate) fn nearest(&self, path: &Path, version: &str, line: u64) -> (u64, u64) {
         let mut entries = self.0.lock().unwrap_or_else(|error| error.into_inner());
         entries.retain(|entry| entry.path != path || entry.version == version);
         let Some(index) = entries.iter().position(|entry| entry.path == path) else {

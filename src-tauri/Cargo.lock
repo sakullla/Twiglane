@@ -5007,18 +5007,9 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 name = "twiglane"
 version = "0.3.99"
 dependencies = [
- "base64 0.22.1",
- "dirs",
  "dunce",
- "flate2",
- "keyring",
- "libc",
- "memchr",
- "reqwest",
- "rustls",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tauri",
  "tauri-build",
  "tauri-plugin-deep-link",
@@ -5027,14 +5018,13 @@ dependencies = [
  "tauri-plugin-process",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
- "tempfile",
  "tokio",
  "twiglane-core",
  "twiglane-git",
+ "twiglane-integrations",
+ "twiglane-remote",
  "twiglane-terminal",
  "uuid",
- "windows 0.62.2",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5079,6 +5069,51 @@ dependencies = [
  "windows-core 0.62.2",
  "windows-sys 0.61.2",
  "zip",
+]
+
+[[package]]
+name = "twiglane-integrations"
+version = "0.0.0"
+dependencies = [
+ "dirs",
+ "dunce",
+ "keyring",
+ "libc",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "twiglane-core",
+ "twiglane-git",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "twiglane-remote"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "dirs",
+ "flate2",
+ "libc",
+ "memchr",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "twiglane-core",
+ "twiglane-git",
+ "twiglane-integrations",
+ "twiglane-terminal",
+ "uuid",
+ "windows 0.62.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

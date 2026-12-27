@@ -15,7 +15,7 @@ use crate::schedule::internal_request_id;
 use crate::model::{SubmoduleDiff, SubmoduleEntry, SubmoduleList, SubmoduleState};
 
 /// 一次最多更新的子模块数。
-pub const MAX_SUBMODULE_PATHS: usize = 200;
+pub(crate) const MAX_SUBMODULE_PATHS: usize = 200;
 
 /// 只读：顶层子模块与状态。没有子模块时返回空列表。
 pub async fn submodule_list(
@@ -86,7 +86,7 @@ pub async fn submodule_list(
 }
 
 /// 把 `ls-files --unmerged -z` 里出现的 gitlink（模式 160000）标为冲突。
-pub fn mark_unmerged(entries: &mut [SubmoduleEntry], raw: &[u8]) {
+pub(crate) fn mark_unmerged(entries: &mut [SubmoduleEntry], raw: &[u8]) {
     let conflicted: HashSet<&[u8]> = raw
         .split(|byte| *byte == 0)
         .filter_map(|record| {
@@ -111,7 +111,7 @@ fn apply_recorded(entries: &mut [SubmoduleEntry], cached: Vec<SubmoduleEntry>) {
 }
 
 /// 解析 `git submodule status`：`<状态字符><提交> <路径>[ (<describe>)]`。
-pub fn parse_submodule_status(text: &str) -> Vec<SubmoduleEntry> {
+pub(crate) fn parse_submodule_status(text: &str) -> Vec<SubmoduleEntry> {
     text.lines()
         .filter_map(|line| {
             let mut chars = line.chars();
@@ -151,7 +151,7 @@ pub fn parse_submodule_status(text: &str) -> Vec<SubmoduleEntry> {
 }
 
 /// 从单文件补丁里认出 gitlink：头部有 160000 模式，正文是 `Subproject commit <oid>` 行。
-pub fn submodule_diff(raw: &[u8]) -> Option<SubmoduleDiff> {
+pub(crate) fn submodule_diff(raw: &[u8]) -> Option<SubmoduleDiff> {
     let text = std::str::from_utf8(raw).ok()?;
     let gitlink = text.lines().take_while(|line| !line.starts_with("@@")).any(|line| {
         line.starts_with("index ") && line.ends_with(" 160000")
@@ -190,7 +190,7 @@ fn gitlink_oid(value: &str) -> (String, bool) {
 }
 
 /// gitlink 差异的一句话说明，新旧提交只显示短 Hash。
-pub fn submodule_summary(change: &SubmoduleDiff) -> String {
+pub(crate) fn submodule_summary(change: &SubmoduleDiff) -> String {
     let short = |oid: &str| oid.chars().take(8).collect::<String>();
     let base = match (&change.old_oid, &change.new_oid) {
         (Some(old), Some(new)) if old == new => format!("子模块仍指向 {}。", short(old)),
@@ -209,7 +209,7 @@ pub fn submodule_summary(change: &SubmoduleDiff) -> String {
 /// 更新前的核对：路径必须是当前列表里的子模块，不能处于冲突；
 /// 子模块内已跟踪文件有未提交修改时整体拒绝，不覆盖。`dirty_status` 是
 /// `submodule_dirty_command` 的输出（porcelain v2，`--ignore-submodules=none`）。
-pub fn check_update_targets(
+pub(crate) fn check_update_targets(
     paths: &[String],
     list: &[SubmoduleEntry],
     dirty_status: &[u8],

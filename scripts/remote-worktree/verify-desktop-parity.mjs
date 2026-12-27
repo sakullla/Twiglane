@@ -7,10 +7,10 @@ import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 export const format = "twiglane-remote-worktree-evidence/v2";
 export const scope = "development-native-ssh-smoke";
 export const testName = "real_v2_opens_native_and_cliora_task";
-export const testSource = "src-tauri/src/remote_worktree/live.rs";
+export const testSource = "src-tauri/crates/twiglane-remote/src/remote_worktree/live.rs";
 const cargoArgs = [
   "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml",
-  "--lib", testName, "--", "--ignored", "--nocapture",
+  "--package", "twiglane-remote", "--lib", testName, "--", "--ignored", "--nocapture",
 ];
 export const command = ["cargo", ...cargoArgs].join(" ");
 export const sourcePaths = {

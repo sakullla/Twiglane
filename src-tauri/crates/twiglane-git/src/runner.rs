@@ -10,8 +10,8 @@ use tokio::process::Command;
 
 use crate::shutdown::Shutdown;
 
-pub const MAX_GIT_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
-pub const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const MAX_GIT_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessOutput {
@@ -170,7 +170,7 @@ impl Default for RealRunner {
 }
 
 impl RealRunner {
-    pub fn base_request(
+    pub(crate) fn base_request(
         &self,
         program: PathBuf,
         args: Vec<std::ffi::OsString>,
@@ -198,7 +198,7 @@ impl ProcessRunner for RealRunner {
     }
 }
 
-pub const SSH_BATCH_COMMAND: &str = "ssh -o BatchMode=yes";
+pub(crate) const SSH_BATCH_COMMAND: &str = "ssh -o BatchMode=yes";
 
 pub(crate) fn apply_noninteractive(
     command: &mut Command,
@@ -221,7 +221,7 @@ pub(crate) fn apply_noninteractive(
     }
 }
 
-pub async fn run_process(request: RunRequest) -> Result<ProcessOutput, RunnerError> {
+pub(crate) async fn run_process(request: RunRequest) -> Result<ProcessOutput, RunnerError> {
     if request.shutdown.is_cancelled()
         || request
             .cancel

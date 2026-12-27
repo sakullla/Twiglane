@@ -30,9 +30,9 @@ use crate::model::{
 };
 
 /// 忽略规则文件大小上限。
-pub const MAX_IGNORE_FILE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_IGNORE_FILE_BYTES: usize = 1024 * 1024;
 /// 「被忽略但仍跟踪」最多返回的条数；也是单次取消跟踪的路径上限。
-pub const MAX_IGNORED_TRACKED: usize = 5_000;
+pub(crate) const MAX_IGNORED_TRACKED: usize = 5_000;
 const MAX_GIT_PATH_BYTES: usize = 64 * 1024;
 const MAX_STDERR_BYTES: usize = 16 * 1024;
 

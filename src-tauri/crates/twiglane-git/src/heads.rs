@@ -186,7 +186,7 @@ pub struct WorktreeOverview {
 
 /// `git worktree list --porcelain` 的一条记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorktreeEntry {
+pub(crate) struct WorktreeEntry {
     pub path: PathBuf,
     pub head: Option<String>,
     pub branch: Option<String>,
@@ -198,7 +198,7 @@ pub struct WorktreeEntry {
 }
 
 /// 解析工作区列表：空行分隔记录，路径原样给出（porcelain 不做引号转义）。
-pub fn parse_worktree_list(text: &str) -> Vec<WorktreeEntry> {
+pub(crate) fn parse_worktree_list(text: &str) -> Vec<WorktreeEntry> {
     let mut entries: Vec<WorktreeEntry> = Vec::new();
     let mut current: Option<WorktreeEntry> = None;
     for line in text.lines() {

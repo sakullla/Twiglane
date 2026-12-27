@@ -26,24 +26,23 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tauri::ipc::Channel;
-use tauri::{AppHandle, Manager, State};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 use uuid::Uuid;
 
-use crate::change_request::credential::validate_ssh_password;
+use crate::change_request::validate_ssh_password;
 use crate::change_request::{CredentialStore, KeyringStore};
 use crate::error::AppError;
 use crate::git::ops::Backend;
 use crate::remote_worktree_transport::ScopedChild;
 use crate::state::{AppStore, SshTarget};
+use crate::Channel;
 
 use config::Snapshot;
 
 type Result<T> = std::result::Result<T, AppError>;
-type Managed<'a> = State<'a, Arc<RemoteSsh>>;
-type BackendState<'a> = State<'a, Arc<Backend>>;
+type Managed<'a> = &'a Arc<RemoteSsh>;
+type BackendState<'a> = &'a Arc<Backend>;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(120);
 /// 单次命令的诊断输出上限；超限即视为协议异常。
@@ -408,7 +407,7 @@ struct InstallOffer {
 }
 
 /// 应用管理的远程 SSH 状态：进行中的测试/安装（可取消）与待确认的安装。
-pub(crate) struct RemoteSsh {
+pub struct RemoteSsh {
     artifacts: PathBuf,
     exec: SshExec,
     running: Mutex<HashMap<String, tokio::task::AbortHandle>>,
@@ -416,7 +415,7 @@ pub(crate) struct RemoteSsh {
 }
 
 impl RemoteSsh {
-    pub(crate) fn new(artifacts: PathBuf) -> Self {
+    pub fn new(artifacts: PathBuf) -> Self {
         Self {
             artifacts,
             exec: SshExec::default(),
@@ -426,14 +425,11 @@ impl RemoteSsh {
     }
 
     /// 产物目录：开发/测试可显式指定，发行包放在资源目录的 `agent-v2`。
-    pub(crate) fn artifacts_for(app: &AppHandle, data: &Path) -> PathBuf {
+    pub fn artifacts_for(resources: Option<PathBuf>, data: &Path) -> PathBuf {
         if let Some(path) = std::env::var_os("TWIGLANE_AGENT_V2_DIR") {
             return PathBuf::from(path);
         }
-        app.path()
-            .resource_dir()
-            .map(|dir| dir.join("agent-v2"))
-            .unwrap_or_else(|_| data.join("agent-v2"))
+        resources.as_deref().unwrap_or(data).join("agent-v2")
     }
 
     fn register(&self, request_id: &str, abort: tokio::task::AbortHandle) -> Result<()> {
@@ -767,7 +763,7 @@ async fn upload(
     let command = probe.shell.install(&offer.digest, true)?;
     let connection = spawn_connection(context, target, &command, Some(&offer.peer_revision), None).await?;
     upload_bytes(connection, &offer.digest, &bytes, &|sent, total| {
-        let _ = progress.send(InstallProgress {
+        progress.send(InstallProgress {
             phase: "installing",
             sent_bytes: sent,
             total_bytes: total,
@@ -847,12 +843,11 @@ fn offer_bytes(context: &Context<'_>, digest: &str) -> Result<Vec<u8>> {
 #[cfg(all(test, unix))]
 mod tests;
 
-#[tauri::command(rename_all = "camelCase")]
 pub async fn remote_ssh_settings(
     backend: BackendState<'_>,
     state: Managed<'_>,
 ) -> Result<Settings> {
-    let context = Context::new(&backend.store, &state);
+    let context = Context::new(&backend.store, state);
     let targets = context.store.remote_ssh_targets();
     let passwords: Vec<bool> = targets
         .iter()
@@ -868,13 +863,11 @@ pub async fn remote_ssh_settings(
     })
 }
 
-#[tauri::command(rename_all = "camelCase")]
 pub async fn set_remote_ssh_enabled(backend: BackendState<'_>, enabled: bool) -> Result<()> {
     // 只写开关：不删除主机、不删除密码，也不动进行中的会话。
     backend.store.set_remote_ssh_enabled(enabled)
 }
 
-#[tauri::command(rename_all = "camelCase")]
 pub async fn remote_ssh_save_target(
     backend: BackendState<'_>,
     state: Managed<'_>,
@@ -884,17 +877,16 @@ pub async fn remote_ssh_save_target(
     let mut target = target;
     target.revision = 0;
     let saved = backend.store.save_remote_ssh_target(target)?;
-    let context = Context::new(&backend.store, &state);
+    let context = Context::new(&backend.store, state);
     Ok(TargetView::of(&saved, context.has_password(&saved.id)))
 }
 
-#[tauri::command(rename_all = "camelCase")]
 pub async fn remote_ssh_delete_target(
     backend: BackendState<'_>,
     state: Managed<'_>,
     target_id: String,
 ) -> Result<()> {
-    let context = Context::new(&backend.store, &state);
+    let context = Context::new(&backend.store, state);
     if backend.store.delete_remote_ssh_target(&target_id)? {
         // 主机记录删了，密码条目也不该留下；失败时如实报错，而不是静默忽略。
         context
@@ -905,7 +897,6 @@ pub async fn remote_ssh_delete_target(
     Ok(())
 }
 
-#[tauri::command(rename_all = "camelCase")]
 pub async fn remote_ssh_set_password(
     backend: BackendState<'_>,
     state: Managed<'_>,
@@ -913,7 +904,7 @@ pub async fn remote_ssh_set_password(
     password: String,
 ) -> Result<()> {
     validate_ssh_password(&password)?;
-    let context = Context::new(&backend.store, &state);
+    let context = Context::new(&backend.store, state);
     if context.store.remote_ssh_target(&target_id).is_none() {
         return Err(target_missing());
     }
@@ -923,13 +914,12 @@ pub async fn remote_ssh_set_password(
         .map_err(|failure| failure.into_error())
 }
 
-#[tauri::command(rename_all = "camelCase")]
 pub async fn remote_ssh_delete_password(
     backend: BackendState<'_>,
     state: Managed<'_>,
     target_id: String,
 ) -> Result<()> {
-    let context = Context::new(&backend.store, &state);
+    let context = Context::new(&backend.store, state);
     context
         .credentials
         .delete(&target_id)
@@ -941,7 +931,6 @@ fn uuid(value: &str) -> bool {
 }
 
 /// 可取消的连接测试：探测只读，取消后不会留下任何远端改动。
-#[tauri::command(rename_all = "camelCase")]
 pub async fn remote_ssh_test(
     state: Managed<'_>,
     backend: BackendState<'_>,
@@ -951,8 +940,8 @@ pub async fn remote_ssh_test(
     if !uuid(&request_id) {
         return Err(invalid_request());
     }
-    let ssh = Arc::clone(state.inner());
-    let backend = Arc::clone(backend.inner());
+    let ssh = Arc::clone(state);
+    let backend = Arc::clone(backend);
     let key = request_id.clone();
     let join = tokio::spawn(async move {
         let context = Context::new(&backend.store, &ssh);
@@ -967,7 +956,6 @@ pub async fn remote_ssh_test(
     result.map_err(|_| AppError::new("remote_cancelled", "连接测试已取消。"))?
 }
 
-#[tauri::command(rename_all = "camelCase")]
 pub fn remote_ssh_cancel(state: Managed<'_>, request_id: String) {
     if let Some(abort) = state
         .running
@@ -992,7 +980,6 @@ pub struct InstallRequest {
 
 /// 安装远端组件：先探测目标，再按 system/architecture 选签名产物。
 /// 已安装且能握手的组件直接复用（不重复传输）；否则必须显式确认后原子替换。
-#[tauri::command(rename_all = "camelCase")]
 pub async fn remote_ssh_install_agent(
     state: Managed<'_>,
     backend: BackendState<'_>,
@@ -1002,8 +989,8 @@ pub async fn remote_ssh_install_agent(
     if !uuid(&request.request_id) || request.peer_revision.len() != 64 {
         return Err(invalid_request());
     }
-    let ssh = Arc::clone(state.inner());
-    let backend = Arc::clone(backend.inner());
+    let ssh = Arc::clone(state);
+    let backend = Arc::clone(backend);
     let key = request.request_id.clone();
     let join = tokio::spawn(async move {
         let context = Context::new(&backend.store, &ssh);

@@ -16,7 +16,7 @@ use crate::schedule::{internal_request_id, CommandSpec, GitJob, JobKind, WriteGu
 use crate::model::{ChangeKind, FileChange, LineStat};
 
 /// 字节数的人读写法：1023 B、1.5 KB、12 KB、3.4 MB。与前端 formatBytes 同一口径。
-pub fn format_size(bytes: u64) -> String {
+pub(crate) fn format_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     if bytes < 1024 {
         return format!("{bytes} B");
@@ -35,7 +35,7 @@ pub fn format_size(bytes: u64) -> String {
 }
 
 /// 二进制差异的一句摘要：说明前后大小，读不到时只说有变化。
-pub fn binary_summary(old_size: Option<u64>, new_size: Option<u64>) -> String {
+pub(crate) fn binary_summary(old_size: Option<u64>, new_size: Option<u64>) -> String {
     match (old_size, new_size) {
         (Some(old), Some(new)) => format!(
             "二进制文件有变化：{} → {}。",
@@ -49,7 +49,7 @@ pub fn binary_summary(old_size: Option<u64>, new_size: Option<u64>) -> String {
 }
 
 /// 行数两侧都是未知时就是二进制（`git diff --numstat` 记作 `-\t-`）。
-pub fn is_binary(stat: &LineStat) -> bool {
+pub(crate) fn is_binary(stat: &LineStat) -> bool {
     stat.additions.is_none() && stat.deletions.is_none()
 }
 
@@ -138,7 +138,7 @@ fn collect_tree_sizes(tree: &str, paths: &HashSet<&str>, stdout: &[u8]) -> HashM
 }
 
 /// 读取一批对象的大小（只读，走调度器的读名额）。失败时返回空表。
-pub async fn object_sizes(
+pub(crate) async fn object_sizes(
     backend: &Backend,
     git: &Path,
     root: &Path,
@@ -204,7 +204,7 @@ pub async fn object_sizes(
 }
 
 /// 写锁内的同一读取，走 guard.run，避免再进调度器造成死锁。
-pub async fn object_sizes_guard(
+pub(crate) async fn object_sizes_guard(
     guard: &mut WriteGuard<'_, RealRunner>,
     git: &Path,
     root: &Path,
@@ -259,29 +259,29 @@ pub async fn object_sizes_guard(
 }
 
 /// 工作区里的文件大小；不存在、不是普通文件（符号链接、目录）时为空。
-pub fn worktree_size(root: &Path, path: &str) -> Option<u64> {
+pub(crate) fn worktree_size(root: &Path, path: &str) -> Option<u64> {
     let relative = safe_relative(path).ok()?;
     let meta = root.join(relative).symlink_metadata().ok()?;
     meta.is_file().then_some(meta.len())
 }
 
 /// `HEAD:<路径>`：已暂存改动的「改动前」。
-pub fn head_name(path: &str) -> String {
+pub(crate) fn head_name(path: &str) -> String {
     format!("HEAD:{path}")
 }
 
 /// `:<路径>`：索引里的版本，既是已暂存改动的「改动后」，也是未暂存改动的「改动前」。
-pub fn index_name(path: &str) -> String {
+pub(crate) fn index_name(path: &str) -> String {
     format!(":{path}")
 }
 
 /// `<提交>:<路径>`：提交或父提交里的版本。
-pub fn tree_name(tree: &str, path: &str) -> String {
+pub(crate) fn tree_name(tree: &str, path: &str) -> String {
     format!("{tree}:{path}")
 }
 
 /// 状态里每个二进制条目需要的对象名：已暂存看 HEAD 与索引，未暂存看索引（另一侧是工作区文件）。
-pub fn status_requests(files: &[FileChange]) -> Vec<String> {
+pub(crate) fn status_requests(files: &[FileChange]) -> Vec<String> {
     let mut names = Vec::new();
     for file in files {
         if file.untracked {
@@ -303,7 +303,7 @@ pub fn status_requests(files: &[FileChange]) -> Vec<String> {
 }
 
 /// 把读到的大小填回状态里的二进制条目。删除、新增时缺的一侧留空。
-pub fn apply_status_sizes(root: &Path, files: &mut [FileChange], sizes: &HashMap<String, u64>) {
+pub(crate) fn apply_status_sizes(root: &Path, files: &mut [FileChange], sizes: &HashMap<String, u64>) {
     for file in files {
         if file.untracked {
             if let Some(stat) = file.unstaged_lines.as_mut().filter(|stat| is_binary(stat)) {
@@ -333,7 +333,7 @@ pub fn apply_status_sizes(root: &Path, files: &mut [FileChange], sizes: &HashMap
 }
 
 /// 状态读取后补二进制大小（不持写锁）。
-pub async fn decorate_status_sizes(
+pub(crate) async fn decorate_status_sizes(
     backend: &Backend,
     git: &Path,
     root: &Path,
@@ -349,7 +349,7 @@ pub async fn decorate_status_sizes(
 }
 
 /// 写锁内补二进制大小。
-pub async fn decorate_status_sizes_guard(
+pub(crate) async fn decorate_status_sizes_guard(
     guard: &mut WriteGuard<'_, RealRunner>,
     git: &Path,
     root: &Path,

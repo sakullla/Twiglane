@@ -51,7 +51,7 @@ impl std::fmt::Debug for HttpCredential {
 /// Git 的提示形如 `Authentication failed for 'https://host/a.git/'`、
 /// `could not read Username for 'https://host': terminal prompts disabled`。
 /// 地址里的用户信息（可能已被脱敏）不进入目标。
-pub fn auth_target_in(text: &str) -> Option<AuthTarget> {
+pub(crate) fn auth_target_in(text: &str) -> Option<AuthTarget> {
     text.split('\'').find_map(|part| {
         let lower = part.trim().to_ascii_lowercase();
         let (scheme, rest) = if let Some(rest) = lower.strip_prefix("https://") {
@@ -66,7 +66,7 @@ pub fn auth_target_in(text: &str) -> Option<AuthTarget> {
 }
 
 /// 同步操作这一次 Git 进程的认证环境变量。没有凭据时为空；有凭据但缺少认证目标时拒绝。
-pub fn sync_auth_env(credential: Option<&HttpCredential>) -> Result<Vec<(OsString, OsString)>, AppError> {
+pub(crate) fn sync_auth_env(credential: Option<&HttpCredential>) -> Result<Vec<(OsString, OsString)>, AppError> {
     let Some(credential) = credential else {
         return Ok(Vec::new());
     };
@@ -79,7 +79,7 @@ pub fn sync_auth_env(credential: Option<&HttpCredential>) -> Result<Vec<(OsStrin
     auth_env(&target.origin_url(), credential)
 }
 
-pub fn validate_credential(credential: &HttpCredential) -> Result<(), AppError> {
+pub(crate) fn validate_credential(credential: &HttpCredential) -> Result<(), AppError> {
     let bad = |text: &str| {
         text.len() > MAX_FIELD || text.chars().any(|c| c == '\n' || c == '\r' || c == '\0')
     };
@@ -120,7 +120,7 @@ pub fn auth_env(url: &str, credential: &HttpCredential) -> Result<Vec<(OsString,
 }
 
 /// `git credential approve` 的标准输入。
-pub fn approve_input(url: &str, credential: &HttpCredential) -> Option<Vec<u8>> {
+pub(crate) fn approve_input(url: &str, credential: &HttpCredential) -> Option<Vec<u8>> {
     let (protocol, host) = http_origin(url)?;
     validate_credential(credential).ok()?;
     Some(

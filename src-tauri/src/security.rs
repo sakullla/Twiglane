@@ -342,6 +342,8 @@ pub(crate) fn capabilities_grant_only_explicit_terminal_ipc_not_a_generic_shell(
         "Cargo.toml",
         "crates/twiglane-core/Cargo.toml",
         "crates/twiglane-git/Cargo.toml",
+        "crates/twiglane-integrations/Cargo.toml",
+        "crates/twiglane-remote/Cargo.toml",
         "crates/twiglane-terminal/Cargo.toml",
         "crates/twiglane-test-support/Cargo.toml",
         "../remote-agent/v2/Cargo.toml",
@@ -400,9 +402,11 @@ fn assert_source_has_no_shell(root: &Path) {
     assert!(!files.is_empty(), "没有扫描到任何源码");
     for known in [
         "src/lib.rs",
-        "src/remote_ssh/transport.rs",
+        "src/remote_commands.rs",
         "crates/twiglane-core/src/state.rs",
         "crates/twiglane-git/src/runner.rs",
+        "crates/twiglane-integrations/src/external_tools.rs",
+        "crates/twiglane-remote/src/remote_ssh/transport.rs",
         "crates/twiglane-terminal/src/lib.rs",
         "crates/twiglane-test-support/src/lib.rs",
         "../remote-agent/v2/src/server.rs",

@@ -26,7 +26,7 @@ pub fn parse_status(bytes: &[u8]) -> Result<StatusSnapshot, AppError> {
 
 /// The switcher needs counts, not an owned path and FileChange for every file.
 #[derive(Debug, Default)]
-pub struct StatusSummary {
+pub(crate) struct StatusSummary {
     pub branch: BranchInfo,
     pub changed: u32,
     pub staged: u32,
@@ -35,7 +35,7 @@ pub struct StatusSummary {
     pub conflicted: u32,
 }
 
-pub fn parse_status_summary(bytes: &[u8]) -> Result<StatusSummary, AppError> {
+pub(crate) fn parse_status_summary(bytes: &[u8]) -> Result<StatusSummary, AppError> {
     let mut summary = StatusSummary::default();
     summary.branch = visit_status(bytes, |file| {
         summary.changed += 1;

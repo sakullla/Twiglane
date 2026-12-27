@@ -32,7 +32,7 @@ pub struct GitLocator {
 }
 
 impl GitLocator {
-    pub fn from_configured(path: Option<String>) -> Self {
+    pub(crate) fn from_configured(path: Option<String>) -> Self {
         Self {
             configured: path.map(PathBuf::from),
             resolved: None,
@@ -43,21 +43,21 @@ impl GitLocator {
         self.resolved.as_ref()
     }
 
-    pub fn set_resolved(&mut self, resolved: ResolvedGit) {
+    pub(crate) fn set_resolved(&mut self, resolved: ResolvedGit) {
         self.configured = Some(resolved.path.clone());
         self.resolved = Some(resolved);
     }
 
-    pub fn clear_override(&mut self) {
+    pub(crate) fn clear_override(&mut self) {
         self.configured = None;
         self.resolved = None;
     }
 
-    pub fn configured_path(&self) -> Option<PathBuf> {
+    pub(crate) fn configured_path(&self) -> Option<PathBuf> {
         self.configured.clone()
     }
 
-    pub fn apply_detection(&mut self, expected: Option<PathBuf>, detection: Detection) -> GitInfo {
+    pub(crate) fn apply_detection(&mut self, expected: Option<PathBuf>, detection: Detection) -> GitInfo {
         if self.configured != expected {
             return self.info();
         }
@@ -124,13 +124,13 @@ impl GitLocator {
     }
 }
 
-pub enum Detection {
+pub(crate) enum Detection {
     Resolved(ResolvedGit),
     OverrideFailed { path: String, message: String },
     Missing,
 }
 
-pub async fn detect_git_binary(
+pub(crate) async fn detect_git_binary(
     runner: &RealRunner,
     shutdown: &Arc<Shutdown>,
     configured: Option<PathBuf>,
@@ -155,7 +155,7 @@ pub async fn detect_git_binary(
     Detection::Missing
 }
 
-pub async fn validate_git(
+pub(crate) async fn validate_git(
     runner: &RealRunner,
     shutdown: &Arc<Shutdown>,
     path: &Path,
@@ -202,7 +202,7 @@ pub async fn validate_git(
     Ok(resolved)
 }
 
-pub fn parse_git_version(text: &str) -> Result<ResolvedGit, AppError> {
+pub(crate) fn parse_git_version(text: &str) -> Result<ResolvedGit, AppError> {
     let Some(captures) = VERSION_RE.captures(text) else {
         return Err(AppError::new(
             "git_invalid",

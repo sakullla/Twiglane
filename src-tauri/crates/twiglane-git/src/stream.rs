@@ -29,21 +29,21 @@ use crate::model::GitActivityKind;
 use crate::shutdown::Shutdown;
 
 /// `jobId` 的长度上限：前端生成的短标识（如 UUID 或 `changelog-<n>`）。
-pub const MAX_JOB_ID_LEN: usize = 64;
+pub(crate) const MAX_JOB_ID_LEN: usize = 64;
 /// 默认空闲超时：这么久没有任何 stdout 输出即判定卡死。
-pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// stderr 只保留前这么多字节（其余照常读走丢弃，避免管道写满卡住子进程）。
-pub const STDERR_LIMIT: usize = 64 * 1024;
+pub(crate) const STDERR_LIMIT: usize = 64 * 1024;
 /// 单条记录的上限：超过即视为输出异常（正常的提交元数据、路径远小于此）。
-pub const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 /// 进度回报节奏：每这么多条或每 [`PROGRESS_INTERVAL`] 一次。
-pub const PROGRESS_EVERY: u64 = 1_000;
-pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+pub(crate) const PROGRESS_EVERY: u64 = 1_000;
+pub(crate) const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 
 /// 校验前端给出的任务标识：1–64 个 ASCII 字母、数字、下划线或连字符。
-pub fn validate_job_id(job_id: &str) -> Result<(), AppError> {
+pub(crate) fn validate_job_id(job_id: &str) -> Result<(), AppError> {
     let valid = !job_id.is_empty()
         && job_id.len() <= MAX_JOB_ID_LEN
         && job_id
@@ -64,7 +64,7 @@ fn jobs() -> std::sync::MutexGuard<'static, HashMap<String, Shutdown>> {
 }
 
 /// 一个在途长任务的取消令牌。登记过的任务在句柄释放时自动注销。
-pub struct JobHandle {
+pub(crate) struct JobHandle {
     id: Option<String>,
     token: Shutdown,
 }
@@ -89,7 +89,7 @@ impl JobHandle {
     }
 
     /// 没有 `jobId` 的任务（例如远端 agent 内部调用）：只能随应用关闭而停止。
-    pub fn anonymous() -> Self {
+    pub(crate) fn anonymous() -> Self {
         Self {
             id: None,
             token: Shutdown::new(),
@@ -147,7 +147,7 @@ pub fn cancel_job(job_id: &str) -> Result<bool, AppError> {
 
 /// 流式读取的选项。
 #[derive(Debug, Clone)]
-pub struct StreamOptions {
+pub(crate) struct StreamOptions {
     /// 记录分隔符（NUL、RS 等）。
     pub delimiter: u8,
     /// 这么久没有 stdout 输出即失败。
@@ -170,7 +170,7 @@ impl Default for StreamOptions {
 }
 
 impl StreamOptions {
-    pub fn delimited(delimiter: u8) -> Self {
+    pub(crate) fn delimited(delimiter: u8) -> Self {
         Self {
             delimiter,
             ..Self::default()
@@ -180,7 +180,7 @@ impl StreamOptions {
 
 /// 流式读取的结果：只有退出码、stderr 片段与计数，stdout 已全部交给回调。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StreamOutput {
+pub(crate) struct StreamOutput {
     pub exit_code: i32,
     pub stderr: Vec<u8>,
     /// 回调要求提前停止（子进程已被终止，退出码没有意义）。
@@ -431,7 +431,7 @@ where
 ///
 /// 输出没有总量上限；单条记录超过 `max_record_bytes` 返回 `output_limit`。
 #[allow(clippy::too_many_arguments)]
-pub async fn run_git_streaming<F>(
+pub(crate) async fn run_git_streaming<F>(
     backend: &Backend,
     _lane: &LongReadGuard<'_>,
     job: &JobHandle,
@@ -481,7 +481,7 @@ where
 }
 
 /// 按「每 1000 条或 200 ms」节流进度回报。
-pub struct ProgressThrottle {
+pub(crate) struct ProgressThrottle {
     last_at: Instant,
     last_done: u64,
 }
@@ -495,7 +495,7 @@ impl ProgressThrottle {
     }
 
     /// 是否应在 `done` 时回报一次；返回 `true` 时内部已记下这次回报。
-    pub fn due(&mut self, done: u64) -> bool {
+    pub(crate) fn due(&mut self, done: u64) -> bool {
         if done.saturating_sub(self.last_done) >= PROGRESS_EVERY
             || (done > self.last_done && self.last_at.elapsed() >= PROGRESS_INTERVAL)
         {

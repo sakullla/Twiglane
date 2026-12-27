@@ -1,7 +1,7 @@
 {
   "format": "remote_parity_scenarios",
   "version": 1,
-  "description": "本地后端与远端 agent v2 必须同效的 Git 场景清单。两侧各自真实执行 Git 并核对结果，只共享场景、步骤与期望值，不共享断言代码：桌面侧按 id 引用（src-tauri/src/git 的回归与 tests/remote-agent），远端侧由 remote-agent/v2/tests/protocol.rs 读取本文件驱动。",
+  "description": "本地后端与远端 agent v2 必须同效的 Git 场景清单。两侧各自真实执行 Git 并核对结果，只共享场景、步骤与期望值，不共享断言代码：桌面侧按 id 引用（src-tauri/crates/twiglane-git 的回归与 tests/remote-agent），远端侧由 remote-agent/v2/tests/protocol.rs 读取本文件驱动。",
   "scenarios": [
     {
       "id": "merge-conflict-resolve",

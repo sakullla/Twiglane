@@ -32,11 +32,11 @@ use crate::model::{
 use crate::redact::redact_error_text;
 
 /// 单次 `tag_fetch` 的 refspec 批大小。
-pub const FETCH_BATCH: usize = 200;
+pub(crate) const FETCH_BATCH: usize = 200;
 /// 单批 refspec 的字符预算：Windows 命令行总长约 32K，留出路径与选项的余量。
 const FETCH_BATCH_CHARS: usize = 24_000;
 /// 单次 `tag_verify` 最多验证的标签数。
-pub const MAX_VERIFY: usize = 500;
+pub(crate) const MAX_VERIFY: usize = 500;
 
 impl CredentialNoted for TagFetchResult {
     fn set_credential_note(&mut self, note: String) {

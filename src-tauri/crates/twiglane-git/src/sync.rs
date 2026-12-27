@@ -699,7 +699,7 @@ struct FetchRound {
 /// 不放宽到去抖窗口：去抖只推迟回调，事件时刻在收到时就已记下。
 const FETCH_ROUND_EVENT_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
-pub struct BackgroundFetchEntry<'a> {
+pub(crate) struct BackgroundFetchEntry<'a> {
     owner: &'a BackgroundFetches,
     key: String,
 }
@@ -724,7 +724,7 @@ impl BackgroundFetches {
 
     /// `[first, last]` 这段时间收到的变化是否完全落在这个仓库最近一轮后台获取之内
     /// （在途，或结束后不超过投递延迟余量）。
-    pub fn covers(&self, key: &str, first: std::time::Instant, last: std::time::Instant) -> bool {
+    pub(crate) fn covers(&self, key: &str, first: std::time::Instant, last: std::time::Instant) -> bool {
         let Some(round) = self.rounds_lock().get(key).copied() else {
             return false;
         };

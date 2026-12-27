@@ -94,7 +94,7 @@ impl Default for HistoryRequest {
 }
 
 /// R6：历史多分支叠加筛选的单次分支上限，避免命令行参数过长。
-pub const MAX_HISTORY_SCOPE_BRANCHES: usize = 32;
+pub(crate) const MAX_HISTORY_SCOPE_BRANCHES: usize = 32;
 
 /// R5 / R6 历史深度检索、拓扑筛选与多分支叠加扩展参数。
 #[allow(dead_code)]
@@ -1566,7 +1566,7 @@ pub async fn compare_file_diff(
 
 /// R5：任意两个提交之间某个文件的差异，同时校验 `base` 与 `head` 并透传 `as_text`。
 #[allow(dead_code, clippy::too_many_arguments)]
-pub async fn compare_file_diff_with_text(
+pub(crate) async fn compare_file_diff_with_text(
     backend: &Backend,
     path: &str,
     base: &str,
@@ -2179,7 +2179,7 @@ pub async fn file_history(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn file_history_with_options(
+pub(crate) async fn file_history_with_options(
     backend: &Backend,
     path: &str,
     relative: &str,

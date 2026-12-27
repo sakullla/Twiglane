@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::change_request::credential::CredentialFailure;
+use crate::change_request::CredentialFailure;
 use crate::state::{Persisted, RemoteSsh as RemoteSshSettings};
 
 /// 钥匙串替身：只在本进程内保存，用来验证命名空间隔离与"只回布尔状态"。
@@ -325,9 +325,8 @@ pub(crate) async fn install_streams_the_signed_artifact_and_replaces_atomically(
     };
     let sent = Arc::new(Mutex::new(0usize));
     let recorder = Arc::clone(&sent);
-    let progress = Channel::new(move |_body| {
+    let progress = Channel::new(move |_progress| {
         *recorder.lock().unwrap() += 1;
-        Ok(())
     });
     upload(&context, &target(), &offer, &probe, &progress)
         .await

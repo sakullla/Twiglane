@@ -16,26 +16,26 @@ use crate::error::AppError;
 /// cliora 用来唤起 Twiglane 的 scheme。
 pub const SCHEME: &str = "twiglane";
 /// Twiglane 回送事件给 cliora 的 scheme。
-pub const INBOUND_SCHEME: &str = "cliora";
+pub(crate) const INBOUND_SCHEME: &str = "cliora";
 /// 两个方向的固定 host。
 pub const HOST: &str = "review";
 /// 协议主版本。
 pub const VERSION: &str = "2";
 /// 整个 URL 的上限（UTF-8 字节）。
-pub const MAX_URL_LEN: usize = 2048;
+pub(crate) const MAX_URL_LEN: usize = 2048;
 /// 解码后 worktreePath 的上限（字符）。
-pub const MAX_PATH_LEN: usize = 1000;
+pub(crate) const MAX_PATH_LEN: usize = 1000;
 /// returned 里 `meta.*` 参数的个数上限。
-pub const MAX_META_ENTRIES: usize = 8;
+pub(crate) const MAX_META_ENTRIES: usize = 8;
 /// 每个 meta 值解码后的字符上限。
-pub const MAX_META_VALUE_LEN: usize = 128;
+pub(crate) const MAX_META_VALUE_LEN: usize = 128;
 /// 扩展元数据参数名的固定前缀。
 const META_PREFIX: &str = "meta.";
 
 /// 稳定错误码：既是拒绝回执里的 `reason`，也是前端本地错误的 code。
-pub const UNSUPPORTED_VERSION: &str = "unsupported_version";
-pub const MALFORMED_REQUEST: &str = "malformed_request";
-pub const INVALID_PATH: &str = "invalid_path";
+pub(crate) const UNSUPPORTED_VERSION: &str = "unsupported_version";
+pub(crate) const MALFORMED_REQUEST: &str = "malformed_request";
+pub(crate) const INVALID_PATH: &str = "invalid_path";
 pub const INVALID_RECEIPT: &str = "invalid_receipt";
 
 /// 已校验的 v2 审查请求。字段原样来自链接，不含任何凭据。
@@ -119,7 +119,7 @@ pub fn worktree_state_of(uncommitted: Option<usize>) -> WorktreeState {
 }
 
 /// Accepted and pending sources share this bound. Capacity never evicts an existing source.
-pub const MAX_REVIEW_SOURCES: usize = 8;
+pub(crate) const MAX_REVIEW_SOURCES: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -751,65 +751,6 @@ pub fn source_event_url(request: &ReviewRequest, result_revision: Option<u64>, u
     Ok(url)
 }
 
-/// 打开 cliora 的固定 scheme。只允许本模块校验过的 `cliora://review`。
-pub fn open_in_cliora<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    url: &str,
-) -> Result<(), AppError> {
-    validate_inbound(url)?;
-    open_checked_cliora(app, url)
-}
-
-/// Only called with a receipt built or validated in Rust.
-pub(crate) fn open_checked_cliora<R: tauri::Runtime>(app: &tauri::AppHandle<R>, url: &str) -> Result<(), AppError> {
-    use tauri_plugin_opener::OpenerExt;
-    app.opener()
-        .open_url(url, None::<&str>)
-        .map_err(|error| AppError::new("cliora_unavailable", format!("无法唤起 cliora：{error}")))
-}
-
-/// 后台回送：只把回执交给 cliora，不让它抢走 Twiglane 的前台。
-/// macOS 用 `open -g`（参数数组，不经过 shell）在后台打开链接；其他平台照常打开，
-/// 随后再把 Twiglane 窗口拉回前台，抵消 cliora 收到链接时的自我聚焦。
-pub fn notify_cliora<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    url: &str,
-) -> Result<(), AppError> {
-    validate_inbound(url)?;
-    notify_checked_cliora(app, url)
-}
-
-pub(crate) fn notify_checked_cliora<R: tauri::Runtime>(app: &tauri::AppHandle<R>, url: &str) -> Result<(), AppError> {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = app;
-        let status = std::process::Command::new("/usr/bin/open")
-            .arg("-g")
-            .arg(url)
-            .status()
-            .map_err(|error| AppError::new("cliora_unavailable", format!("无法唤起 cliora：{error}")))?;
-        if !status.success() {
-            return Err(AppError::new(
-                "cliora_unavailable",
-                "无法唤起 cliora：系统没有找到处理 cliora 链接的应用。",
-            ));
-        }
-        Ok(())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        open_checked_cliora(app, url)?;
-        let handle = app.clone();
-        tauri::async_runtime::spawn(async move {
-            for delay in [250u64, 750] {
-                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                crate::bring_to_front(&handle);
-            }
-        });
-        Ok(())
-    }
-}
-
 fn parse_inbound_query(query: &str) -> Result<Vec<(String, String)>, AppError> {
     let mut params: Vec<(String, String)> = Vec::new();
     let mut meta = 0usize;
@@ -1102,7 +1043,7 @@ mod tests {
     }
 
     fn shared_v3_fixtures_cover_requests_and_outbound_validation() {
-        let fixtures: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/reviews/protocol-v3.json")).unwrap();
+        let fixtures: serde_json::Value = serde_json::from_str(include_str!("../../../../tests/fixtures/reviews/protocol-v3.json")).unwrap();
         for case in fixtures["requests"].as_array().unwrap() {
             if case["platform"] == "unix" && cfg!(windows) || case["platform"] == "windows" && !cfg!(windows) { continue; }
             assert_eq!(parse_review_url(case["url"].as_str().unwrap()).is_ok(), case["valid"].as_bool().unwrap(), "{}", case["name"]);

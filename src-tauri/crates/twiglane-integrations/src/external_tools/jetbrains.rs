@@ -34,7 +34,7 @@ const MAX_WALK_ENTRIES: usize = 20_000;
 const MAX_INFO_FIELD_LEN: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JbOs {
+pub(crate) enum JbOs {
     Windows,
     MacOs,
     Linux,
@@ -55,7 +55,7 @@ impl JbOs {
 /// JetBrains 产品表项。启动器命名：Windows `<base>64.exe` / `<base>.exe`，
 /// Linux `<base>.sh` / `<base>`，macOS `<App>.app/Contents/MacOS/<base>`。
 #[derive(Debug)]
-pub struct JbProduct {
+pub(crate) struct JbProduct {
     pub id: &'static str,
     pub name: &'static str,
     /// `product-info.json` 的 `productCode`。
@@ -67,7 +67,7 @@ pub struct JbProduct {
     pub community: bool,
 }
 
-pub const PRODUCTS: &[JbProduct] = &[
+pub(crate) const PRODUCTS: &[JbProduct] = &[
     JbProduct {
         id: "idea",
         name: "IntelliJ IDEA",
@@ -198,7 +198,7 @@ pub const PRODUCTS: &[JbProduct] = &[
 
 /// 探测根目录（可注入）。缺省值见 [`JbRoots::from_env`]。
 #[derive(Debug, Clone, Default)]
-pub struct JbRoots {
+pub(crate) struct JbRoots {
     /// Windows `%LOCALAPPDATA%`。
     pub local_app_data: Option<PathBuf>,
     /// Windows `%ProgramFiles%`（及 x86）。
@@ -217,7 +217,7 @@ pub struct JbRoots {
 }
 
 impl JbRoots {
-    pub fn from_env(os: JbOs) -> Self {
+    pub(crate) fn from_env(os: JbOs) -> Self {
         let path_dirs: Vec<PathBuf> = env::var_os("PATH")
             .map(|value| env::split_paths(&value).collect())
             .unwrap_or_default();
@@ -282,13 +282,13 @@ pub(super) fn preset_product_name(preset_id: &str) -> Option<&'static str> {
 }
 
 /// 只读探测当前平台的 JetBrains 安装。
-pub fn detect_jetbrains_tools() -> Vec<DetectedExternalTool> {
+pub(crate) fn detect_jetbrains_tools() -> Vec<DetectedExternalTool> {
     let os = JbOs::current();
     detect_jetbrains(os, &JbRoots::from_env(os))
 }
 
 /// 在给定根目录下只读探测 JetBrains 安装，展开为编辑器 / Diff / Merge 三类预设。
-pub fn detect_jetbrains(os: JbOs, roots: &JbRoots) -> Vec<DetectedExternalTool> {
+pub(crate) fn detect_jetbrains(os: JbOs, roots: &JbRoots) -> Vec<DetectedExternalTool> {
     let installs = sort_and_dedupe(collect_installs(os, roots));
     let mut out = Vec::with_capacity(installs.len() * 3);
     for (kind, suffix, args) in [

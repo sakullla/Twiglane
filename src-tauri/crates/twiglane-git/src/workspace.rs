@@ -128,7 +128,7 @@ pub fn open_path(path: &str, relative: &str) -> Result<(), AppError> {
 }
 
 /// .gitignore 规则的最小校验：单行、非空、不含控制字符、不以 `!`/`#` 开头、不跳出仓库。
-pub fn validate_ignore_pattern(pattern: &str) -> Result<String, AppError> {
+pub(crate) fn validate_ignore_pattern(pattern: &str) -> Result<String, AppError> {
     let trimmed = pattern.trim();
     if trimmed.is_empty()
         || trimmed.len() > MAX_PATTERN_LEN
@@ -146,7 +146,7 @@ pub fn validate_ignore_pattern(pattern: &str) -> Result<String, AppError> {
 }
 
 /// 把规则追加到 .gitignore 末尾后的完整内容；已有同一条规则时返回 None（不重复写）。
-pub fn append_ignore_rule(existing: &str, pattern: &str) -> Option<String> {
+pub(crate) fn append_ignore_rule(existing: &str, pattern: &str) -> Option<String> {
     if existing.lines().any(|line| line.trim() == pattern) {
         return None;
     }

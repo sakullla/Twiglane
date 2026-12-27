@@ -31,7 +31,7 @@ pub const DEFAULT_PAGE_LIMIT: u32 = 2_000;
 /// 每页条数上限（远端单页响应须控制在 4 MiB 内）。
 pub const MAX_PAGE_LIMIT: u32 = 5_000;
 /// 改动文件数超过这个值时不再做重命名探测（超大区间自动降级）。
-pub const RENAME_DETECTION_MAX_FILES: u64 = 20_000;
+pub(crate) const RENAME_DETECTION_MAX_FILES: u64 = 20_000;
 /// 单次 `git diff --numstat` 的路径参数预算（字节）：远低于 Windows 32 767 字符的命令行上限。
 const NUMSTAT_ARGS_BUDGET: usize = 12_000;
 /// 缓存的区间数。

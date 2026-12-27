@@ -85,7 +85,7 @@ impl Pending {
 
 /// 一条已建立起来的 agent 会话：请求按 id 多路复用，响应按期望的协议版本校验。
 /// 用 Arc 共享；每个在途请求各自保留自己的回执 ID。
-pub struct AgentTransport {
+pub(crate) struct AgentTransport {
     pending: Arc<Mutex<Pending>>,
     outgoing: mpsc::Sender<Vec<u8>>,
     stop: watch::Sender<bool>,
@@ -144,7 +144,7 @@ impl AgentTransport {
 
     /// 按 v2 会话启动同一个 helper：请求写 v2，响应必须是 v2，事件帧被收集。
     #[cfg(test)]
-    pub fn spawn_v2(command: &mut Command) -> Result<Self, AppError> {
+    pub(crate) fn spawn_v2(command: &mut Command) -> Result<Self, AppError> {
         Self::spawn_with(command, 2, None)
     }
 
@@ -175,7 +175,7 @@ impl AgentTransport {
     }
 
     #[cfg(test)]
-    pub fn take_events(&self) -> Vec<Value> {
+    pub(crate) fn take_events(&self) -> Vec<Value> {
         self.events.take().0
     }
 
@@ -281,7 +281,7 @@ impl AgentTransport {
 
     /// Fields are an object containing only operation arguments. The transport
     /// owns v/id/op. A successful call unwraps result; agent errors retain code.
-    pub async fn rpc(&self, op: &str, fields: Value) -> Reply {
+    pub(crate) async fn rpc(&self, op: &str, fields: Value) -> Reply {
         self.rpc_with_id(op, fields, Uuid::new_v4().simple().to_string(), false).await
     }
 
@@ -451,7 +451,7 @@ impl Write for RequestBuffer {
 /// Owns a single helper and its child-process scope. Also suitable for the
 /// short-lived probe/install commands: take their pipes and await wait()
 /// concurrently with reading output. Dropping the owner cancels the scope.
-pub struct ScopedChild {
+pub(crate) struct ScopedChild {
     child: Child,
     #[cfg(unix)]
     group: Option<libc::pid_t>,
@@ -491,13 +491,13 @@ impl ScopedChild {
         }
     }
 
-    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+    pub(crate) fn take_stdin(&mut self) -> Option<ChildStdin> {
         self.child.stdin.take()
     }
-    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+    pub(crate) fn take_stdout(&mut self) -> Option<ChildStdout> {
         self.child.stdout.take()
     }
-    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+    pub(crate) fn take_stderr(&mut self) -> Option<ChildStderr> {
         self.child.stderr.take()
     }
 

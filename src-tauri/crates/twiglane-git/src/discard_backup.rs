@@ -31,11 +31,11 @@ use crate::model::{
 };
 
 /// 最多保留的备份清单数。
-pub const MAX_BACKUPS: usize = 50;
+pub(crate) const MAX_BACKUPS: usize = 50;
 /// 备份有效期（秒）。
-pub const BACKUP_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+pub(crate) const BACKUP_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 /// 单次放弃的备份总量上限。
-pub const MAX_BACKUP_BYTES: u64 = 200 * 1024 * 1024;
+pub(crate) const MAX_BACKUP_BYTES: u64 = 200 * 1024 * 1024;
 
 const MANIFEST_VERSION: u32 = 1;
 /// 单条 Git 命令携带的路径数，避免 Windows 命令行长度上限。

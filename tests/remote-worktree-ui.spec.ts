@@ -179,7 +179,7 @@ it("远端命令白名单与特性清单和 Rust 协议对齐", async () => {
   await runSteps([
     ["白名单与 Rust 侧的 BRIDGE_READ_OPS / BRIDGE_WRITE_OPS 逐项一致", async () => {
       const { readFileSync } = await import("node:fs");
-      const source = readFileSync(new URL("../src-tauri/src/remote_worktree.rs", import.meta.url), "utf8");
+      const source = readFileSync(new URL("../src-tauri/crates/twiglane-remote/src/remote_worktree.rs", import.meta.url), "utf8");
       const declared = (name: string): string[] => {
         const marker = `const ${name}: &[&str] = &[`;
         const start = source.indexOf(marker);
@@ -199,7 +199,7 @@ it("远端命令白名单与特性清单和 Rust 协议对齐", async () => {
     ["REMOTE_READ_OPS / REMOTE_WRITE_OPS / REMOTE_AGENT_FEATURES 与 Rust 声明逐项一致", async () => {
       const { readFileSync } = await import("node:fs");
       const { resolve } = await import("node:path");
-      const bridgeSource = readFileSync(resolve(process.cwd(), "src-tauri/src/remote_worktree.rs"), "utf8");
+      const bridgeSource = readFileSync(resolve(process.cwd(), "src-tauri/crates/twiglane-remote/src/remote_worktree.rs"), "utf8");
       const serverSource = readFileSync(resolve(process.cwd(), "remote-agent/v2/src/server.rs"), "utf8");
 
       const declared = (source: string, name: string): string[] => {

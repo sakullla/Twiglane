@@ -50,7 +50,7 @@ pub async fn load_diff(
 pub const FULL_FILE_CONTEXT: u32 = 1_000_000;
 
 #[allow(dead_code, clippy::too_many_arguments)]
-pub async fn load_diff_with_context(
+pub(crate) async fn load_diff_with_context(
     backend: &crate::ops::Backend,
     path: &str,
     relative: &str,

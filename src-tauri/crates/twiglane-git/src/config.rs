@@ -24,7 +24,7 @@ use crate::redact::{contains_secret, redact, redact_config_text, redact_error_te
 
 /// 白名单配置键的取值类型（后端校验用；导出给界面时折叠为 `GitConfigValueKind`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConfigKind {
+pub(crate) enum ConfigKind {
     /// Git 布尔：`true/false/yes/no/on/off/1/0`，空值等同 false。
     Bool,
     /// 限定取值；`accepts_bool` 为 true 时同时接受布尔写法与空值（Git 按 maybe-bool 解析）。
@@ -42,7 +42,7 @@ pub enum ConfigKind {
 
 /// R8：白名单配置键的元数据。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConfigKeySpec {
+pub(crate) struct ConfigKeySpec {
     /// 规范写法（驼峰，与 git-config 文档一致）。
     pub key: &'static str,
     /// 分组：`identity`、`commit`、`signing`、`sync`、`merge`、`core`。
@@ -68,7 +68,7 @@ impl ConfigKeySpec {
     }
 
     /// 导出给界面的元数据。
-    pub fn to_model(self) -> GitConfigKeySpec {
+    pub(crate) fn to_model(self) -> GitConfigKeySpec {
         let (kind, options) = match self.kind {
             ConfigKind::Bool => (GitConfigValueKind::Bool, Vec::new()),
             ConfigKind::Enum { options, .. } => (
@@ -90,7 +90,7 @@ impl ConfigKeySpec {
 
 /// R8 严格允许读写管理的 Git 配置元数据表。任何表外的键（含 `credential.*`）一律拒绝。
 /// 键名与取值语义依据 git-config 文档。
-pub const CONFIG_KEYS: &[ConfigKeySpec] = &[
+pub(crate) const CONFIG_KEYS: &[ConfigKeySpec] = &[
     ConfigKeySpec::new("user.name", "identity", ConfigKind::Text),
     ConfigKeySpec::new("user.email", "identity", ConfigKind::Email),
     ConfigKeySpec::new("commit.gpgsign", "signing", ConfigKind::Bool),
@@ -144,20 +144,20 @@ pub const CONFIG_KEYS: &[ConfigKeySpec] = &[
 ];
 
 /// R4：`commit.template` 模板文件大小上限（64 KiB）。
-pub const COMMIT_TEMPLATE_MAX_BYTES: usize = 64 * 1024;
+pub(crate) const COMMIT_TEMPLATE_MAX_BYTES: usize = 64 * 1024;
 const MAX_CONFIG_VALUE_CHARS: usize = 4096;
 /// 全部配置视图中敏感键的值整体替换为这个占位。
-pub const REDACTED_CONFIG_VALUE: &str = "••••";
+pub(crate) const REDACTED_CONFIG_VALUE: &str = "••••";
 
 /// 按键名（大小写不敏感）查找白名单元数据。
-pub fn config_key_spec(key: &str) -> Option<&'static ConfigKeySpec> {
+pub(crate) fn config_key_spec(key: &str) -> Option<&'static ConfigKeySpec> {
     let trimmed = key.trim();
     CONFIG_KEYS
         .iter()
         .find(|spec| spec.key.eq_ignore_ascii_case(trimmed))
 }
 
-pub fn validate_config_key(key: &str) -> Result<&'static str, AppError> {
+pub(crate) fn validate_config_key(key: &str) -> Result<&'static str, AppError> {
     config_key_spec(key).map(|spec| spec.key).ok_or_else(|| {
         AppError::new(
             "config_key_forbidden",
@@ -168,7 +168,7 @@ pub fn validate_config_key(key: &str) -> Result<&'static str, AppError> {
 
 /// `git config --get-regexp` 用的白名单正则。Git 把键的段名与变量名规范为小写后再匹配，
 /// 因此这里用小写键并转义点号，严格锚定整键，从源头避免输出 `credential.*` 或远程 URL。
-pub fn config_whitelist_regex() -> String {
+pub(crate) fn config_whitelist_regex() -> String {
     let alternatives: Vec<String> = CONFIG_KEYS
         .iter()
         .map(|spec| regex::escape(&spec.key.to_ascii_lowercase()))

@@ -29,7 +29,7 @@ use twiglane_core::{atomic, error, model, paths, redact, shutdown, state, watch,
 use twiglane_core::job_object;
 
 pub mod activity;
-pub mod advice;
+pub(crate) mod advice;
 pub mod batch;
 pub mod bisect;
 pub mod blame;
@@ -49,6 +49,7 @@ pub mod heads;
 pub mod history;
 pub mod identity_profile;
 pub mod ignore_rules;
+pub mod local_save;
 pub mod locate;
 pub mod ops;
 pub mod parse;
@@ -62,7 +63,7 @@ pub mod remote_provision;
 pub mod resolve;
 pub mod runner;
 pub mod schedule;
-pub mod sizes;
+pub(crate) mod sizes;
 pub mod stream;
 pub mod submodule;
 pub mod sync;

@@ -7,7 +7,6 @@ use reqwest::Url;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
-use tauri::{AppHandle, Runtime};
 
 const MAX_URL: usize = 8192;
 
@@ -415,18 +414,17 @@ impl Book {
     }
 }
 
-#[tauri::command]
-pub async fn remote_review_begin<R: Runtime>(
-    app: AppHandle<R>,
+pub fn remote_review_begin(
     state: Managed<'_>,
     url: String,
+    notify: impl FnOnce(&str) -> Result<()>,
 ) -> Result<Option<Source>> {
     let source = Source::parse(&url)?;
     if !state.reviews.lock().unwrap().prepare(&source)? {
         return Ok(None);
     }
     let opening = source.event("opening");
-    if let Err(error) = crate::cliora::notify_checked_cliora(&app, opening.as_str()) {
+    if let Err(error) = notify(opening.as_str()) {
         state
             .reviews
             .lock()
@@ -438,12 +436,11 @@ pub async fn remote_review_begin<R: Runtime>(
     Ok(Some(source))
 }
 
-#[tauri::command]
-pub async fn remote_review_accept<R: Runtime>(
-    app: AppHandle<R>,
+pub fn remote_review_accept(
     state: Managed<'_>,
     review_id: String,
     session_id: String,
+    notify: impl FnOnce(&str) -> Result<()>,
 ) -> Result<()> {
     let session = state.session(&session_id)?;
     let event = state
@@ -452,21 +449,20 @@ pub async fn remote_review_accept<R: Runtime>(
         .unwrap()
         .accept(&review_id, &session_id, &session)?;
     if let Some(url) = event {
-        crate::cliora::notify_checked_cliora(&app, url.as_str())?;
+        notify(url.as_str())?;
     }
     Ok(())
 }
 
-#[tauri::command]
-pub async fn remote_review_end<R: Runtime>(
-    app: AppHandle<R>,
+pub fn remote_review_end(
     state: Managed<'_>,
     review_id: String,
     reason: String,
+    notify: impl FnOnce(&str) -> Result<()>,
 ) -> Result<()> {
     let event = state.reviews.lock().unwrap().end(&review_id, &reason)?;
     if let Some(url) = event {
-        crate::cliora::notify_checked_cliora(&app, url.as_str())?;
+        notify(url.as_str())?;
     }
     Ok(())
 }
@@ -628,20 +624,17 @@ where
     Ok(result.stage)
 }
 
-#[tauri::command]
-pub async fn remote_review_return<R: Runtime>(
-    app: AppHandle<R>,
+pub async fn remote_review_return(
     state: Managed<'_>,
     review_id: String,
     session_id: String,
     outcome: Option<String>,
+    open: impl FnOnce(&str) -> Result<()>,
 ) -> Result<&'static str> {
     let requested = outcome.as_deref().map(Outcome::parse).transpose()?.unwrap_or(Outcome::Reviewed);
-    return_review(state.inner(), &review_id, &session_id, requested, |url| {
-        crate::cliora::open_checked_cliora(&app, url.as_str())
-    })
-    .await
-    .map(Outcome::name)
+    return_review(state, &review_id, &session_id, requested, |url| open(url.as_str()))
+        .await
+        .map(Outcome::name)
 }
 
 #[cfg(test)]
@@ -671,7 +664,7 @@ mod tests {
 
     fn shared_remote_review_request_and_return_fixtures() {
         let fixtures: Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/reviews/remote-protocol-v1.json"
+            "../../../../../tests/fixtures/reviews/remote-protocol-v1.json"
         ))
         .unwrap();
         for case in fixtures["requests"].as_array().unwrap() {
@@ -828,7 +821,7 @@ mod tests {
         std::fs::write(repo.join("a"), "one\n").unwrap();
         git(&["add", "--", "a"]);
         let mut command = tokio::process::Command::new(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../remote-agent/agent"),
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../remote-agent/agent"),
         );
         command.env("XDG_STATE_HOME", root.path().join("state"));
         let agent = AgentTransport::spawn(&mut command).unwrap();
@@ -943,7 +936,7 @@ mod tests {
     /// committed/merged 必须带着这次审查记录的提交。
     fn returned_outcomes_only_advance_and_merged_carries_the_recorded_commit() {
         let fixtures: Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/reviews/remote-protocol-v1.json"
+            "../../../../../tests/fixtures/reviews/remote-protocol-v1.json"
         ))
         .unwrap();
         let source = Source::parse(fixtures["requests"][0]["url"].as_str().unwrap()).unwrap();
@@ -1030,7 +1023,7 @@ mod tests {
         git(&["commit", "--allow-empty", "-qm", "base"]);
 
         let mut command = tokio::process::Command::new(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../remote-agent/agent"),
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../remote-agent/agent"),
         );
         command.env("XDG_STATE_HOME", root.path().join("state"));
         let agent = AgentTransport::spawn(&mut command).unwrap();

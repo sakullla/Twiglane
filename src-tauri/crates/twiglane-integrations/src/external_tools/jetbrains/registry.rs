@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 /// 注册表根与视图（64 位 / 32 位重定向视图分开枚举）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RegRoot {
+pub(crate) enum RegRoot {
     LocalMachine64,
     LocalMachine32,
     CurrentUser,
@@ -30,14 +30,14 @@ const ANDROID_STUDIO_KEY: &str = r"SOFTWARE\Android Studio";
 const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
 
 /// 每个键最多枚举的子键数，防止异常注册表拖慢探测。
-pub const MAX_SUBKEYS: usize = 4096;
+pub(crate) const MAX_SUBKEYS: usize = 4096;
 /// 字符串值的最大长度（UTF-16 单元）。
-pub const MAX_VALUE_CHARS: usize = 4096;
+pub(crate) const MAX_VALUE_CHARS: usize = 4096;
 /// 产出路径上限。
 const MAX_PATHS: usize = 256;
 
 /// 只读注册表来源。
-pub trait RegistrySource {
+pub(crate) trait RegistrySource {
     /// 列出子键名（不存在或无权限时为空）。
     fn subkeys(&self, root: RegRoot, path: &str) -> Vec<String>;
     /// 读取字符串值（`REG_SZ` / `REG_EXPAND_SZ`）；`name` 为空表示默认值。
@@ -45,7 +45,7 @@ pub trait RegistrySource {
 }
 
 /// 从注册表来源收集 JetBrains / Android Studio 的候选路径（安装目录或启动器路径），已去重。
-pub fn registry_install_paths(source: &dyn RegistrySource) -> Vec<PathBuf> {
+pub(crate) fn registry_install_paths(source: &dyn RegistrySource) -> Vec<PathBuf> {
     let mut raw = Vec::new();
     for root in ROOTS {
         for product in source.subkeys(root, JETBRAINS_KEY).into_iter().take(MAX_SUBKEYS) {
@@ -83,7 +83,7 @@ fn is_jetbrains_entry(publisher: &str, display_name: &str) -> bool {
 
 /// 规范化注册表字符串：去引号、去 `DisplayIcon` 的 `,<图标序号>` 后缀；
 /// 只接受带盘符或 UNC 的绝对路径，拒绝控制字符与未展开的环境变量。
-pub fn normalize_registry_path(raw: &str) -> Option<PathBuf> {
+pub(crate) fn normalize_registry_path(raw: &str) -> Option<PathBuf> {
     let mut value = raw.trim();
     if let Some((head, tail)) = value.rsplit_once(',') {
         let tail = tail.trim();
@@ -111,7 +111,7 @@ pub fn normalize_registry_path(raw: &str) -> Option<PathBuf> {
 
 /// 把注册表候选路径展开为待检查的启动器目录：
 /// `…\bin\idea64.exe` → `…\bin`；安装目录 → `<dir>\bin`（目录本身名为 `bin` 时取自身）。
-pub fn registry_bin_dirs(paths: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) fn registry_bin_dirs(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for path in paths {
         let is_exe = path
@@ -135,7 +135,7 @@ pub fn registry_bin_dirs(paths: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// 当前平台的真实注册表路径（非 Windows 为空）。
-pub fn system_registry_paths() -> Vec<PathBuf> {
+pub(crate) fn system_registry_paths() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
         registry_install_paths(&win::WinRegistry)
@@ -156,7 +156,7 @@ mod win {
         HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, RRF_RT_REG_SZ,
     };
 
-    pub struct WinRegistry;
+    pub(crate) struct WinRegistry;
 
     /// 只读打开的键句柄，离开作用域即关闭。
     struct OpenKey(HKEY);

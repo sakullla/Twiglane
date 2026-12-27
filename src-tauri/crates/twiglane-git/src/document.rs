@@ -85,7 +85,7 @@ impl RepositoryDocument {
     }
 }
 
-pub fn is_markdown(path: &str) -> bool {
+pub(crate) fn is_markdown(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
     [".md", ".markdown", ".mdown", ".rmd"]
         .iter()

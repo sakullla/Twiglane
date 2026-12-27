@@ -8,6 +8,7 @@ linker_messages = "deny"
 # 多个包共用的依赖在这里定版本，各包只声明自己需要的特性。
 [workspace.dependencies]
 base64 = "0.22"
+dirs = "7"
 dunce = "1.0.5"
 flate2 = "1"
 libc = "0.2"
@@ -22,8 +23,11 @@ tempfile = "3"
 tokio = "1"
 twiglane-core = { path = "crates/twiglane-core" }
 twiglane-git = { path = "crates/twiglane-git" }
+twiglane-integrations = { path = "crates/twiglane-integrations" }
+twiglane-remote = { path = "crates/twiglane-remote" }
 twiglane-terminal = { path = "crates/twiglane-terminal" }
 twiglane-test-support = { path = "crates/twiglane-test-support" }
+uuid = { version = "1.26", features = ["v4"] }
 windows = "0.62.2"
 windows-sys = "0.61"
 
@@ -46,20 +50,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2.7.4", features = [] }
 
 [dependencies]
-uuid = { version = "1.26", features = ["v4"] }
-dirs = "7"
-tempfile = { workspace = true }
-base64 = { workspace = true }
-memchr = "2"
-flate2 = { workspace = true }
 dunce = { workspace = true }
 serde = { workspace = true }
-# 平台令牌只进系统钥匙串：v1 能力在 macOS 用 Keychain Services、Windows 用 Credential
-# Manager、*nix 用 Secret Service，并由该 feature 自动选择平台 store。
-keyring = { version = "4.2.0", default-features = false, features = ["v1"] }
-sha2 = { workspace = true }
-reqwest = { workspace = true }
-rustls = { workspace = true }
 serde_json = { workspace = true }
 tauri = { version = "2.12.5", features = [] }
 tauri-plugin-dialog = "2.8.4"
@@ -68,26 +60,13 @@ tauri-plugin-opener = "2.7.0"
 tauri-plugin-process = "2"
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 tauri-plugin-updater = "2"
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["time"] }
 twiglane-core = { workspace = true }
 twiglane-git = { workspace = true }
+twiglane-integrations = { workspace = true }
+twiglane-remote = { workspace = true }
 twiglane-terminal = { workspace = true }
-
-[target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
-
-[target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = [
-  "Win32_System_Com",
-  "Win32_UI_Shell",
-] }
-windows-sys = { workspace = true, features = [
-  "Win32_Foundation",
-  "Win32_Security",
-  "Win32_System_JobObjects",
-  "Win32_System_Registry",
-  "Win32_System_Threading",
-] }
+uuid = { workspace = true }
 
 [dev-dependencies]
 tauri = { version = "2.12.5", features = ["test"] }

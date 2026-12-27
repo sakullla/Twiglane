@@ -8,16 +8,16 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::error::AppError;
 use crate::redact::redact_error_text;
 
-pub const REMOTE_CHECK_FRESH_MS: u64 = 10 * 60 * 1000;
+pub(crate) const REMOTE_CHECK_FRESH_MS: u64 = 10 * 60 * 1000;
 
 // 跨进程写锁由远端 agent v2 使用；桌面库以 cdylib 发布，只有远端消费者用到的入口
 // 在这里仍算不可达，按既有约定显式放行（同 ops.rs 的远端入口）。
 #[allow(dead_code)]
 /// 跨进程写锁文件名。锁放在 Git 目录里，同一 common Git dir 的所有工作区共用一把锁。
-pub const REPO_WRITE_LOCK: &str = "twiglane-agent-v2.lock";
+pub(crate) const REPO_WRITE_LOCK: &str = "twiglane-agent-v2.lock";
 /// 锁文件超过这个年龄即视为持有者已经消失：Git 命令自身 120 秒超时，正常写入远小于它。
 #[allow(dead_code)]
-pub const REPO_WRITE_LOCK_STALE_MS: u64 = 10 * 60 * 1000;
+pub(crate) const REPO_WRITE_LOCK_STALE_MS: u64 = 10 * 60 * 1000;
 #[allow(dead_code)]
 const LOCK_RETRY: Duration = Duration::from_millis(25);
 
@@ -115,13 +115,13 @@ pub struct ActionGate {
     active: Mutex<HashSet<String>>,
 }
 
-pub struct ActionGuard<'a> {
+pub(crate) struct ActionGuard<'a> {
     gate: &'a ActionGate,
     key: String,
 }
 
 impl ActionGate {
-    pub fn enter(&self, key: impl Into<String>) -> Result<ActionGuard<'_>, AppError> {
+    pub(crate) fn enter(&self, key: impl Into<String>) -> Result<ActionGuard<'_>, AppError> {
         let key = key.into();
         let mut active = lock(&self.active);
         if !active.insert(key.clone()) {
@@ -153,11 +153,11 @@ impl RemoteChecks {
     }
 }
 
-pub fn remote_check_is_stale(checked_at: u64, now: u64) -> bool {
+pub(crate) fn remote_check_is_stale(checked_at: u64, now: u64) -> bool {
     now.saturating_sub(checked_at) > REMOTE_CHECK_FRESH_MS
 }
 
-pub fn action_key(group: &str, repo: &str) -> String {
+pub(crate) fn action_key(group: &str, repo: &str) -> String {
     format!("{group}\0{repo}")
 }
 

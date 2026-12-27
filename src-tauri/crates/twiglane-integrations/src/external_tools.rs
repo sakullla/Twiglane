@@ -34,7 +34,7 @@ mod presets;
 
 use presets::{platform_probe_specs, ToolProbeSpec};
 
-pub const ALLOWED_PLACEHOLDERS: &[&str] = &[
+pub(crate) const ALLOWED_PLACEHOLDERS: &[&str] = &[
     "{repo}", "{dir}", "{file}", "{line}", "{col}", "{col0}", "{local}", "{remote}", "{base}", "{merged}",
 ];
 
@@ -128,7 +128,7 @@ impl ExternalDiffTemps {
         Ok(path)
     }
 
-    pub fn write_readonly_file(
+    pub(crate) fn write_readonly_file(
         &self,
         dir: &Path,
         file_name: &str,

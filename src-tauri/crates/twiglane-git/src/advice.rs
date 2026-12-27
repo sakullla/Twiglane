@@ -2,7 +2,7 @@ use crate::error::AppError;
 use crate::redact::redact_error_text;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GitProblem {
+pub(crate) enum GitProblem {
     Auth,
     Permission,
     RemoteMissing,
@@ -14,7 +14,7 @@ pub enum GitProblem {
     UnmergedBranch,
 }
 
-pub fn classify_problem(text: &str) -> Option<GitProblem> {
+pub(crate) fn classify_problem(text: &str) -> Option<GitProblem> {
     let lower = text.to_ascii_lowercase();
     if contains_any(
         &lower,
@@ -121,7 +121,7 @@ pub fn classify_problem(text: &str) -> Option<GitProblem> {
     None
 }
 
-pub fn problem_error(problem: GitProblem, detail: &str) -> AppError {
+pub(crate) fn problem_error(problem: GitProblem, detail: &str) -> AppError {
     let (code, message) = match problem {
         GitProblem::Auth => (
             "auth",

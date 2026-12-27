@@ -23,9 +23,9 @@ use crate::model::{
 use crate::redact::reject_secret_draft;
 
 /// 最多保存的档案数。
-pub const MAX_PROFILES: usize = 64;
+pub(crate) const MAX_PROFILES: usize = 64;
 /// 单个档案最多的匹配规则数。
-pub const MAX_RULES: usize = 32;
+pub(crate) const MAX_RULES: usize = 32;
 const MAX_ID_CHARS: usize = 64;
 const MAX_LABEL_CHARS: usize = 80;
 const MAX_NAME_CHARS: usize = 200;

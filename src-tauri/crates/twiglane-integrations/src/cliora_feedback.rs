@@ -25,31 +25,31 @@ pub const VERSION: u8 = 1;
 pub const SCHEME: &str = "cliora";
 pub const HOST: &str = "review-feedback";
 /// 交接目录名：两端都从各自平台的临时根目录派生同名子目录。
-pub const DIR_NAME: &str = "cliora-review-feedback";
+pub(crate) const DIR_NAME: &str = "cliora-review-feedback";
 /// 单批意见条数上限。
-pub const MAX_COMMENTS: usize = 64;
+pub(crate) const MAX_COMMENTS: usize = 64;
 /// 单条意见正文的 UTF-8 字节上限。
-pub const MAX_BODY_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024;
 /// 整个交接文件（含 schema 开销）的字节上限。
-pub const MAX_FILE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: usize = 1024 * 1024;
 /// 深链总长度上限（UTF-8 字节）。
-pub const MAX_URL_LEN: usize = 2048;
+pub(crate) const MAX_URL_LEN: usize = 2048;
 /// rangeVersion 解码后的字符上限。
-pub const MAX_RANGE_VERSION_CHARS: usize = 200;
+pub(crate) const MAX_RANGE_VERSION_CHARS: usize = 200;
 /// 仓库相对路径的字符上限。
-pub const MAX_PATH_CHARS: usize = 500;
+pub(crate) const MAX_PATH_CHARS: usize = 500;
 /// worktreePath 的字符上限，与 review v3 一致。
-pub const MAX_WORKTREE_CHARS: usize = 1000;
+pub(crate) const MAX_WORKTREE_CHARS: usize = 1000;
 /// resultRevision 的上限（JS 安全整数），与 review v3 一致。
-pub const MAX_SAFE_REVISION: u64 = 9_007_199_254_740_991;
+pub(crate) const MAX_SAFE_REVISION: u64 = 9_007_199_254_740_991;
 
-pub const INVALID_BATCH: &str = "feedback_invalid";
-pub const UNSUPPORTED_VERSION: &str = "feedback_unsupported_version";
-pub const BATCH_TOO_LARGE: &str = "feedback_too_large";
-pub const DUPLICATE_BATCH: &str = "feedback_duplicate";
-pub const DIGEST_MISMATCH: &str = "feedback_digest_mismatch";
-pub const WRITE_FAILED: &str = "feedback_write_failed";
-pub const INVALID_URL: &str = "feedback_url_invalid";
+pub(crate) const INVALID_BATCH: &str = "feedback_invalid";
+pub(crate) const UNSUPPORTED_VERSION: &str = "feedback_unsupported_version";
+pub(crate) const BATCH_TOO_LARGE: &str = "feedback_too_large";
+pub(crate) const DUPLICATE_BATCH: &str = "feedback_duplicate";
+pub(crate) const DIGEST_MISMATCH: &str = "feedback_digest_mismatch";
+pub(crate) const WRITE_FAILED: &str = "feedback_write_failed";
+pub(crate) const INVALID_URL: &str = "feedback_url_invalid";
 
 /// 一条行定位意见：身份来自任务差异里的 hunkIndex + kind + oldNo + newNo，
 /// 不猜行号，也不复用任何暂存语义。
@@ -239,7 +239,7 @@ fn validated_digest(feedback: &Feedback) -> Result<String, AppError> {
 }
 
 /// 建立（或核对）专用交接目录：Unix 0700 且属于当前用户，Windows 只接受普通目录。
-pub fn ensure_dir(dir: &Path) -> Result<(), AppError> {
+pub(crate) fn ensure_dir(dir: &Path) -> Result<(), AppError> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -400,7 +400,7 @@ pub fn feedback_url(feedback: &Feedback) -> Result<String, AppError> {
 
 /// 入站规则（cliora 侧与这里的生成端共用）：固定 scheme/host、六个参数各一次、
 /// 值只含未保留字符、总长不超过 2048 字节。
-pub fn validate_url(url: &str) -> Result<(), AppError> {
+pub(crate) fn validate_url(url: &str) -> Result<(), AppError> {
     let bad = |message: &str| AppError::new(INVALID_URL, format!("{message}。"));
     if url.len() > MAX_URL_LEN {
         return Err(bad("意见深链超过长度上限"));
@@ -769,7 +769,7 @@ mod tests {
     /// 双端共享夹具：valid 必须通过校验、digest 与深链，其余按阶段失败。
     fn shared_fixture_holds_on_this_side() {
         let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../tests/fixtures/reviews/protocol-feedback-v1.json"))
+            serde_json::from_str(include_str!("../../../../tests/fixtures/reviews/protocol-feedback-v1.json"))
                 .expect("fixture json");
         assert_eq!(fixture["schemaVersion"], 1);
         let batches = fixture["batches"].as_array().expect("batches");

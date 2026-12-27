@@ -4511,6 +4511,12 @@ fn remote_agent_supports_r1_reset_r2_squash_r3_stash_options_and_r4_commit_optio
     assert!(msg.contains("Signed-off-by:"), "{msg}");
     token = token_of(&committed);
 
+    // 活动日志由远端组件记录，来源必须是 remote。
+    let activity = agent.ok("activity", "gitActivityLog", json!({ "repo": repo }));
+    let entries = activity["entries"].as_array().unwrap();
+    assert!(!entries.is_empty());
+    assert!(entries.iter().all(|entry| entry["source"] == json!("remote")), "{activity}");
+
     // R4: commit with allowEmpty
     let empty_commit = agent.ok(
         "commit-empty",

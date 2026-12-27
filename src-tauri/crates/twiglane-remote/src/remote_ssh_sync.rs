@@ -894,7 +894,7 @@ impl PasswordState {
 }
 
 fn compare_password(
-    local: std::result::Result<Option<String>, crate::change_request::credential::CredentialFailure>,
+    local: std::result::Result<Option<String>, crate::change_request::CredentialFailure>,
     checked: &PeerCheck,
     reference: &str,
     challenge: &str,
@@ -1554,7 +1554,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
 }
 
 /// 在桌面前置流程里分流：以协议参数启动时只当 helper，不初始化 Tauri。
-pub(crate) fn helper_entry() -> bool {
+pub fn helper_entry() -> bool {
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() != Some(FLAG) {
         return false;
@@ -1572,12 +1572,12 @@ pub(crate) fn helper_entry() -> bool {
 /// 应用内 IPC 接收接线延后到 T6：本版本只跑 helper 入口，桌面侧命令与状态暂未被
 /// 调用；接线后删掉这些 allow(dead_code)。
 #[allow(dead_code)]
-pub(crate) struct HostSync {
+pub struct HostSync {
     dir: PathBuf,
 }
 
 impl HostSync {
-    pub(crate) fn new(dir: PathBuf) -> Self {
+    pub fn new(dir: PathBuf) -> Self {
         Self { dir }
     }
 }
@@ -1592,10 +1592,9 @@ fn secrets() -> crate::change_request::KeyringStore {
 /// 发起跳转时创建会话：只把 sessionRef 交出去，配置与密码留在本机。
 /// T6 才注册到 invoke handler，本版本没有登记命令与 ACL。
 #[allow(dead_code)]
-#[tauri::command(rename_all = "camelCase")]
 pub async fn remote_host_sync_begin(
-    backend: tauri::State<'_, std::sync::Arc<Backend>>,
-    state: tauri::State<'_, std::sync::Arc<HostSync>>,
+    backend: &std::sync::Arc<Backend>,
+    state: &std::sync::Arc<HostSync>,
     target_id: String,
 ) -> Result<Value> {
     let store = &backend.store;
@@ -1607,9 +1606,8 @@ pub async fn remote_host_sync_begin(
 /// 接收跳转：按 sessionRef 调用来源应用 helper，必要时按需取回并分别回执。
 /// T6 才注册到 invoke handler，本版本没有登记命令与 ACL。
 #[allow(dead_code)]
-#[tauri::command(rename_all = "camelCase")]
 pub async fn remote_host_sync_receive(
-    backend: tauri::State<'_, std::sync::Arc<Backend>>,
+    backend: &std::sync::Arc<Backend>,
     session_ref: String,
     resolve_to: Option<String>,
 ) -> Result<Value> {
@@ -1671,7 +1669,7 @@ fn cliora_helper() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::change_request::credential::CredentialFailure;
+    use crate::change_request::CredentialFailure;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 

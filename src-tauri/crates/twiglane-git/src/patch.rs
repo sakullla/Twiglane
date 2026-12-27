@@ -23,8 +23,8 @@ use crate::model::{
 };
 use crate::redact::redact_error_text;
 
-pub const DIFF_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
-pub const DIFF_VIEW_LINE_LIMIT: u32 = 2_000;
+pub(crate) const DIFF_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const DIFF_VIEW_LINE_LIMIT: u32 = 2_000;
 /// R7：补丁导出、读取与应用的安全体积上限（4 MiB）。
 #[allow(dead_code)]
 pub const MAX_PATCH_BYTES: usize = 4 * 1024 * 1024;
@@ -35,7 +35,7 @@ const DIFF_PARSE_LINE_LIMIT: usize = 100_000;
 const DIFF_DISPLAY_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedHunk {
+pub(crate) struct ParsedHunk {
     pub index: u32,
     pub header: String,
     pub raw: String,
@@ -44,7 +44,7 @@ pub struct ParsedHunk {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedDiff {
+pub(crate) struct ParsedDiff {
     pub binary: bool,
     pub undecodable: bool,
     pub preamble: String,
@@ -62,7 +62,7 @@ pub fn snapshot_token(raw: &[u8], truncated: bool, path: &str, staged: bool) -> 
     hex_encode(hasher.finalize().as_slice())
 }
 
-pub fn parse_diff(bytes: &[u8], mut truncated_input: bool) -> Result<ParsedDiff, AppError> {
+pub(crate) fn parse_diff(bytes: &[u8], mut truncated_input: bool) -> Result<ParsedDiff, AppError> {
     if bytes.is_empty() {
         return Ok(ParsedDiff {
             binary: false,
@@ -168,7 +168,7 @@ pub fn parse_diff(bytes: &[u8], mut truncated_input: bool) -> Result<ParsedDiff,
 
 /// 「按文本查看」：把 `git diff --text` 的输出当作只读文本解析。NUL 显示成 ␀，
 /// 无法解码的字节按 UTF-8 替换字符显示。显示文本已经不是原始字节，所有代码块都不可暂存。
-pub fn parse_diff_as_text(bytes: &[u8], truncated_input: bool) -> Result<ParsedDiff, AppError> {
+pub(crate) fn parse_diff_as_text(bytes: &[u8], truncated_input: bool) -> Result<ParsedDiff, AppError> {
     let text = String::from_utf8_lossy(bytes).replace('\0', "\u{2400}");
     let mut parsed = parse_diff(text.as_bytes(), truncated_input)?;
     for hunk in &mut parsed.hunks {
@@ -177,7 +177,7 @@ pub fn parse_diff_as_text(bytes: &[u8], truncated_input: bool) -> Result<ParsedD
     Ok(parsed)
 }
 
-pub fn build_patch(parsed: &ParsedDiff, indexes: &[u32]) -> Result<Vec<u8>, AppError> {
+pub(crate) fn build_patch(parsed: &ParsedDiff, indexes: &[u32]) -> Result<Vec<u8>, AppError> {
     if parsed.binary || parsed.undecodable {
         return Err(AppError::new(
             "not_text",
@@ -231,7 +231,7 @@ pub fn build_patch(parsed: &ParsedDiff, indexes: &[u32]) -> Result<Vec<u8>, AppE
 }
 
 /// 一次行级操作最多 500 行，与按块暂存的限制一致。
-pub const MAX_LINE_PICKS: usize = 500;
+pub(crate) const MAX_LINE_PICKS: usize = 500;
 
 /// 让「逐行写入」不再等于「只写选中的行」的文件头语义：文件的新增/删除、重命名、拷贝、
 /// 权限或类型变化。遇到这些必须拒绝行级操作，保留整文件与按块入口。
@@ -310,7 +310,7 @@ fn take_pick(
 /// 暂存（reverse=false）时未选的删除行转为上下文、未选的新增行省略；取消暂存
 /// （reverse=true，输入是 staged 侧差异）时镜像处理：未选的新增行是上下文，未选的删除行省略。
 /// 每个块重算 old/new 的起点与行数，行内字节与上下文一律沿用原始差异。
-pub fn build_line_patch(
+pub(crate) fn build_line_patch(
     parsed: &ParsedDiff,
     picks: &[DiffLineSelection],
     reverse: bool,
@@ -489,7 +489,7 @@ pub fn build_line_patch(
     Ok(patch.into_bytes())
 }
 
-pub fn view_lines(
+pub(crate) fn view_lines(
     parsed: &ParsedDiff,
     offset: u32,
     limit: u32,
@@ -558,7 +558,7 @@ pub fn view_lines(
     (window, visible, total)
 }
 
-pub fn first_file_diff(bytes: &[u8]) -> &[u8] {
+pub(crate) fn first_file_diff(bytes: &[u8]) -> &[u8] {
     let marker = b"\ndiff --git ";
     if let Some(index) = bytes
         .windows(marker.len())
@@ -571,7 +571,7 @@ pub fn first_file_diff(bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-pub fn parse_numstat(bytes: &[u8]) -> Option<(Option<u64>, Option<u64>)> {
+pub(crate) fn parse_numstat(bytes: &[u8]) -> Option<(Option<u64>, Option<u64>)> {
     let end = bytes
         .iter()
         .position(|byte| *byte == 0 || *byte == b'\n')
@@ -790,7 +790,7 @@ fn split_keep(text: &str) -> Vec<&str> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NumstatEntry {
+pub(crate) struct NumstatEntry {
     pub additions: Option<u64>,
     pub deletions: Option<u64>,
     pub path: String,
@@ -798,7 +798,7 @@ pub struct NumstatEntry {
 
 /// 解析 `git diff --numstat -z`。普通记录是 `added\tdeleted\tpath\0`，
 /// 重命名是 `added\tdeleted\t\0old\0new\0`，计数记在新路径上。二进制两侧都是 `-`。
-pub fn parse_numstat_list(bytes: &[u8]) -> Vec<NumstatEntry> {
+pub(crate) fn parse_numstat_list(bytes: &[u8]) -> Vec<NumstatEntry> {
     let mut parts = Vec::new();
     let mut start = 0;
     for (index, byte) in bytes.iter().enumerate() {
@@ -856,7 +856,7 @@ pub fn parse_numstat_list(bytes: &[u8]) -> Vec<NumstatEntry> {
     entries
 }
 
-pub fn numstat_map(entries: Vec<NumstatEntry>) -> HashMap<String, LineStat> {
+pub(crate) fn numstat_map(entries: Vec<NumstatEntry>) -> HashMap<String, LineStat> {
     let mut map = HashMap::new();
     for entry in entries {
         let stat = match (entry.additions, entry.deletions) {
@@ -878,7 +878,7 @@ pub fn numstat_map(entries: Vec<NumstatEntry>) -> HashMap<String, LineStat> {
     map
 }
 
-pub fn assign_worktree_numstat(
+pub(crate) fn assign_worktree_numstat(
     files: &mut [FileChange],
     staged: &HashMap<String, LineStat>,
     unstaged: &HashMap<String, LineStat>,
@@ -900,7 +900,7 @@ pub fn assign_worktree_numstat(
     }
 }
 
-pub fn apply_commit_numstat(files: &mut [CommitFileChange], stats: &HashMap<String, LineStat>) {
+pub(crate) fn apply_commit_numstat(files: &mut [CommitFileChange], stats: &HashMap<String, LineStat>) {
     for file in files.iter_mut() {
         match stats.get(&file.path) {
             Some(stat) if stat.additions.is_none() || stat.deletions.is_none() => {
@@ -937,7 +937,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 /// 避免把 hunk 内删除 `-- /path`（呈现为 `--- /path`）或新增 `++ /path`（呈现为 `+++ /path`）误判为文件头；
 /// 同时完整解码 Git C 引号八进制转义（如 `\056\056`）防止绕过。
 #[allow(dead_code)]
-pub fn validate_patch_text(patch_text: &str) -> Result<(), AppError> {
+pub(crate) fn validate_patch_text(patch_text: &str) -> Result<(), AppError> {
     if patch_text.trim().is_empty() {
         return Err(AppError::new("patch_empty", "补丁内容为空，未执行操作。"));
     }

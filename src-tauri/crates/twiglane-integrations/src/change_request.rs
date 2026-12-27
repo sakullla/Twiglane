@@ -6,7 +6,7 @@
 //!
 //! 关闭开关时所有命令在读钥匙串、探测远程或发平台请求之前就返回。
 
-pub(crate) mod credential;
+mod credential;
 mod http;
 mod provider;
 mod remote;
@@ -25,14 +25,14 @@ use crate::git::schedule::internal_request_id;
 use crate::git::sync;
 use crate::model::RemoteInfo;
 
-pub use credential::{CredentialStore, KeyringStore};
+pub use credential::{validate_ssh_password, CredentialFailure, CredentialStore, KeyringStore};
 pub use http::Http;
 pub use web::WebOpener;
 
 use provider::CreateAttempt;
 use remote::Repository;
 
-pub(crate) trait RepositoryReader {
+pub trait RepositoryReader {
     fn state(&self) -> impl Future<Output = Result<sync::ChangeRequestGitState, AppError>> + Send;
     fn remotes(&self) -> impl Future<Output = Result<Vec<RemoteInfo>, AppError>> + Send;
     fn tracking(
@@ -105,7 +105,7 @@ pub struct ChangeRequestDraft {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ExpectedSource {
+pub struct ExpectedSource {
     pub provider: String,
     pub host: String,
     pub repository: String,
@@ -262,7 +262,7 @@ pub(crate) async fn prepare_with(
 }
 
 /// saved 按 Git 远程主机名查记住的自建 GitLab 实例：本次没有手填地址时优先使用它。
-pub(crate) async fn prepare_for_saved(
+pub async fn prepare_for_saved(
     git: &impl RepositoryReader,
     requested: Option<&str>,
     http: &Http,
@@ -368,7 +368,7 @@ pub(crate) async fn create_with(
     create_for(&git, &input, http, store, expected).await
 }
 
-pub(crate) async fn create_for(
+pub async fn create_for(
     git: &impl RepositoryReader,
     input: &CreateInput,
     http: &Http,
@@ -540,7 +540,7 @@ pub async fn open_web(
     complete_fallback(opener, pending)
 }
 
-pub(crate) async fn web_for_with_store(
+pub async fn web_for_with_store(
     git: &impl RepositoryReader,
     input: &CreateInput,
     http: &Http,
@@ -605,7 +605,7 @@ pub(crate) async fn web_for_with_store(
 
 // ---------------------------------------------------------------- 记住的 GitLab 实例
 
-pub(crate) use remote::normalize_instance_url;
+pub use remote::normalize_instance_url;
 
 /// 删除某个实例保存在钥匙串里的令牌（设置里删除实例时可选）。
 pub fn delete_instance_token(instance_url: &str) -> Result<(), AppError> {
@@ -740,13 +740,13 @@ pub(crate) async fn delete_token_with(
     token_for(&git, remote, TokenAction::Delete, http, store, expected).await
 }
 
-pub(crate) enum TokenAction<'a> {
+pub enum TokenAction<'a> {
     Status,
     Set(&'a str),
     Delete,
 }
 
-pub(crate) async fn token_for(
+pub async fn token_for(
     git: &impl RepositoryReader,
     remote: &str,
     action: TokenAction<'_>,
@@ -1018,4 +1018,19 @@ fn validate_body(body: &str) -> Result<(), AppError> {
         ));
     }
     Ok(())
+}
+
+/// 用户本次手填的自建 GitLab 地址确认成功后记下来，下次同一远程主机自动沿用。
+/// 记不住只影响下次是否要再填一次，不影响这次创建。
+pub fn remember_gitlab_instance(
+    backend: &Backend,
+    manual: bool,
+    prepared: &ChangeRequestPrepare,
+) {
+    if !manual || prepared.remote_host.is_empty() {
+        return;
+    }
+    if let Some(url) = prepared.gitlab_instance_url() {
+        let _ = backend.store.save_gitlab_instance(&prepared.remote_host, url);
+    }
 }

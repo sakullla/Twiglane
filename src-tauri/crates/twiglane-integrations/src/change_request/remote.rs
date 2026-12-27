@@ -32,7 +32,7 @@ pub(crate) struct Repository {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct GitLabInstance {
+pub struct GitLabInstance {
     pub url: String,
     remote_fingerprint: String,
 }
@@ -299,7 +299,7 @@ pub(crate) async fn resolve_repository(
 
 /// 校验并规范化用户填写的 GitLab 实例地址，返回不带末尾斜杠的 Web 根地址。
 /// 设置里保存实例与创建对话框里手填走同一套规则。
-pub(crate) fn normalize_instance_url(instance_url: &str) -> Result<String, AppError> {
+pub fn normalize_instance_url(instance_url: &str) -> Result<String, AppError> {
     let instance = parse_instance_url(instance_url)?;
     let prefix = instance.path().trim_end_matches('/');
     Ok(format!("{}{prefix}", instance.origin().ascii_serialization()))

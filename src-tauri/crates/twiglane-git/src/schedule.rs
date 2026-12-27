@@ -12,13 +12,13 @@ use crate::runner::{PinnedDirectory, ProcessOutput, ProcessRunner, RunRequest, R
 use crate::model::{GitActivityKind, GitActivitySource};
 use crate::shutdown::Shutdown;
 
-pub const MAX_CONCURRENT_READS: usize = 2;
+pub(crate) const MAX_CONCURRENT_READS: usize = 2;
 /// 超大区间的流式长读（变更日志导出、区间文件分页）单独排队：一次只跑一个，
 /// 既不占普通读槽，也不持写锁，长时间运行时界面上的普通读取照常进行。
-pub const MAX_CONCURRENT_LONG_READS: usize = 1;
+pub(crate) const MAX_CONCURRENT_LONG_READS: usize = 1;
 /// 调度器常驻的仓库通道上限：超出时仅清理当前无在途引用（`Arc::strong_count == 1`）的空闲通道，
 /// 防止多仓轮询导致 `lanes` 单调增长，同时严格保留在途读写与写锁串行语义。
-pub const MAX_RETAINED_LANES: usize = 64;
+pub(crate) const MAX_RETAINED_LANES: usize = 64;
 
 const INTERNAL_REQUEST_BIT: u64 = 1 << 63;
 static INTERNAL_REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -50,7 +50,7 @@ pub struct GitJob {
     pub env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
-pub struct CommandSpec {
+pub(crate) struct CommandSpec {
     pub program: PathBuf,
     pub args: Vec<std::ffi::OsString>,
     pub stdin: Option<Vec<u8>>,
@@ -129,12 +129,12 @@ impl<R: ProcessRunner> GitScheduler<R> {
     }
 
     /// 应用关闭令牌：流式长读在关闭时同样终止子进程。
-    pub fn shutdown_token(&self) -> Arc<Shutdown> {
+    pub(crate) fn shutdown_token(&self) -> Arc<Shutdown> {
         self.shutdown.clone()
     }
 
     /// 每个 Git 进程都带的环境变量（测试隔离配置、非交互设置等）。
-    pub fn extra_env(&self) -> &[(std::ffi::OsString, std::ffi::OsString)] {
+    pub(crate) fn extra_env(&self) -> &[(std::ffi::OsString, std::ffi::OsString)] {
         &self.extra_env
     }
 
@@ -143,7 +143,7 @@ impl<R: ProcessRunner> GitScheduler<R> {
     /// 不占 `MAX_CONCURRENT_READS` 的普通读槽、不持写锁，也不受 `cancel_reads` 影响；
     /// 排队和运行期间可由任务自己的取消令牌（`cancel_job`）或应用关闭中止。
     /// 返回的守卫在整个长任务期间持有：流式读取函数要求出示它，避免嵌套再次排队造成死锁。
-    pub async fn long_read(
+    pub(crate) async fn long_read(
         &self,
         request_id: u64,
         cancel: &Shutdown,
@@ -213,13 +213,13 @@ impl<R: ProcessRunner> GitScheduler<R> {
 
     /// 这个请求 id 的写入任务是否真正执行过（已进入运行、推进了代次），以及它推进到的代次。
     /// 只认最近一次写入：之后又有别的写入时返回 None，调用方按「无法确认」处理。
-    pub fn written_generation(&self, repo_key: &str, request_id: u64) -> Option<u64> {
+    pub(crate) fn written_generation(&self, repo_key: &str, request_id: u64) -> Option<u64> {
         let lane = self.lane(repo_key);
         let (request, written) = *lane.last_write.lock().unwrap_or_else(|error| error.into_inner());
         (request == request_id && written != 0).then_some(written)
     }
 
-    pub fn bump_generation(&self, repo_key: &str) -> u64 {
+    pub(crate) fn bump_generation(&self, repo_key: &str) -> u64 {
         self.lane(repo_key)
             .generation
             .fetch_add(1, Ordering::SeqCst)
@@ -230,7 +230,7 @@ impl<R: ProcessRunner> GitScheduler<R> {
         self.execute_in(job, None).await
     }
 
-    pub async fn execute_in(
+    pub(crate) async fn execute_in(
         &self, job: GitJob, directory: Option<Arc<PinnedDirectory>>,
     ) -> Result<ScheduledOutput, AppError> {
         self.run_job(job, false, directory, None).await
@@ -264,7 +264,7 @@ impl<R: ProcessRunner> GitScheduler<R> {
 
     /// A multi-step read keeps one caller identity/cancellation epoch. Each inner
     /// Git/filesystem step takes its own read permit, so no nested permit is held.
-    pub async fn read_session<T, F, Fut>(
+    pub(crate) async fn read_session<T, F, Fut>(
         &self,
         repo_key: &str,
         request_id: u64,
@@ -298,12 +298,12 @@ impl<R: ProcessRunner> GitScheduler<R> {
     }
 
     /// 与 execute 相同，但这条命令会访问远程：可由 cancel_remote 中途停止（排队中或运行中）。
-    pub async fn execute_remote(&self, job: GitJob) -> Result<ScheduledOutput, AppError> {
+    pub(crate) async fn execute_remote(&self, job: GitJob) -> Result<ScheduledOutput, AppError> {
         self.run_job(job, true, None, None).await
     }
 
     /// Bounded streaming consumers share the same permits, cancellation and timeout.
-    pub async fn execute_streaming_read<T, F, Fut>(
+    pub(crate) async fn execute_streaming_read<T, F, Fut>(
         &self,
         repo_key: &str,
         request_id: u64,
@@ -328,7 +328,7 @@ impl<R: ProcessRunner> GitScheduler<R> {
     }
 
     /// 文件系统阻塞读取与 Git 读取共用请求 id、并发许可、取消域和代次检查。
-    pub async fn execute_blocking_read<T, F>(
+    pub(crate) async fn execute_blocking_read<T, F>(
         &self,
         repo_key: &str,
         request_id: u64,
@@ -482,7 +482,7 @@ impl<R: ProcessRunner> GitScheduler<R> {
 
     /// 主动清理超出阈值的空闲仓库通道（只移除 `Arc::strong_count == 1` 且无写锁持有的通道）。
     #[allow(dead_code)]
-    pub fn prune_idle_lanes(&self) -> usize {
+    pub(crate) fn prune_idle_lanes(&self) -> usize {
         let mut lanes = self.lanes.lock().unwrap_or_else(|error| error.into_inner());
         Self::prune_idle_lanes_locked(&mut lanes, None, self.max_retained_lanes)
     }
@@ -553,12 +553,12 @@ impl<R: ProcessRunner> GitScheduler<R> {
 }
 
 /// 长读通道的占用凭证：持有期间同一进程内的其他长读排队等待。
-pub struct LongReadGuard<'a> {
+pub(crate) struct LongReadGuard<'a> {
     _permit: tokio::sync::OwnedSemaphorePermit,
     _request: RequestGuard<'a>,
 }
 
-pub struct WriteGuard<'a, R: ProcessRunner> {
+pub(crate) struct WriteGuard<'a, R: ProcessRunner> {
     scheduler: &'a GitScheduler<R>,
     lane: Arc<RepoLane>,
     _write: OwnedMutexGuard<()>,
@@ -576,7 +576,7 @@ impl<'a, R: ProcessRunner> WriteGuard<'a, R> {
     }
 
     #[allow(dead_code)]
-    pub async fn run_with_env(
+    pub(crate) async fn run_with_env(
         &mut self,
         spec: CommandSpec,
         env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
@@ -633,7 +633,7 @@ impl<'a, R: ProcessRunner> WriteGuard<'a, R> {
 
     /// 标记这次持锁期间写了仓库（例如直接改写 .gitignore 这类非 Git 命令的写入），
     /// 让 generation 照常递增，过期响应仍会被拒绝。
-    pub fn mark_written(&mut self) {
+    pub(crate) fn mark_written(&mut self) {
         self.wrote = true;
     }
 
@@ -656,7 +656,7 @@ impl<R: ProcessRunner> Drop for WriteGuard<'_, R> {
 }
 
 impl<R: ProcessRunner> GitScheduler<R> {
-    pub async fn lock_write(
+    pub(crate) async fn lock_write(
         &self,
         repo_key: &str,
         request_id: u64,

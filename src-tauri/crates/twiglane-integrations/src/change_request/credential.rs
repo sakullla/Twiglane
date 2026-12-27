@@ -8,11 +8,11 @@
 use crate::error::AppError;
 
 /// 钥匙串服务名。固定命名空间，不与 Git 凭据助手或其它应用混用。
-pub const KEYRING_SERVICE: &str = "twiglane.change-request";
+pub(crate) const KEYRING_SERVICE: &str = "twiglane.change-request";
 
 /// 远程 SSH 密码的独立命名空间。SSH 密码不复用 MR/PR 令牌条目，
 /// 因此删除令牌不会断开已保存的 SSH 主机，反之亦然。
-pub const REMOTE_SSH_SERVICE: &str = "twiglane.remote-ssh";
+pub(crate) const REMOTE_SSH_SERVICE: &str = "twiglane.remote-ssh";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialFailure {
@@ -97,7 +97,7 @@ impl CredentialStore for KeyringStore {
 
 /// SSH 密码在进入钥匙串前的形态校验：只拒绝空值、控制字符与超长输入。
 /// 不做 trim，也不校验字符集——密码就是用户输入的原样字节。
-pub(crate) fn validate_ssh_password(password: &str) -> Result<(), AppError> {
+pub fn validate_ssh_password(password: &str) -> Result<(), AppError> {
     if password.is_empty()
         || password.len() > 4096
         || password.contains('\0')

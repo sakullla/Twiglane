@@ -28,7 +28,7 @@ async fn open(
     mut request: OpenRequest,
     review_source: Option<&review::Source>,
 ) -> (Box<Session>, Value) {
-    let progress = Channel::new(|_| Ok(()));
+    let progress = Channel::new(|_| ());
     let result = connect(helper, &request, None, review_source, &progress, access)
         .await
         .unwrap_or_else(|error| panic!("open {}: {} / {}", request.target_id, error.code, error.message));
@@ -210,7 +210,7 @@ async fn real_v2_opens_native_and_cliora_task() {
             draft_digest: None,
         };
         save_pending(&old_journal, &old_record).unwrap();
-        bind_legacy_cliora(&state.data, &mut native_session, &access, &Channel::new(|_| Ok(()))).await;
+        bind_legacy_cliora(&state.data, &mut native_session, &access, &Channel::new(|_| ())).await;
         let detected = find_pending(&state.data, &native_session).unwrap().unwrap();
         assert_eq!(detected.record.repo, old_record.repo);
         let wrong = recover_pending(&state, &native_session, &old_record.operation_id, Some(&store)).await.unwrap();

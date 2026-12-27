@@ -59,7 +59,7 @@ impl FilePreview {
     }
 }
 
-pub fn wants_preview(path: &str, raw: &[u8]) -> bool {
+pub(crate) fn wants_preview(path: &str, raw: &[u8]) -> bool {
     let lower = path.to_ascii_lowercase();
     [
         ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg", ".zip", ".tar", ".gz",

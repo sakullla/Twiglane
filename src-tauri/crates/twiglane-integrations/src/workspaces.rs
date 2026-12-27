@@ -1,5 +1,5 @@
 //! Shared project-workspace-v1 file boundary. Private runtime state stays in state.json.
-pub(crate) use crate::git::project_paths::{discover_paths, Candidate};
+pub use crate::git::project_paths::{discover_paths, Candidate};
 use crate::git::project_paths::{identity, inspect_candidate};
 use crate::error::AppError;
 use crate::state::{AppStore, Persisted};
@@ -86,7 +86,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// Shared only between local products; never export this token as a credential.
 /// The token marks path provenance, it does not authorize filesystem access.
 #[cfg_attr(test, allow(dead_code))]
-pub fn local_host_id() -> Result<String, String> {
+pub(crate) fn local_host_id() -> Result<String, String> {
     // Serialize this process's brief identity initialization/read; another application's lock remains retryable busy.
     static HOST_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _gate = HOST_GATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -148,7 +148,7 @@ fn absolute_location_path(path: &str) -> bool {
     path.starts_with('/') || drive(path)
 }
 
-pub fn validate_manifest(value: &Manifest) -> Result<(), String> {
+pub(crate) fn validate_manifest(value: &Manifest) -> Result<(), String> {
     if value.schema_version != 1 {
         return Err("项目清单版本不受支持，请更新应用；原文件已保留".into());
     }
@@ -344,7 +344,7 @@ fn encode_percent(value: &str) -> String {
 /// are required exactly once; `v` must be an integer of at least 2. Unknown query parameters are
 /// ignored so a newer sender can add fields without breaking an older receiver. A v1 project link
 /// and a missing or repeated required field are rejected before anything is read.
-pub struct WorkspaceLink {
+pub(crate) struct WorkspaceLink {
     pub file: String,
     pub repository_id: String,
 }
@@ -441,7 +441,7 @@ fn parse_workspace_link_with_scheme(
         repository_id,
     })
 }
-pub fn parse_workspace_url(url: &str) -> Result<WorkspaceLink, AppError> {
+pub(crate) fn parse_workspace_url(url: &str) -> Result<WorkspaceLink, AppError> {
     parse_workspace_link_with_scheme(url, "twiglane")
 }
 /// Preview-only deep-link entry
@@ -484,17 +484,6 @@ pub fn build_cliora_workspace_url(path: &str, repository_id: &str) -> Result<Str
     );
     parse_workspace_link_with_scheme(&url, "cliora")?;
     Ok(url)
-}
-pub fn open_in_cliora<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    path: &str,
-    repository_id: &str,
-) -> Result<(), AppError> {
-    let url = build_cliora_workspace_url(path, repository_id)?;
-    use tauri_plugin_opener::OpenerExt;
-    app.opener()
-        .open_url(&url, None::<&str>)
-        .map_err(|error| AppError::new("cliora_unavailable", format!("无法唤起 cliora：{error}")))
 }
 pub fn preview(store: &AppStore, path: &str) -> Result<Preview, AppError> {
     let path = canonical_source(path, false)?;
@@ -888,7 +877,7 @@ mod tests {
     use crate::test_support::TempDir;
     fn manifest() -> Manifest {
         serde_json::from_str(include_str!(
-            "../../tests/fixtures/workspaces/valid-v1.json"
+            "../../../../tests/fixtures/workspaces/valid-v1.json"
         ))
         .unwrap()
     }
@@ -922,12 +911,12 @@ mod tests {
             value
         );
         let future: Manifest = serde_json::from_str(include_str!(
-            "../../tests/fixtures/workspaces/invalid-version.json"
+            "../../../../tests/fixtures/workspaces/invalid-version.json"
         ))
         .unwrap();
         assert!(validate_manifest(&future).is_err());
         let paths: serde_json::Value = serde_json::from_str(include_str!(
-            "../../tests/fixtures/workspaces/path-cases-v1.json"
+            "../../../../tests/fixtures/workspaces/path-cases-v1.json"
         ))
         .unwrap();
         for path in paths["valid"].as_array().unwrap() {

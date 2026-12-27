@@ -43,14 +43,14 @@ use crate::model::{
 use crate::redact::contains_secret;
 
 /// 助手模式的命令行标志。
-pub const EDITOR_FLAG: &str = "--twiglane-rebase-editor";
+pub(crate) const EDITOR_FLAG: &str = "--twiglane-rebase-editor";
 /// 传给助手的计划目录。
-pub const PLAN_ENV: &str = "TWIGLANE_REBASE_PLAN";
+pub(crate) const PLAN_ENV: &str = "TWIGLANE_REBASE_PLAN";
 /// `<git-dir>` 下的计划目录名。
-pub const PLAN_DIR: &str = "twiglane-rebase";
+pub(crate) const PLAN_DIR: &str = "twiglane-rebase";
 const PLAN_FILE: &str = "plan.json";
 /// 一次交互式变基最多编辑的提交数。
-pub const PLAN_LIMIT: usize = 200;
+pub(crate) const PLAN_LIMIT: usize = 200;
 const PLAN_VERSION: u32 = 1;
 
 /// 测试里由测试进程自身充当助手（见 tests::editor_process）。
@@ -59,7 +59,7 @@ pub(crate) static TEST_EDITOR_PREFIX: std::sync::OnceLock<String> = std::sync::O
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TodoLine {
+pub(crate) struct TodoLine {
     pub action: String,
     pub oid: String,
 }
@@ -67,7 +67,7 @@ pub struct TodoLine {
 /// 写给助手的计划：确认过的待办清单与各提交（含压缩组成员）的最终说明。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct EditorPlan {
+pub(crate) struct EditorPlan {
     pub version: u32,
     pub orig_head: String,
     pub onto: String,
@@ -76,7 +76,7 @@ pub struct EditorPlan {
 }
 
 impl EditorPlan {
-    pub fn todo_text(&self) -> String {
+    pub(crate) fn todo_text(&self) -> String {
         let mut text = String::new();
         for line in &self.todo {
             text.push_str(&line.action);
@@ -119,7 +119,7 @@ fn helper_from_args(args: &[OsString]) -> Result<(), String> {
 }
 
 /// 助手逻辑：`todo` 写入计划清单，`message` 按计划写入提交说明。
-pub fn run_editor(mode: &str, file: &Path, plan_dir: &Path) -> Result<(), String> {
+pub(crate) fn run_editor(mode: &str, file: &Path, plan_dir: &Path) -> Result<(), String> {
     if plan_dir.file_name().and_then(|name| name.to_str()) != Some(PLAN_DIR) {
         return Err("计划目录无效".to_string());
     }
@@ -153,7 +153,7 @@ pub fn run_editor(mode: &str, file: &Path, plan_dir: &Path) -> Result<(), String
 }
 
 /// Git 生成的清单必须恰好是计划里的那组提交（Git 给出的是缩写，按前缀匹配）。
-pub fn check_generated_todo(generated: &str, plan: &EditorPlan) -> Result<(), String> {
+pub(crate) fn check_generated_todo(generated: &str, plan: &EditorPlan) -> Result<(), String> {
     let listed: Vec<String> = generated
         .lines()
         .map(str::trim)
@@ -185,7 +185,7 @@ pub fn check_generated_todo(generated: &str, plan: &EditorPlan) -> Result<(), St
 }
 
 /// `rebase-merge/done` 最后一条指令对应提交的计划说明。
-pub fn planned_message<'a>(plan: &'a EditorPlan, done: &str) -> Option<&'a str> {
+pub(crate) fn planned_message<'a>(plan: &'a EditorPlan, done: &str) -> Option<&'a str> {
     let last = done
         .lines()
         .map(str::trim)
@@ -206,7 +206,7 @@ pub fn planned_message<'a>(plan: &'a EditorPlan, done: &str) -> Option<&'a str> 
 }
 
 /// POSIX sh 单引号转义：Git 经 sh 执行编辑器命令，路径里的空格与引号都原样保留。
-pub fn shell_quote(text: &str) -> String {
+pub(crate) fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
@@ -234,7 +234,7 @@ fn portable_path(path: &str) -> String {
 }
 
 /// 指向助手的编辑器环境。
-pub fn editor_env(plan_dir: &Path) -> Result<Vec<(OsString, OsString)>, AppError> {
+pub(crate) fn editor_env(plan_dir: &Path) -> Result<Vec<(OsString, OsString)>, AppError> {
     let prefix = editor_prefix()?;
     Ok(vec![
         (OsString::from("GIT_SEQUENCE_EDITOR"), OsString::from(format!("{prefix} todo"))),
@@ -246,7 +246,7 @@ pub fn editor_env(plan_dir: &Path) -> Result<Vec<(OsString, OsString)>, AppError
 /// 按计划执行时附加的 Git 全局配置：提交说明原样保留（`verbatim`），不按注释字符删行——
 /// 计划里的说明就是预览给用户看的全文，以 `#` 开头的行也属于说明。注释字符固定为 `#`，
 /// 使 Git 生成的待办清单注释与 `check_generated_todo` 的约定一致。
-pub fn plan_config_args() -> [OsString; 4] {
+pub(crate) fn plan_config_args() -> [OsString; 4] {
     [
         OsString::from("-c"),
         OsString::from("commit.cleanup=verbatim"),
@@ -384,7 +384,7 @@ fn normalize_plan_message(message: &str) -> Result<String, AppError> {
 /// 规则：步骤恰好覆盖每个提交一次；第一个保留的步骤必须是 pick/reword；至少保留一个提交；
 /// reword 必须带说明；说明只写在一组（pick/reword 加其后连续的 squash/fixup，跨过 drop）的第一步上，
 /// 作为这一组最终提交的说明——组里没有 squash 时第一步改为 reword。
-pub fn build_plan(
+pub(crate) fn build_plan(
     commits: &[RebasePlanCommit],
     steps: &[RebaseStep],
     orig_head: &str,

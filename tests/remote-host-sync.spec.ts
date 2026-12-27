@@ -6,7 +6,7 @@ import { hostSyncMessage, type HostSyncResult } from "../src/lib/remote-worktree
 /* ------------------------------------------------------------------ *
  * host-sync v1 的前端契约：deep link 只带会话引用，同步结果只描述状态；
  * 配置与密码都不经过 URL 或界面文案。真正的会话、关联与写入行为断言在
- * Rust 侧（src-tauri/src/remote_ssh_sync.rs）与 Cliora 的对应模块里。
+ * Rust 侧（src-tauri/crates/twiglane-remote/src/remote_ssh_sync.rs）与 Cliora 的对应模块里。
  *
  * 本版本只有 helper 级入口（--host-sync-v1）：应用内 IPC 接收接线延后到 T6，
  * 因此这里不断言、也不 mock 任何 host-sync 的 IPC 命令。
@@ -31,7 +31,7 @@ it("SSH 前端契约：命令参数、无秘密字段与同步回执", async () 
       expect(fixture.deepLink).not.toContain(fixture.secretSentinel);
     }],
     ["审查链接只把 hostSync 当作可选的 64 位十六进制引用", () => {
-      const review = read("src-tauri/src/remote_worktree/review.rs");
+      const review = read("src-tauri/crates/twiglane-remote/src/remote_worktree/review.rs");
       expect(review).toContain('values.remove("hostSync")');
       expect(review).toContain('result.host_sync.as_deref().is_some_and(|v| !hex(v, 64))');
       // 返回事件只回审查事实：同步引用不外溢。

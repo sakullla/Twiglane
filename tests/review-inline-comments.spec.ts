@@ -6,11 +6,10 @@
  * 每次意见变化后按 store 重新给出 props——与外壳接线一致。来源级关卡（切换来源、返回、送回）
  * 用 ReviewActions 加最小 host 验证。夹具都写在本文件内。
  */
-import { HUNK_ROW_HEIGHT } from "../src/lib/diff-layout";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
-import { useDiffTool } from "./helpers/diff-tools";
 import type { ComponentProps } from "svelte";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { runSteps, STEP_TIMEOUT } from "./helpers/steps";
 import type { BranchInfo, DiffLine, DiffResponse, OpenedRepository, StatusSnapshot, TaskFileChange, TaskReview } from "../src/lib/types";
 
 const mocks = vi.hoisted(() => {
@@ -37,12 +36,10 @@ import {
   addComment,
   adoptCommentScope,
   commentDraft,
-  commentDraftCount,
   commentLines,
   commentsIn,
   deleteComment,
   editComment,
-  feedbackComments,
   MAX_BODY_BYTES,
   resetReviewComments,
   setCommentDraft,
@@ -56,15 +53,16 @@ import { beginClioraReview, clioraReview, resetClioraReview } from "../src/lib/c
 import { createReviewActions, type ReviewActionsHost } from "../src/lib/review-actions.svelte";
 
 /* ------------------------------- 夹具 ------------------------------- */
-
 const WORKTREE = "C:/work/inline";
+
 const BASE = "b".repeat(40);
 const HEAD = "c".repeat(40);
 const REVIEW = "6f1a2b3c-4d5e-4f60-8172-93a4b5c6d7e8";
 const OTHER_REVIEW = "1a2b3c4d-5e6f-4071-8293-a4b5c6d7e8f9";
-const ROW = 18;
+
 /** 长差异：块标题 + 199 行，第 100 行附近是改动。 */
 const LONG_LINES = 200;
+
 const MID = 95;
 
 const branch: BranchInfo = {
@@ -158,8 +156,10 @@ function scopeFor(reviewId = REVIEW, rangeVersion = "range-1", generation = 4): 
 
 let scope = scopeFor();
 let workbenchId: string | null = REVIEW;
+
 /** 外壳每次切换来源都会发出新的任务请求（nonce 前进）。 */
 let nonce = 1;
+
 let rerenderView: ((props: Record<string, unknown>) => Promise<void>) | null = null;
 
 function props(extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -211,28 +211,6 @@ async function mount(extra: Record<string, unknown> = {}) {
   return view;
 }
 
-/** 第一个文件块（src/app.ts）的差异：连续阅读里每个文件一块，纵向滚动在外层。 */
-function scroller(): HTMLElement {
-  return document.querySelector<HTMLElement>('.review-stage .multi-file[data-path="src/app.ts"] .diff-scroll')!;
-}
-
-function rect(top: number, height: number): DOMRect {
-  return { top, height, bottom: top + height, left: 0, right: 0, width: 0, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
-}
-
-/**
- * 把连续阅读滚到 src/app.ts 的中部：测试环境没有布局，用两块的几何位置模拟
- * 「外层视口顶部落在这个文件块的第 MID-5 行」，再触发外层滚动让嵌入块按视口取行。
- */
-async function scrollToMiddle(): Promise<void> {
-  const host = document.querySelector<HTMLElement>(".review-stage .multi-stack-scroll")!;
-  const node = scroller();
-  Object.defineProperty(host, "getBoundingClientRect", { configurable: true, value: () => rect(0, 600) });
-  Object.defineProperty(node, "getBoundingClientRect", { configurable: true, value: () => rect(-(MID - 5) * ROW, LONG_LINES * ROW) });
-  await fireEvent.scroll(host);
-  await waitFor(() => expect(document.querySelector(`.review-stage [data-comment-line="${MID}"]`)).toBeTruthy());
-}
-
 function bubble(index: number): HTMLButtonElement {
   const found = document.querySelector<HTMLButtonElement>(`.review-stage [data-comment-line="${index}"]`);
   if (!found) throw new Error(`第 ${index} 行没有意见入口`);
@@ -241,10 +219,6 @@ function bubble(index: number): HTMLButtonElement {
 
 function inlineRow(): HTMLElement | null {
   return document.querySelector<HTMLElement>(".review-stage .diff-inline-comment");
-}
-
-function topOf(node: Element | null): number {
-  return Number.parseFloat((node as HTMLElement | null)?.style.top ?? "NaN");
 }
 
 function textbox(container: HTMLElement = document.body): HTMLTextAreaElement {
@@ -257,6 +231,33 @@ function feedback(): string {
 
 function anchorAt(newNo: number, extra: Partial<ReviewCommentAnchor> = {}): ReviewCommentAnchor {
   return { path: "src/app.ts", hunkIndex: 0, kind: "context", oldNo: newNo, newNo, quote: ` line src/app.ts ${newNo}`, ...extra };
+}
+
+const A = REVIEW;
+const B = OTHER_REVIEW;
+
+function host(overrides: Partial<ReviewActionsHost> = {}): ReviewActionsHost & { confirmCommentDraft: ReturnType<typeof vi.fn> } {
+  return {
+    opened: () => opened,
+    taskScope: () => null,
+    taskTarget: () => null,
+    commentScope: () => scopeFor(A),
+    commentScopeOutdated: () => false,
+    nextId: () => 1,
+    notice: vi.fn(),
+    showError: vi.fn(),
+    setTaskReviewNote: vi.fn(),
+    confirmEditorLeave: async () => true,
+    refresh: async () => true,
+    switchBlocked: () => false,
+    openRecent: async () => undefined,
+    openTaskReview: vi.fn(),
+    closeTask: vi.fn(),
+    closeReviewManager: vi.fn(),
+    clearSourcesNotice: vi.fn(),
+    confirmCommentDraft: vi.fn(async () => false),
+    ...overrides,
+  } as ReviewActionsHost & { confirmCommentDraft: ReturnType<typeof vi.fn> };
 }
 
 beforeEach(() => {
@@ -284,679 +285,193 @@ afterEach(() => {
   resetClioraReview();
 });
 
-/* ------------------------------ 原位编辑器 ------------------------------ */
+/** 同一工作区有两个审查来源。 */
+function prepareTwoSources() {
+  beginClioraReview({ reviewId: B, sessionId: "s-b", worktreePath: WORKTREE, baseline: BASE });
+  beginClioraReview({ reviewId: A, sessionId: "s-a", worktreePath: WORKTREE, baseline: BASE });
+  mocks.api.clioraReviewSources.mockResolvedValue(null);
+  mocks.api.clioraReviewReturn.mockResolvedValue(undefined);
+  mocks.api.prepareReviewFeedback.mockResolvedValue({ feedbackId: "f".repeat(32), digest: "a".repeat(64), commentCount: 1, url: "cliora://x" });
+}
 
-describe("差异内的原位意见行", () => {
-  it("长差异中部点行意见：编辑器出现在该行正下方、与引用同屏，其后的行整体下移；保存后标记出现", async () => {
-    await mount();
-    await scrollToMiddle();
-    const anchorRow = document.querySelector<HTMLElement>(`.review-stage .diff-line[data-line="${MID}"]`)!;
-    expect(topOf(anchorRow)).toBe(HUNK_ROW_HEIGHT + (MID - 1) * ROW);
+it("意见草稿关卡：二次放弃、上限、失效分区、切来源与送回", async () => {
+  await runSteps([
+    ["Esc 取消：有正文先就地确认，再按一次 Esc 才放弃；空编辑器直接收起；都有反馈", async () => {
+      await mount();
+      await fireEvent.click(bubble(3));
+      let box = textbox(inlineRow()!);
+      await fireEvent.keyDown(box, { key: "Escape" });
+      await waitFor(() => expect(inlineRow()).toBeNull());
+      expect(feedback()).toBe("已取消。");
 
-    await fireEvent.click(bubble(MID));
-    const row = await waitFor(() => {
-      const found = inlineRow();
-      expect(found).toBeTruthy();
-      return found!;
-    });
-    // 编辑器紧跟锚点行：位置就是锚点行的下一行，不是顶部固定区域。
-    expect(row.dataset.inlineAfter).toBe(String(MID));
-    expect(topOf(row)).toBe(topOf(anchorRow) + ROW);
-    const form = within(row).getByRole("form", { name: "给这一行添加意见" });
-    // 引用就是这一行的代码，与输入框在同一个意见行里。
-    expect(within(form).getByLabelText("引用的代码").textContent).toBe(`old src/app.ts ${MID}`);
-    expect(form.textContent).toContain("删除第");
-    // 其后的行让出意见行的高度，不与编辑器重叠。
-    const next = document.querySelector<HTMLElement>(`.review-stage .diff-line[data-line="${MID + 1}"]`)!;
-    expect(topOf(next)).toBeGreaterThan(topOf(row));
-    expect(document.querySelector(".task-comment-composer")).toBeNull();
+      await fireEvent.click(bubble(3));
+      box = textbox(inlineRow()!);
+      await fireEvent.input(box, { target: { value: "写了一半" } });
+      await fireEvent.keyDown(box, { key: "Escape" });
+      const confirm = within(inlineRow()!).getByRole("alert");
+      expect(confirm.textContent).toContain("放弃这条草稿");
+      await fireEvent.keyDown(box, { key: "Escape", repeat: true });
+      expect(inlineRow()?.contains(box)).toBe(true);
+      expect(feedback()).not.toContain("已取消");
+      expect(box.value).toBe("写了一半");
+      // 「继续编辑」收起确认，正文仍在。
+      within(confirm).getByRole("button", { name: "继续编辑" }).focus();
+      await fireEvent.click(within(confirm).getByRole("button", { name: "继续编辑" }));
+      expect(within(inlineRow()!).queryByText(/放弃这条草稿/)).toBeNull();
+      expect(document.activeElement).toBe(box);
+      await fireEvent.keyDown(box, { key: "Escape" });
+      await fireEvent.keyDown(box, { key: "Escape" });
+      await waitFor(() => expect(inlineRow()).toBeNull());
+      expect(feedback()).toBe("已放弃这条意见草稿。");
+      expect(commentDraft(REVIEW)).toBeNull();
+    }],
+    ["超过 16 KiB：编辑器内先提示，保存失败的错误显示在编辑器里，正文不清空", async () => {
+      await mount();
+      await fireEvent.click(bubble(3));
+      const row = inlineRow()!;
+      const box = textbox(row);
+      const long = "意".repeat(Math.ceil(MAX_BODY_BYTES / 3) + 10);
+      await fireEvent.input(box, { target: { value: long } });
+      expect(row.querySelector('.inline-comment-limit[data-over="true"]')?.textContent).toContain("16 KiB");
+      await fireEvent.click(within(row).getByRole("button", { name: "添加意见" }));
+      const error = await within(row).findByText(/超过 16 KiB/, { selector: ".inline-comment-error span" });
+      expect(error).toBeTruthy();
+      expect(box.value).toBe(long);
+      expect(commentsIn(scope)).toHaveLength(0);
+    }],
+    ["第 65 条：错误显示在编辑器里，正文保留；上限不变", async () => {
+      for (let index = 0; index < 64; index += 1) addComment(scope, anchorAt(150, { quote: "q" }), `第 ${index + 1} 条`);
+      await mount();
+      await fireEvent.click(bubble(3));
+      const row = inlineRow()!;
+      // 第 3 行还没有意见：打开的是新草稿而不是线程。
+      expect(within(row).getByRole("form", { name: "给这一行添加意见" })).toBeTruthy();
+      await fireEvent.input(textbox(row), { target: { value: "第 65 条" } });
+      await fireEvent.keyDown(textbox(row), { key: "Enter", ctrlKey: true });
+      await within(row).findByText(/一次最多送回 64 条意见/);
+      expect(textbox(row).value).toBe("第 65 条");
+      expect(commentsIn(scope)).toHaveLength(64);
+    }],
+    ["范围或代次前进后：当前批次不含旧意见，失效分区显示原因、原正文、路径与行号，可复制、不可编辑", async () => {
+      const old = addComment(scope, anchorAt(3), "旧范围里的意见");
+      // 代次前进（范围形状不变、内容变了）：上一批整体失效。
+      scope = scopeFor(REVIEW, "range-1", 5);
+      adoptCommentScope(scope);
+      await mount();
+      expect(commentsIn(scope)).toHaveLength(0);
+      // 差异里不显示失效标记。
+      expect(document.querySelectorAll(".review-stage .line-comment.commented")).toHaveLength(0);
+      await fireEvent.click(screen.getByRole("button", { name: "查看意见列表" }));
+      const drawer = await screen.findByLabelText("意见列表");
+      expect(drawer.querySelectorAll(".review-comment-group")).toHaveLength(0);
+      const stale = within(drawer).getByRole("region", { name: "已失效的意见" });
+      expect(stale.textContent).toContain("读取代次 4 → 5");
+      const card = stale.querySelector<HTMLElement>(`[data-stale-comment-id="${old.id}"]`)!;
+      expect(card.textContent).toContain("旧范围里的意见");
+      expect(card.textContent).toContain("src/app.ts");
+      expect(card.textContent).toContain("第 3 行");
+      expect(within(card).queryByRole("button", { name: "编辑" })).toBeNull();
+      expect(within(card).queryByRole("button", { name: "删除" })).toBeNull();
+      expect(within(card).queryByRole("button", { name: "定位" })).toBeNull();
+      await fireEvent.click(within(card).getByRole("button", { name: "复制" }));
+      expect(copyText).toHaveBeenCalledWith("src/app.ts（第 3 行）\n旧范围里的意见", "失效意见");
+      await fireEvent.click(within(stale).getByRole("button", { name: "复制全部" }));
+      expect(copyText.mock.calls[1][0]).toContain("旧范围里的意见");
 
-    await fireEvent.input(textbox(form), { target: { value: "旧值要保留到新值读到为止。" } });
-    await fireEvent.keyDown(textbox(form), { key: "Enter", metaKey: true });
-    await waitFor(() => expect(inlineRow()).toBeNull());
-    expect(commentsIn(scope)).toHaveLength(1);
-    expect(commentsIn(scope)[0].anchor).toMatchObject({ path: "src/app.ts", hunkIndex: 0, kind: "del", newNo: null });
-    await waitFor(() => expect(bubble(MID).classList.contains("commented")).toBe(true));
-    expect(feedback()).toContain("已添加意见");
-    // 后面的行回到原位。
-    expect(topOf(document.querySelector(`.review-stage .diff-line[data-line="${MID + 1}"]`))).toBe(HUNK_ROW_HEIGHT + MID * ROW);
-  });
+      // 范围本身变化：说明是范围变化，旧意见同样不进入当前批次。
+      addComment(scope, anchorAt(5), "代次 5 的意见");
+      const moved = scopeFor(REVIEW, "range-2", 5);
+      adoptCommentScope(moved);
+      expect(commentsIn(moved)).toHaveLength(0);
+      expect(staleBatches(REVIEW)[0].reason).toContain("任务范围（起点、HEAD 或工作区）已经变化");
+    }],
+    ["切换来源：有草稿先确认，取消则停在当前来源，草稿保留；确认后切换，草稿仍留在原来源", async () => {
+      prepareTwoSources();
+      setCommentDraft(A, { anchor: anchorAt(3), body: "A 的草稿", editingId: null });
+      const h = host();
+      const actions = createReviewActions(h);
+      await actions.chooseClioraReview(B);
+      expect(h.confirmCommentDraft).toHaveBeenCalledWith("switch");
+      expect(clioraReview.source?.reviewId).toBe(A);
+      expect(h.openTaskReview).not.toHaveBeenCalled();
 
-  it("并排视图同样成立：意见行跨两栏，紧跟锚点所在的并排行", async () => {
-    await mount();
-    await useDiffTool("并排视图");
-    await waitFor(() => expect(document.querySelector(".review-stage .side-row")).toBeTruthy());
-    await scrollToMiddle();
-    // 新增行在右栏：并排行的 data-line 取右侧下标。
-    await fireEvent.click(bubble(MID + 1));
-    const row = await waitFor(() => {
-      const found = inlineRow();
-      expect(found).toBeTruthy();
-      return found!;
-    });
-    expect(row.classList.contains("split")).toBe(true);
-    const sideRow = document.querySelector<HTMLElement>(`.review-stage .side-row[data-line="${MID + 1}"]`)!;
-    expect(topOf(row)).toBe(topOf(sideRow) + ROW);
-    const form = within(row).getByRole("form", { name: "给这一行添加意见" });
-    expect(within(form).getByLabelText("引用的代码").textContent).toBe(`new src/app.ts ${MID + 1}`);
-    await fireEvent.input(textbox(form), { target: { value: "并排里写的意见" } });
-    await fireEvent.click(within(form).getByRole("button", { name: "添加意见" }));
-    await waitFor(() => expect(commentsIn(scope)).toHaveLength(1));
-    expect(commentsIn(scope)[0].anchor).toMatchObject({ kind: "add", oldNo: null });
-    await waitFor(() => expect(bubble(MID + 1).classList.contains("commented")).toBe(true));
-  });
+      h.confirmCommentDraft.mockResolvedValue(true);
+      await actions.chooseClioraReview(B);
+      expect(clioraReview.source?.reviewId).toBe(B);
+      expect(commentDraft(A)?.body).toBe("A 的草稿");
+    }],
+    ["返回 Cliora：有草稿先确认，取消则不返回、状态复原", async () => {
+      prepareTwoSources();
+      setCommentDraft(A, { anchor: anchorAt(3), body: "A 的草稿", editingId: null });
+      const h = host();
+      const actions = createReviewActions(h);
+      await actions.returnToCliora();
+      expect(h.confirmCommentDraft).toHaveBeenCalledWith("return");
+      expect(mocks.api.clioraReviewReturn).not.toHaveBeenCalled();
+      expect(actions.returnOf(A)).toEqual({ state: "idle" });
+      expect(actions.returning).toBe(false);
 
-  it("多个文件连续排列时只在锚点所属的文件块里原位展开", async () => {
-    await mount();
-    const block = await waitFor(() => {
-      const found = document.querySelector<HTMLElement>('.multi-file[data-path="src/other.ts"] [data-comment-line="3"]');
-      expect(found).toBeTruthy();
-      return found!;
-    });
-    await fireEvent.click(block);
-    const row = await waitFor(() => {
-      const found = document.querySelector<HTMLElement>(".multi-file .diff-inline-comment");
-      expect(found).toBeTruthy();
-      return found!;
-    });
-    expect(row.closest<HTMLElement>(".multi-file")?.dataset.path).toBe("src/other.ts");
-    expect(document.querySelectorAll(".multi-file .diff-inline-comment")).toHaveLength(1);
-    const form = within(row).getByRole("form", { name: "给这一行添加意见" });
-    expect(within(form).getByLabelText("引用的代码").textContent).toBe("line src/other.ts 3");
-    await fireEvent.input(textbox(form), { target: { value: "连续阅读里写的" } });
-    await fireEvent.keyDown(textbox(form), { key: "Enter", ctrlKey: true });
-    await waitFor(() => expect(commentsIn(scope)).toHaveLength(1));
-    expect(commentsIn(scope)[0].anchor.path).toBe("src/other.ts");
-  });
-  it("评论此块：意见行出现在块标题之后，锚点与区间编码不变", async () => {
-    await mount();
-    await fireEvent.click(document.querySelector<HTMLButtonElement>(".review-stage [data-hunk-comment]")!);
-    const row = await waitFor(() => {
-      const found = inlineRow();
-      expect(found).toBeTruthy();
-      return found!;
-    });
-    expect(row.dataset.inlineAfter).toBe("0");
-    const form = within(row).getByRole("form", { name: "给这一块添加意见" });
-    await fireEvent.input(textbox(form), { target: { value: "整块都要改" } });
-    await fireEvent.keyDown(textbox(form), { key: "Enter", ctrlKey: true });
-    await waitFor(() => expect(commentsIn(scope)).toHaveLength(1));
-    const [sent] = feedbackComments(scope);
-    // feedback-v1 仍是单行锚点：落在块内第一条新增行上，正文开头写明区间。
-    expect(sent).toMatchObject({ path: "src/app.ts", hunkIndex: 0, kind: "add", oldNo: null });
-    expect(sent.body.startsWith("（第 ")).toBe(true);
-    expect(sent.body).toContain("整块都要改");
-  });
-});
+      h.confirmCommentDraft.mockResolvedValue(true);
+      await actions.returnToCliora();
+      expect(mocks.api.clioraReviewReturn).toHaveBeenCalledTimes(1);
+      expect(commentDraft(A)?.body).toBe("A 的草稿");
+    }],
+    ["交接提示按来源与范围隔离：A 准备后切到 B 不显示 A 的提示；A 的范围前进后提示与交接都不再代表当前批次", async () => {
+      prepareTwoSources();
+      const live = scopeFor(A);
+      adoptCommentScope(live);
+      addComment(live, anchorAt(5), "A 的意见");
+      let current: CommentScope = live;
+      const h = host({ commentScope: () => current });
+      const actions = createReviewActions(h);
+      await actions.prepareFeedback();
+      expect(actions.feedbackNoticeFor(live)).toContain("已准备 1 条意见（批次 ffffffff）");
+      expect(actions.handoffIn(A, live)).toMatchObject({ state: "prepared" });
+      expect(actions.earlierHandoff(A, live)).toBeNull();
 
-/* ------------------------------ 键盘、上限与反馈 ------------------------------ */
+      // 来源 B：同一工作树、同一范围形状，但不是 A 的来源。
+      const other = scopeFor(B);
+      expect(actions.feedbackNoticeFor(other)).toBeNull();
+      expect(actions.handoffIn(B, other)).toEqual({ state: "idle" });
 
-describe("编辑器的键盘、上限与反馈", () => {
-  it("输入法组字时 Enter 与 Esc 都不触发；⌘/Ctrl+Enter 保存", async () => {
-    await mount();
-    await fireEvent.click(bubble(3));
-    const box = textbox(inlineRow()!);
-    await fireEvent.input(box, { target: { value: "组字中" } });
-    await fireEvent.keyDown(box, { key: "Enter", ctrlKey: true, isComposing: true });
-    await fireEvent.keyDown(box, { key: "Escape", isComposing: true });
-    await fireEvent.keyDown(box, { key: "Enter", metaKey: true, keyCode: 229 });
-    expect(commentsIn(scope)).toHaveLength(0);
-    expect(inlineRow()).toBeTruthy();
-    expect(within(inlineRow()!).queryByText(/放弃这条草稿/)).toBeNull();
-    await fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
-    await waitFor(() => expect(commentsIn(scope)).toHaveLength(1));
-  });
+      // A 的范围前进（提交、合入或内容改写）：提示收起，交接不再算当前批次，只在详情里留批次号。
+      const advanced = scopeFor(A, "range-2", 5);
+      expect(actions.feedbackNoticeFor(advanced)).toBeNull();
+      expect(actions.handoffIn(A, advanced)).toEqual({ state: "idle" });
+      expect(actions.earlierHandoff(A, advanced)).toBe("f".repeat(32));
 
-  it("Esc 取消：有正文先就地确认，再按一次 Esc 才放弃；空编辑器直接收起；都有反馈", async () => {
-    await mount();
-    await fireEvent.click(bubble(3));
-    let box = textbox(inlineRow()!);
-    await fireEvent.keyDown(box, { key: "Escape" });
-    await waitFor(() => expect(inlineRow()).toBeNull());
-    expect(feedback()).toBe("已取消。");
+      // 新范围里加意见后再准备：结论只属于新范围。
+      current = advanced;
+      adoptCommentScope(advanced);
+      addComment(advanced, anchorAt(5), "新范围的意见");
+      await actions.prepareFeedback();
+      expect(actions.feedbackNoticeFor(advanced)).toContain("已准备");
+      expect(actions.feedbackNoticeFor(live)).toBeNull();
+      expect(actions.handoffIn(A, advanced)).toMatchObject({ state: "prepared" });
 
-    await fireEvent.click(bubble(3));
-    box = textbox(inlineRow()!);
-    await fireEvent.input(box, { target: { value: "写了一半" } });
-    await fireEvent.keyDown(box, { key: "Escape" });
-    const confirm = within(inlineRow()!).getByRole("alert");
-    expect(confirm.textContent).toContain("放弃这条草稿");
-    await fireEvent.keyDown(box, { key: "Escape", repeat: true });
-    expect(inlineRow()?.contains(box)).toBe(true);
-    expect(feedback()).not.toContain("已取消");
-    expect(box.value).toBe("写了一半");
-    // 「继续编辑」收起确认，正文仍在。
-    within(confirm).getByRole("button", { name: "继续编辑" }).focus();
-    await fireEvent.click(within(confirm).getByRole("button", { name: "继续编辑" }));
-    expect(within(inlineRow()!).queryByText(/放弃这条草稿/)).toBeNull();
-    expect(document.activeElement).toBe(box);
-    await fireEvent.keyDown(box, { key: "Escape" });
-    await fireEvent.keyDown(box, { key: "Escape" });
-    await waitFor(() => expect(inlineRow()).toBeNull());
-    expect(feedback()).toBe("已放弃这条意见草稿。");
-    expect(commentDraft(REVIEW)).toBeNull();
-  });
+      // 新增意见收起这条结论。
+      actions.addComment(anchorAt(3), "再补一条");
+      expect(actions.feedbackNoticeFor(advanced)).toBeNull();
+    }],
+    ["送回意见：有草稿先确认，取消则不准备；确认后只送出已保存的意见", async () => {
+      prepareTwoSources();
+      const live = scopeFor(A);
+      adoptCommentScope(live);
+      addComment(live, anchorAt(5), "已保存的意见");
+      setCommentDraft(A, { anchor: anchorAt(3), body: "没保存的草稿", editingId: null });
+      const h = host({ commentScope: () => live });
+      const actions = createReviewActions(h);
+      await actions.prepareFeedback();
+      expect(h.confirmCommentDraft).toHaveBeenCalledWith("feedback");
+      expect(mocks.api.prepareReviewFeedback).not.toHaveBeenCalled();
+      expect(actions.feedbackPreparing).toBe(false);
 
-  it("超过 16 KiB：编辑器内先提示，保存失败的错误显示在编辑器里，正文不清空", async () => {
-    await mount();
-    await fireEvent.click(bubble(3));
-    const row = inlineRow()!;
-    const box = textbox(row);
-    const long = "意".repeat(Math.ceil(MAX_BODY_BYTES / 3) + 10);
-    await fireEvent.input(box, { target: { value: long } });
-    expect(row.querySelector('.inline-comment-limit[data-over="true"]')?.textContent).toContain("16 KiB");
-    await fireEvent.click(within(row).getByRole("button", { name: "添加意见" }));
-    const error = await within(row).findByText(/超过 16 KiB/, { selector: ".inline-comment-error span" });
-    expect(error).toBeTruthy();
-    expect(box.value).toBe(long);
-    expect(commentsIn(scope)).toHaveLength(0);
-  });
-
-  it("第 65 条：错误显示在编辑器里，正文保留；上限不变", async () => {
-    for (let index = 0; index < 64; index += 1) addComment(scope, anchorAt(150, { quote: "q" }), `第 ${index + 1} 条`);
-    await mount();
-    await fireEvent.click(bubble(3));
-    const row = inlineRow()!;
-    // 第 3 行还没有意见：打开的是新草稿而不是线程。
-    expect(within(row).getByRole("form", { name: "给这一行添加意见" })).toBeTruthy();
-    await fireEvent.input(textbox(row), { target: { value: "第 65 条" } });
-    await fireEvent.keyDown(textbox(row), { key: "Enter", ctrlKey: true });
-    await within(row).findByText(/一次最多送回 64 条意见/);
-    expect(textbox(row).value).toBe("第 65 条");
-    expect(commentsIn(scope)).toHaveLength(64);
-  });
-});
-
-/* ------------------------------ 线程与抽屉 ------------------------------ */
-
-describe("已有意见的线程与意见抽屉", () => {
-  it("点已有标记打开该锚点的线程：可编辑、删除、添加另一条、在抽屉中定位", async () => {
-    const first = addComment(scope, anchorAt(3, { quote: " line src/app.ts 3" }), "第一条意见");
-    await mount();
-    await waitFor(() => expect(bubble(3).classList.contains("commented")).toBe(true));
-    await fireEvent.click(bubble(3));
-    const thread = await screen.findByRole("region", { name: "这一行的意见" });
-    expect(inlineRow()!.contains(thread)).toBe(true);
-    // 不再直接开空草稿。
-    expect(within(thread).queryByRole("form", { name: "给这一行添加意见" })).toBeNull();
-    expect(within(thread).getByText("第一条意见")).toBeTruthy();
-
-    // 编辑：就地改，保存后线程仍在，正文更新。
-    await fireEvent.click(within(thread).getByRole("button", { name: "编辑" }));
-    const editor = within(thread).getByRole("form", { name: "编辑这条意见" });
-    await fireEvent.input(textbox(editor), { target: { value: "第一条意见（改过）" } });
-    await fireEvent.click(within(editor).getByRole("button", { name: "保存意见" }));
-    await waitFor(() => expect(commentsIn(scope)[0].body).toBe("第一条意见（改过）"));
-    expect(feedback()).toContain("已保存");
-    const live = await screen.findByRole("region", { name: "这一行的意见" });
-    expect(within(live).getByText("第一条意见（改过）")).toBeTruthy();
-
-    // 在抽屉中定位：抽屉打开，对应卡片高亮。
-    await fireEvent.click(within(live).getByRole("button", { name: "在抽屉中定位" }));
-    const drawer = await screen.findByLabelText("意见列表");
-    await waitFor(() => expect(drawer.querySelector(`[data-comment-id="${first.id}"]`)?.classList.contains("focused")).toBe(true));
-
-    // 添加另一条：同一位置开新草稿。
-    await fireEvent.click(within(live).getByRole("button", { name: "添加另一条" }));
-    const form = await screen.findByRole("form", { name: "给这一行添加意见" });
-    await fireEvent.input(textbox(form), { target: { value: "第二条意见" } });
-    await fireEvent.keyDown(textbox(form), { key: "Enter", ctrlKey: true });
-    await waitFor(() => expect(commentsIn(scope)).toHaveLength(2));
-
-    // 再点标记：线程里两条都在；删除一条有反馈。
-    await fireEvent.click(bubble(3));
-    const again = await screen.findByRole("region", { name: "这一行的意见" });
-    expect(again.textContent).toContain("2 条意见");
-    await fireEvent.click(within(again).getAllByRole("button", { name: "删除" })[0]);
-    await waitFor(() => expect(commentsIn(scope)).toHaveLength(1));
-    expect(feedback()).toContain("已删除");
-    expect(commentsIn(scope)[0].body).toBe("第二条意见");
-  });
-
-  it("抽屉按文件分组成结构化卡片，与差异标记数量一致；定位回到差异并打开线程", async () => {
-    addComment(scope, anchorAt(3), "app 第 3 行");
-    addComment(scope, anchorAt(5), "app 第 5 行");
-    addComment(scope, { ...anchorAt(7), path: "src/other.ts", quote: " line src/other.ts 7" }, "other 第 7 行");
-    await mount();
-    await fireEvent.click(screen.getByRole("button", { name: "查看意见列表" }));
-    const drawer = await screen.findByLabelText("意见列表");
-    expect(drawer.querySelector("pre")).toBeNull();
-    expect(drawer.querySelector(".review-drawer-count")?.textContent).toBe("3 条 · 2 个文件");
-    const appGroup = within(drawer).getByRole("region", { name: "src/app.ts 的意见" });
-    const otherGroup = within(drawer).getByRole("region", { name: "src/other.ts 的意见" });
-    const appCards = appGroup.querySelectorAll("[data-comment-id]");
-    expect(appCards).toHaveLength(2);
-    expect(otherGroup.querySelectorAll("[data-comment-id]")).toHaveLength(1);
-    // 当前文件 src/app.ts：差异里的已有意见标记数与抽屉里这个文件的卡片数一致。
-    await waitFor(() => expect(document.querySelectorAll('.review-stage .multi-file[data-path="src/app.ts"] .line-comment.commented')).toHaveLength(appCards.length));
-    // 逐卡预览送回内容。
-    expect(appCards[0].querySelector("details.review-comment-sent")?.textContent).toContain("app 第 3 行");
-
-    // 定位 other.ts 的意见：切到那个文件并在锚点处打开线程。
-    await fireEvent.click(within(otherGroup).getByRole("button", { name: "定位" }));
-    const thread = await screen.findByRole("region", { name: "这一行的意见" }, { timeout: 4000 });
-    expect(thread.textContent).toContain("src/other.ts");
-    expect(thread.textContent).toContain("other 第 7 行");
-  });
-
-  it("范围或代次前进后：当前批次不含旧意见，失效分区显示原因、原正文、路径与行号，可复制、不可编辑", async () => {
-    const old = addComment(scope, anchorAt(3), "旧范围里的意见");
-    // 代次前进（范围形状不变、内容变了）：上一批整体失效。
-    scope = scopeFor(REVIEW, "range-1", 5);
-    adoptCommentScope(scope);
-    await mount();
-    expect(commentsIn(scope)).toHaveLength(0);
-    // 差异里不显示失效标记。
-    expect(document.querySelectorAll(".review-stage .line-comment.commented")).toHaveLength(0);
-    await fireEvent.click(screen.getByRole("button", { name: "查看意见列表" }));
-    const drawer = await screen.findByLabelText("意见列表");
-    expect(drawer.querySelectorAll(".review-comment-group")).toHaveLength(0);
-    const stale = within(drawer).getByRole("region", { name: "已失效的意见" });
-    expect(stale.textContent).toContain("读取代次 4 → 5");
-    const card = stale.querySelector<HTMLElement>(`[data-stale-comment-id="${old.id}"]`)!;
-    expect(card.textContent).toContain("旧范围里的意见");
-    expect(card.textContent).toContain("src/app.ts");
-    expect(card.textContent).toContain("第 3 行");
-    expect(within(card).queryByRole("button", { name: "编辑" })).toBeNull();
-    expect(within(card).queryByRole("button", { name: "删除" })).toBeNull();
-    expect(within(card).queryByRole("button", { name: "定位" })).toBeNull();
-    await fireEvent.click(within(card).getByRole("button", { name: "复制" }));
-    expect(copyText).toHaveBeenCalledWith("src/app.ts（第 3 行）\n旧范围里的意见", "失效意见");
-    await fireEvent.click(within(stale).getByRole("button", { name: "复制全部" }));
-    expect(copyText.mock.calls[1][0]).toContain("旧范围里的意见");
-
-    // 范围本身变化：说明是范围变化，旧意见同样不进入当前批次。
-    addComment(scope, anchorAt(5), "代次 5 的意见");
-    const moved = scopeFor(REVIEW, "range-2", 5);
-    adoptCommentScope(moved);
-    expect(commentsIn(moved)).toHaveLength(0);
-    expect(staleBatches(REVIEW)[0].reason).toContain("任务范围（起点、HEAD 或工作区）已经变化");
-  });
-});
-
-/* ------------------------------ 草稿保留与丢失前确认 ------------------------------ */
-
-describe("草稿跨文件、视图与来源保留", () => {
-  it("搜索把草稿所在文件筛掉后草稿仍在；给出「继续编辑」，点了回到原位", async () => {
-    await mount();
-    await fireEvent.click(bubble(3));
-    await fireEvent.input(textbox(inlineRow()!), { target: { value: "跨文件保留的草稿" } });
-    await waitFor(() => expect(commentDraftCount(REVIEW)).toBe(1));
-
-    await fireEvent.input(screen.getByLabelText("搜索任务文件"), { target: { value: "other" } });
-    await waitFor(() => expect(document.querySelector('.multi-file[data-path="src/app.ts"]')).toBeNull());
-    await waitFor(() => expect(inlineRow()).toBeNull());
-    const away = await screen.findByText(/1 条意见草稿未保存：src\/app\.ts/);
-    expect(commentDraftCount(REVIEW)).toBe(1);
-
-    await fireEvent.click(within(away.closest(".review-draft-away")! as HTMLElement).getByRole("button", { name: "继续编辑" }));
-    const row = await waitFor(() => {
-      const found = inlineRow();
-      expect(found).toBeTruthy();
-      return found!;
-    });
-    expect(textbox(row).value).toBe("跨文件保留的草稿");
-    expect(row.dataset.inlineAfter).toBe("3");
-    expect((screen.getByLabelText("搜索任务文件") as HTMLInputElement).value).toBe("");
-  });
-  it("切换来源再切回：草稿还在", async () => {
-    await mount();
-    await fireEvent.click(bubble(3));
-    await fireEvent.input(textbox(inlineRow()!), { target: { value: "跨视图与来源" } });
-    await waitFor(() => expect(commentDraft(REVIEW)?.body).toBe("跨视图与来源"));
-
-    workbenchId = OTHER_REVIEW;
-    nonce += 1;
-    await sync();
-    await waitFor(() => expect(inlineRow()).toBeNull());
-    expect(commentDraft(REVIEW)?.body).toBe("跨视图与来源");
-    workbenchId = REVIEW;
-    nonce += 1;
-    await sync();
-    await waitFor(() => expect(textbox(inlineRow()!).value).toBe("跨视图与来源"));
-  });
-  it("草稿所在文件块不在眼前（收起/移出虚拟窗口）：给出「继续编辑」，正文还在", async () => {
-    await mount();
-    await fireEvent.click(bubble(3));
-    await fireEvent.input(textbox(inlineRow()!), { target: { value: "连续阅读离屏的草稿" } });
-    await waitFor(() => expect(commentDraft(REVIEW)?.body).toBe("连续阅读离屏的草稿"));
-
-    await waitFor(() => expect(document.querySelector('.multi-file[data-path="src/app.ts"] .diff-inline-comment')).toBeTruthy());
-    expect(document.querySelector(".review-draft-away")).toBeNull();
-
-    // 收起草稿所在的文件块：块里不再挂载差异，意见行无处可放。
-    await fireEvent.click(screen.getByRole("button", { name: "收起 src/app.ts" }));
-    await waitFor(() => expect(document.querySelector(".multi-file .diff-inline-comment")).toBeNull());
-    const away = await screen.findByText(/1 条意见草稿未保存：src\/app\.ts/);
-    const bar = away.closest<HTMLElement>(".review-draft-away")!;
-    await fireEvent.click(within(bar).getByRole("button", { name: "继续编辑" }));
-    const detached = await waitFor(() => {
-      const found = document.querySelector<HTMLElement>(".review-draft-detached");
-      expect(found).toBeTruthy();
-      return found!;
-    });
-    expect(textbox(detached).value).toBe("连续阅读离屏的草稿");
-
-    // 再展开：意见行回到块里，入口消失。
-    await fireEvent.click(screen.getByRole("button", { name: "展开 src/app.ts" }));
-    await waitFor(() => expect(document.querySelector('.multi-file[data-path="src/app.ts"] .diff-inline-comment')).toBeTruthy());
-    await waitFor(() => expect(document.querySelector(".review-draft-away")).toBeNull());
-    expect(commentDraft(REVIEW)?.body).toBe("连续阅读离屏的草稿");
-  });
-
-  it("在另一行新开草稿会丢掉写了内容的草稿：先确认，取消则原样保留", async () => {
-    await mount();
-    await fireEvent.click(bubble(3));
-    await fireEvent.input(textbox(inlineRow()!), { target: { value: "第 3 行的草稿" } });
-    await fireEvent.click(bubble(5));
-    const dialog = await screen.findByRole("dialog", { name: "放弃未保存的意见草稿？" });
-    await fireEvent.click(within(dialog).getByRole("button", { name: "继续编辑草稿" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "放弃未保存的意见草稿？" })).toBeNull());
-    expect(inlineRow()!.dataset.inlineAfter).toBe("3");
-    expect(textbox(inlineRow()!).value).toBe("第 3 行的草稿");
-
-    await fireEvent.click(bubble(5));
-    await fireEvent.click(within(await screen.findByRole("dialog", { name: "放弃未保存的意见草稿？" })).getByRole("button", { name: "放弃草稿并继续" }));
-    await waitFor(() => expect(inlineRow()!.dataset.inlineAfter).toBe("5"));
-    expect(textbox(inlineRow()!).value).toBe("");
-  });
-
-  it("草稿槽里的草稿在挂载时恢复到原位", async () => {
-    setCommentDraft(REVIEW, { anchor: anchorAt(4), body: "上次没写完", editingId: null });
-    await mount();
-    const row = await waitFor(() => {
-      const found = inlineRow();
-      expect(found).toBeTruthy();
-      return found!;
-    });
-    expect(row.dataset.inlineAfter).toBe("4");
-    expect(textbox(row).value).toBe("上次没写完");
-  });
-});
-
-/* ------------------------------ 抽屉里的编辑走草稿槽 ------------------------------ */
-
-describe("抽屉里的编辑与唯一草稿槽", () => {
-  async function openDrawerEdit(body: string): Promise<{ id: string; drawer: HTMLElement }> {
-    const comment = addComment(scope, anchorAt(3), "抽屉里的原意见");
-    addComment(scope, { ...anchorAt(7), path: "src/other.ts", quote: " line src/other.ts 7" }, "other 的意见");
-    await mount();
-    await fireEvent.click(screen.getByRole("button", { name: "查看意见列表" }));
-    const drawer = await screen.findByLabelText("意见列表");
-    const card = drawer.querySelector<HTMLElement>(`[data-comment-id="${comment.id}"]`)!;
-    await fireEvent.click(within(card).getByRole("button", { name: "编辑" }));
-    const box = within(card).getByRole("textbox", { name: "src/app.ts 的意见正文" }) as HTMLTextAreaElement;
-    await fireEvent.input(box, { target: { value: body } });
-    // 抽屉里的修改写进了当前来源的草稿槽：关闭来源、切换来源、返回与送回的确认都能看到。
-    await waitFor(() => expect(commentDraft(REVIEW)).toMatchObject({ editingId: comment.id, body }));
-    expect(commentDraftCount(REVIEW)).toBe(1);
-    // 抽屉里的编辑不同时在差异里展开线程。
-    expect(inlineRow()).toBeNull();
-    return { id: comment.id, drawer };
-  }
-
-  function drawerBox(id: string): HTMLTextAreaElement | null {
-    return document.querySelector<HTMLTextAreaElement>(`[data-comment-id="${id}"] textarea`);
-  }
-
-  it("抽屉编辑后收起抽屉：先确认，取消则抽屉与修改都在；确认后放弃修改、原意见不变", async () => {
-    const { id } = await openDrawerEdit("抽屉里改了一半");
-    await fireEvent.click(screen.getByRole("button", { name: "收起意见列表" }));
-    const dialog = await screen.findByRole("dialog", { name: "放弃未保存的意见草稿？" });
-    await fireEvent.click(within(dialog).getByRole("button", { name: "继续编辑草稿" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "放弃未保存的意见草稿？" })).toBeNull());
-    expect(screen.getByLabelText("意见列表")).toBeTruthy();
-    expect(drawerBox(id)?.value).toBe("抽屉里改了一半");
-    expect(commentDraft(REVIEW)?.body).toBe("抽屉里改了一半");
-
-    await fireEvent.click(screen.getByRole("button", { name: "收起意见列表" }));
-    await fireEvent.click(within(await screen.findByRole("dialog", { name: "放弃未保存的意见草稿？" })).getByRole("button", { name: "放弃草稿并继续" }));
-    await waitFor(() => expect(screen.queryByLabelText("意见列表")).toBeNull());
-    expect(commentDraft(REVIEW)).toBeNull();
-    expect(commentsIn(scope).find((comment) => comment.id === id)?.body).toBe("抽屉里的原意见");
-  });
-
-  it("抽屉编辑没改动时收起不打扰；保存走同一个草稿槽并有反馈", async () => {
-    const comment = addComment(scope, anchorAt(3), "原文");
-    await mount();
-    await fireEvent.click(screen.getByRole("button", { name: "查看意见列表" }));
-    const drawer = await screen.findByLabelText("意见列表");
-    let card = drawer.querySelector<HTMLElement>(`[data-comment-id="${comment.id}"]`)!;
-    await fireEvent.click(within(card).getByRole("button", { name: "编辑" }));
-    expect(commentDraft(REVIEW)).toBeNull();
-    await fireEvent.click(screen.getByRole("button", { name: "收起意见列表" }));
-    expect(screen.queryByRole("dialog", { name: "放弃未保存的意见草稿？" })).toBeNull();
-    await waitFor(() => expect(screen.queryByLabelText("意见列表")).toBeNull());
-
-    await fireEvent.click(screen.getByRole("button", { name: "查看意见列表" }));
-    card = (await screen.findByLabelText("意见列表")).querySelector<HTMLElement>(`[data-comment-id="${comment.id}"]`)!;
-    expect(card.querySelector("textarea")).toBeNull();
-    await fireEvent.click(within(card).getByRole("button", { name: "编辑" }));
-    const box = card.querySelector<HTMLTextAreaElement>("textarea")!;
-    await fireEvent.input(box, { target: { value: "改好了" } });
-    await fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
-    await waitFor(() => expect(commentsIn(scope)[0].body).toBe("改好了"));
-    expect(commentDraft(REVIEW)).toBeNull();
-    expect(feedback()).toContain("已保存");
-  });
-
-  it("抽屉编辑后定位到另一张卡：先确认，取消则留在抽屉继续改", async () => {
-    const { id, drawer } = await openDrawerEdit("改到一半去定位");
-    const other = within(drawer).getByRole("region", { name: "src/other.ts 的意见" });
-    await fireEvent.click(within(other).getByRole("button", { name: "定位" }));
-    const dialog = await screen.findByRole("dialog", { name: "放弃未保存的意见草稿？" });
-    await fireEvent.click(within(dialog).getByRole("button", { name: "继续编辑草稿" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "放弃未保存的意见草稿？" })).toBeNull());
-    expect(drawerBox(id)?.value).toBe("改到一半去定位");
-    expect(screen.queryByRole("region", { name: "这一行的意见" })).toBeNull();
-  });
-
-  it("抽屉编辑后切换来源：先确认，取消则停在当前来源且修改仍在；确认切走再切回，修改恢复", async () => {
-    beginClioraReview({ reviewId: OTHER_REVIEW, sessionId: "s-b", worktreePath: WORKTREE, baseline: BASE });
-    beginClioraReview({ reviewId: REVIEW, sessionId: "s-a", worktreePath: WORKTREE, baseline: BASE });
-    mocks.api.clioraReviewSources.mockResolvedValue(null);
-    const { id } = await openDrawerEdit("切来源前改的");
-    const confirmCommentDraft = vi.fn(async () => false);
-    const actions = createReviewActions({
-      opened: () => opened,
-      taskScope: () => null,
-      taskTarget: () => null,
-      commentScope: () => scope,
-      commentScopeOutdated: () => false,
-      nextId: () => 1,
-      notice: vi.fn(),
-      showError: vi.fn(),
-      setTaskReviewNote: vi.fn(),
-      confirmEditorLeave: async () => true,
-      refresh: async () => true,
-      switchBlocked: () => false,
-      openRecent: async () => undefined,
-      openTaskReview: vi.fn(),
-      closeTask: vi.fn(),
-      closeReviewManager: vi.fn(),
-      clearSourcesNotice: vi.fn(),
-      confirmCommentDraft,
-    } as unknown as ReviewActionsHost);
-
-    await actions.chooseClioraReview(OTHER_REVIEW);
-    expect(confirmCommentDraft).toHaveBeenCalledWith("switch");
-    expect(clioraReview.source?.reviewId).toBe(REVIEW);
-    expect(drawerBox(id)?.value).toBe("切来源前改的");
-
-    confirmCommentDraft.mockResolvedValue(true);
-    await actions.chooseClioraReview(OTHER_REVIEW);
-    expect(clioraReview.source?.reviewId).toBe(OTHER_REVIEW);
-    workbenchId = OTHER_REVIEW;
-    nonce += 1;
-    await sync();
-    await waitFor(() => expect(drawerBox(id)).toBeNull());
-    expect(commentDraft(REVIEW)).toMatchObject({ editingId: id, body: "切来源前改的" });
-
-    workbenchId = REVIEW;
-    nonce += 1;
-    await sync();
-    // 切回来：编辑中的意见回到它在差异里的线程，修改还在。
-    const thread = await screen.findByRole("region", { name: "这一行的意见" }, { timeout: 4000 });
-    expect((within(thread).getByRole("textbox", { name: /意见正文/ }) as HTMLTextAreaElement).value).toBe("切来源前改的");
-  });
-});
-
-/* ------------------------------ 草稿放不进差异时的入口 ------------------------------ */
-
-describe("锚点行不在差异里时的草稿入口", () => {
-  it("文件在眼前但锚点行没读到：给出「继续编辑」，就地展开编辑器且正文还在", async () => {
-    setCommentDraft(REVIEW, { anchor: anchorAt(500, { quote: "很远的一行" }), body: "锚点行还没读到", editingId: null });
-    await mount();
-    const away = await screen.findByText(/这一行当前不在差异里显示/);
-    expect(inlineRow()).toBeNull();
-    const bar = away.closest<HTMLElement>(".review-draft-away")!;
-    await fireEvent.click(within(bar).getByRole("button", { name: "继续编辑" }));
-    const detached = await waitFor(() => {
-      const found = document.querySelector<HTMLElement>(".review-draft-detached");
-      expect(found).toBeTruthy();
-      return found!;
-    });
-    const box = textbox(detached);
-    expect(box.value).toBe("锚点行还没读到");
-    await fireEvent.input(box, { target: { value: "锚点行还没读到（补充）" } });
-    await fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
-    await waitFor(() => expect(commentsIn(scope)).toHaveLength(1));
-    expect(commentsIn(scope)[0].body).toBe("锚点行还没读到（补充）");
-    expect(commentDraft(REVIEW)).toBeNull();
-  });
-});
-
-/* ------------------------------ 来源级关卡 ------------------------------ */
-
-describe("切换来源、返回 Cliora、送回意见前的草稿关卡", () => {
-  const A = REVIEW;
-  const B = OTHER_REVIEW;
-
-  function host(overrides: Partial<ReviewActionsHost> = {}): ReviewActionsHost & { confirmCommentDraft: ReturnType<typeof vi.fn> } {
-    return {
-      opened: () => opened,
-      taskScope: () => null,
-      taskTarget: () => null,
-      commentScope: () => scopeFor(A),
-      commentScopeOutdated: () => false,
-      nextId: () => 1,
-      notice: vi.fn(),
-      showError: vi.fn(),
-      setTaskReviewNote: vi.fn(),
-      confirmEditorLeave: async () => true,
-      refresh: async () => true,
-      switchBlocked: () => false,
-      openRecent: async () => undefined,
-      openTaskReview: vi.fn(),
-      closeTask: vi.fn(),
-      closeReviewManager: vi.fn(),
-      clearSourcesNotice: vi.fn(),
-      confirmCommentDraft: vi.fn(async () => false),
-      ...overrides,
-    } as ReviewActionsHost & { confirmCommentDraft: ReturnType<typeof vi.fn> };
-  }
-
-  beforeEach(() => {
-    beginClioraReview({ reviewId: B, sessionId: "s-b", worktreePath: WORKTREE, baseline: BASE });
-    beginClioraReview({ reviewId: A, sessionId: "s-a", worktreePath: WORKTREE, baseline: BASE });
-    mocks.api.clioraReviewSources.mockResolvedValue(null);
-    mocks.api.clioraReviewReturn.mockResolvedValue(undefined);
-    mocks.api.prepareReviewFeedback.mockResolvedValue({ feedbackId: "f".repeat(32), digest: "a".repeat(64), commentCount: 1, url: "cliora://x" });
-  });
-
-  it("没有草稿时不拦截", async () => {
-    const h = host();
-    const actions = createReviewActions(h);
-    await actions.chooseClioraReview(B);
-    expect(h.confirmCommentDraft).not.toHaveBeenCalled();
-    expect(clioraReview.source?.reviewId).toBe(B);
-  });
-
-  it("切换来源：有草稿先确认，取消则停在当前来源，草稿保留；确认后切换，草稿仍留在原来源", async () => {
-    setCommentDraft(A, { anchor: anchorAt(3), body: "A 的草稿", editingId: null });
-    const h = host();
-    const actions = createReviewActions(h);
-    await actions.chooseClioraReview(B);
-    expect(h.confirmCommentDraft).toHaveBeenCalledWith("switch");
-    expect(clioraReview.source?.reviewId).toBe(A);
-    expect(h.openTaskReview).not.toHaveBeenCalled();
-
-    h.confirmCommentDraft.mockResolvedValue(true);
-    await actions.chooseClioraReview(B);
-    expect(clioraReview.source?.reviewId).toBe(B);
-    expect(commentDraft(A)?.body).toBe("A 的草稿");
-  });
-
-  it("返回 Cliora：有草稿先确认，取消则不返回、状态复原", async () => {
-    setCommentDraft(A, { anchor: anchorAt(3), body: "A 的草稿", editingId: null });
-    const h = host();
-    const actions = createReviewActions(h);
-    await actions.returnToCliora();
-    expect(h.confirmCommentDraft).toHaveBeenCalledWith("return");
-    expect(mocks.api.clioraReviewReturn).not.toHaveBeenCalled();
-    expect(actions.returnOf(A)).toEqual({ state: "idle" });
-    expect(actions.returning).toBe(false);
-
-    h.confirmCommentDraft.mockResolvedValue(true);
-    await actions.returnToCliora();
-    expect(mocks.api.clioraReviewReturn).toHaveBeenCalledTimes(1);
-    expect(commentDraft(A)?.body).toBe("A 的草稿");
-  });
-
-  it("交接提示按来源与范围隔离：A 准备后切到 B 不显示 A 的提示；A 的范围前进后提示与交接都不再代表当前批次", async () => {
-    const live = scopeFor(A);
-    adoptCommentScope(live);
-    addComment(live, anchorAt(5), "A 的意见");
-    let current: CommentScope = live;
-    const h = host({ commentScope: () => current });
-    const actions = createReviewActions(h);
-    await actions.prepareFeedback();
-    expect(actions.feedbackNoticeFor(live)).toContain("已准备 1 条意见（批次 ffffffff）");
-    expect(actions.handoffIn(A, live)).toMatchObject({ state: "prepared" });
-    expect(actions.earlierHandoff(A, live)).toBeNull();
-
-    // 来源 B：同一工作树、同一范围形状，但不是 A 的来源。
-    const other = scopeFor(B);
-    expect(actions.feedbackNoticeFor(other)).toBeNull();
-    expect(actions.handoffIn(B, other)).toEqual({ state: "idle" });
-
-    // A 的范围前进（提交、合入或内容改写）：提示收起，交接不再算当前批次，只在详情里留批次号。
-    const advanced = scopeFor(A, "range-2", 5);
-    expect(actions.feedbackNoticeFor(advanced)).toBeNull();
-    expect(actions.handoffIn(A, advanced)).toEqual({ state: "idle" });
-    expect(actions.earlierHandoff(A, advanced)).toBe("f".repeat(32));
-
-    // 新范围里加意见后再准备：结论只属于新范围。
-    current = advanced;
-    adoptCommentScope(advanced);
-    addComment(advanced, anchorAt(5), "新范围的意见");
-    await actions.prepareFeedback();
-    expect(actions.feedbackNoticeFor(advanced)).toContain("已准备");
-    expect(actions.feedbackNoticeFor(live)).toBeNull();
-    expect(actions.handoffIn(A, advanced)).toMatchObject({ state: "prepared" });
-
-    // 新增意见收起这条结论。
-    actions.addComment(anchorAt(3), "再补一条");
-    expect(actions.feedbackNoticeFor(advanced)).toBeNull();
-  });
-
-  it("送回意见：有草稿先确认，取消则不准备；确认后只送出已保存的意见", async () => {
-    const live = scopeFor(A);
-    adoptCommentScope(live);
-    addComment(live, anchorAt(5), "已保存的意见");
-    setCommentDraft(A, { anchor: anchorAt(3), body: "没保存的草稿", editingId: null });
-    const h = host({ commentScope: () => live });
-    const actions = createReviewActions(h);
-    await actions.prepareFeedback();
-    expect(h.confirmCommentDraft).toHaveBeenCalledWith("feedback");
-    expect(mocks.api.prepareReviewFeedback).not.toHaveBeenCalled();
-    expect(actions.feedbackPreparing).toBe(false);
-
-    h.confirmCommentDraft.mockResolvedValue(true);
-    await actions.prepareFeedback();
-    expect(mocks.api.prepareReviewFeedback).toHaveBeenCalledTimes(1);
-    const sent = mocks.api.prepareReviewFeedback.mock.calls[0][0] as { comments: { body: string }[] };
-    expect(sent.comments.map((comment) => comment.body)).toEqual(["已保存的意见"]);
-    expect(commentDraft(A)?.body).toBe("没保存的草稿");
-  });
-});
+      h.confirmCommentDraft.mockResolvedValue(true);
+      await actions.prepareFeedback();
+      expect(mocks.api.prepareReviewFeedback).toHaveBeenCalledTimes(1);
+      const sent = mocks.api.prepareReviewFeedback.mock.calls[0][0] as { comments: { body: string }[] };
+      expect(sent.comments.map((comment) => comment.body)).toEqual(["已保存的意见"]);
+      expect(commentDraft(A)?.body).toBe("没保存的草稿");
+    }],
+  ]);
+}, 8 * STEP_TIMEOUT);

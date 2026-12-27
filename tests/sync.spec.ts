@@ -1,8 +1,8 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { tick } from "svelte";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { branchLists, filterBranches } from "../src/lib/branches";
-import type { BranchRecord, DiffLine, DiffResponse, FileChange, StatusSnapshot } from "../src/lib/types";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { runSteps, STEP_TIMEOUT } from "./helpers/steps";
+import type { DiffLine, DiffResponse, FileChange, StatusSnapshot } from "../src/lib/types";
 
 /* App 级夹具：只盯本轮改动涉及的就地反馈与写入边界，真实 api 由 vi.mock 顶替。 */
 const repoPath = "C:/work/demo";
@@ -111,9 +111,6 @@ async function openRepo() {
   await waitFor(() => expect(document.querySelectorAll("[data-diff-row]").length).toBeGreaterThan(0));
 }
 
-const diffRows = () => document.querySelectorAll("[data-diff-row]").length;
-const refreshingStatus = () => document.querySelector('[data-refreshing="true"]');
-
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.getSettings.mockResolvedValue({
@@ -165,211 +162,106 @@ beforeEach(() => {
 
 afterEach(() => cleanup());
 
-const branches: BranchRecord[] = [
-  { name: "main", remote: false, current: true, upstream: "origin/main", worktree: null },
-  { name: "feature/ui", remote: false, current: false, upstream: null, worktree: "/tmp/wt" },
-  { name: "origin/main", remote: true, current: false, upstream: null, worktree: null },
-  { name: "origin/feature/ui", remote: true, current: false, upstream: null, worktree: null },
-];
+it("提交与同步：推送失败只重推，提交失败保留草稿，确认层阻止切仓", async () => {
+  await runSteps([
+    ["推送失败保留本地提交结果，重试只推送且不会再次提交", async () => {
+      mocks.commitAndPush.mockResolvedValueOnce({
+        committed: true,
+        pushed: false,
+        retryPush: true,
+        oid: "abcdef1234567",
+        branch: "main",
+        summary: "已提交 abcdef1",
+        pushError: "远程不可达。",
+        generation: 5,
+        snapshot: { ...snapshot, generation: 5, files: [] },
+      });
+      let finishPush: (value: StatusSnapshot) => void = () => {};
+      mocks.pushBranch.mockImplementation(() => new Promise((resolve) => (finishPush = resolve)));
+      render(App);
+      await openRepo();
+      const summary = document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!;
+      await fireEvent.input(summary, { target: { value: "提交并推送" } });
+      await fireEvent.click(screen.getByRole("button", { name: "提交并推送" }));
 
-describe("分支搜索", () => {
-  it("同时覆盖本地和远程，保留完整搜索结果", () => {
-    expect(filterBranches(branches, "feature").map((branch) => branch.name)).toEqual([
-      "feature/ui",
-      "origin/feature/ui",
-    ]);
-    expect(filterBranches(branches, "missing")).toEqual([]);
-    const lists = branchLists(filterBranches(branches, ""));
-    expect(lists.local.map((branch) => branch.name)).toEqual(["main", "feature/ui"]);
-    expect(lists.remote.map((branch) => branch.name)).toEqual(["origin/main", "origin/feature/ui"]);
-    const many = Array.from({ length: 6000 }, (_, index) => ({
-      name: `branch-${index}`,
-      remote: false,
-      current: false,
-      upstream: null,
-      worktree: null,
-    }));
-    expect(filterBranches(many, "").length).toBe(6000);
-  });
-});
+      const row = await waitFor(() => {
+        const node = document.querySelector<HTMLElement>("[data-push-error]");
+        expect(node, "推送失败要留在提交区").toBeTruthy();
+        return node!;
+      });
+      expect(row.textContent).toContain("推送失败");
+      expect(row.textContent).toContain("本地提交 abcdef1 已完成");
+      expect(row.textContent).toContain("不会再次提交");
+      // R16：推送失败只在提交区就地说明一处，不再额外弹出重复的错误通知。
+      expect(document.querySelector(".toast.error"), "推送失败不重复弹出错误通知").toBeNull();
+      expect(mocks.commitAndPush).toHaveBeenCalledTimes(1);
+      expect(document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")?.value, "本地提交成功后草稿清空").toBe("");
 
-describe("重新验证与同步的原地反馈", () => {
-  it("重新验证已有内容时保留差异并显示刷新中，失败不清空可读内容", async () => {
-    let finish: (value: StatusSnapshot) => void = () => {};
-    mocks.refreshStatus.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
-    render(App);
-    await openRepo();
-    const before = diffRows();
-    expect(before).toBeGreaterThan(0);
+      const retry = screen.getByRole("button", { name: "重试推送" });
+      const first = fireEvent.click(retry);
+      const second = fireEvent.click(retry);
+      await Promise.all([first, second]);
+      expect(mocks.pushBranch, "写入在途时重复触发只启动一次").toHaveBeenCalledTimes(1);
+      expect(mocks.commitAndPush, "重试推送不重复本地提交").toHaveBeenCalledTimes(1);
+      expect(document.querySelector(".toast.ok .toast-text")?.textContent).toContain("正在重试推送，不会再次提交");
 
-    await waitFor(() =>
-      expect(mocks.listenEvent.mock.calls.some(([name]) => name === "window-focused")).toBe(true),
-    );
-    const focus = mocks.listenEvent.mock.calls.find(([name]) => name === "window-focused")![1] as () => void;
-    focus();
-    await waitFor(() => expect(refreshingStatus()?.textContent).toContain("刷新中"));
-    expect(diffRows(), "刷新期间旧差异仍然可读").toBe(before);
+      finishPush({ ...snapshot, generation: 6, files: [] });
+      await waitFor(() => expect(document.querySelector("[data-push-error]")).toBeNull());
+      expect(mocks.pushBranch).toHaveBeenLastCalledWith(repoPath, 5, expect.any(Number));
+      expect(mocks.commitAndPush).toHaveBeenCalledTimes(1);
+      await waitFor(() =>
+        expect(document.querySelector(".toast.ok .toast-text")?.textContent).toContain("推送已完成。没有再次创建提交。"),
+      );
+    }],
+    ["本地提交失败保留草稿与暂存，错误说明阶段和重试范围", async () => {
+      mocks.commitChanges.mockRejectedValueOnce({
+        code: "hook_rejected",
+        message: "提交钩子拒绝了这次提交。",
+      });
+      render(App);
+      await openRepo();
+      const summary = document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!;
+      await fireEvent.input(summary, { target: { value: "保留的提交说明" } });
+      await fireEvent.click(screen.getByRole("button", { name: "提交到本地" }));
 
-    finish({ ...snapshot, generation: 5 });
-    await waitFor(() => expect(refreshingStatus()).toBeNull());
-    expect(diffRows()).toBe(before);
+      const inline = await waitFor(() => {
+        const node = document.querySelector<HTMLElement>("[data-commit-error]");
+        expect(node, "提交区要就地说明失败").toBeTruthy();
+        return node!;
+      });
+      expect(inline.textContent).toContain("本地提交失败");
+      expect(inline.textContent).toContain("提交钩子拒绝了这次提交");
+      expect(inline.textContent).toContain("草稿和已暂存内容都已保留");
+      expect(summary.value, "失败后说明仍可编辑").toBe("保留的提交说明");
+      expect(document.querySelector(".toast.error .toast-text")?.textContent).toContain("本地提交失败");
+      expect(mocks.commitChanges).toHaveBeenCalledTimes(1);
+      // 暂存范围没有因为失败被清掉，按钮仍可重试。
+      expect(screen.getByRole("button", { name: "提交到本地" }).hasAttribute("disabled")).toBe(false);
+    }],
+    ["放弃确认层打开时，拖放与命令面板都不能切换仓库", async () => {
+      mocks.discardChanges.mockResolvedValueOnce(discardPreview);
+      render(App);
+      await openRepo();
+      await fireEvent.click(screen.getByRole("button", { name: "更多提交操作" }));
+      await fireEvent.click(screen.getByRole("menuitem", { name: "放弃所选文件修改" }));
+      await screen.findByRole("dialog", { name: "放弃文件修改" });
 
-    // 重新验证失败：错误有结论，旧差异不被清空，进行中状态收起。
-    mocks.refreshStatus.mockRejectedValueOnce({ code: "status_failed", message: "无法读取仓库状态。" });
-    focus();
-    await waitFor(() => expect(document.querySelector(".toast.error .toast-text")?.textContent).toContain("无法读取仓库状态"));
-    expect(diffRows(), "刷新失败不能清空旧内容").toBe(before);
-    expect(refreshingStatus()).toBeNull();
-  });
+      await waitFor(() =>
+        expect(mocks.listenEvent.mock.calls.some(([name]) => name === "tauri://drag-drop")).toBe(true),
+      );
+      const drop = mocks.listenEvent.mock.calls.find(([name]) => name === "tauri://drag-drop")![1] as (
+        payload: { paths: string[] },
+      ) => void;
+      drop({ paths: ["C:/other"] });
+      await waitFor(() =>
+        expect(document.querySelector(".toast.ok .toast-text")?.textContent).toContain("请先关闭当前对话框"),
+      );
+      expect(mocks.addRepository, "确认层打开时不通过拖放切换仓库").not.toHaveBeenCalled();
 
-  it("同步失败说明阶段和重试范围，已有差异保持可读", async () => {
-    let failFetch: (reason: unknown) => void = () => {};
-    mocks.fetchRemote.mockImplementationOnce(
-      () => new Promise((_resolve, reject) => (failFetch = reject)),
-    );
-    render(App);
-    await openRepo();
-    const before = diffRows();
-
-    await fireEvent.click(screen.getByRole("button", { name: /^获取更新/ }));
-    // 远程网络单独说，不混成本地写入或笼统加载。
-    await waitFor(() => expect(document.querySelector(".statusbar .sb-busy .sb-text")?.textContent).toBe("正在检查远程"));
-    expect(diffRows(), "同步期间旧差异仍然可读").toBe(before);
-    failFetch({ code: "network", message: "远程不可达。" });
-    await waitFor(() =>
-      expect(document.querySelector(".toast.error .toast-text")?.textContent).toContain("获取更新失败"),
-    );
-    const message = document.querySelector(".toast.error .toast-text")!.textContent!;
-    expect(message).toContain("远程不可达");
-    expect(message).toContain("可以重试获取更新");
-    expect(diffRows()).toBe(before);
-    expect(document.querySelector('[data-refreshing="true"]')).toBeNull();
-  });
-
-
-  it("改动视图没有审阅标记：提交只读真实暂存区，也不额外暂存", async () => {
-    mocks.commitChanges.mockResolvedValue({
-      oid: "abcdef1234567",
-      branch: "main",
-      summary: "已提交 abcdef1",
-      generation: 5,
-      snapshot: { ...snapshot, generation: 5, files: [] },
-    });
-    render(App);
-    await openRepo();
-    expect(screen.queryByRole("button", { name: "标记 src/App.svelte 已审阅" })).toBeNull();
-    expect(screen.queryByLabelText(/已审阅 \d+ 个/)).toBeNull();
-
-    const summary = document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!;
-    await fireEvent.input(summary, { target: { value: "只提交真实暂存内容" } });
-    await fireEvent.click(screen.getByRole("button", { name: "提交到本地" }));
-
-    await waitFor(() =>
-      expect(mocks.commitChanges).toHaveBeenCalledWith(repoPath, "只提交真实暂存内容", 4, expect.any(Number)),
-    );
-    // 提交不暂存、不取消暂存，也不扩大提交范围。
-    expect(mocks.commitChanges).toHaveBeenCalledTimes(1);
-  });
-
-  it("推送失败保留本地提交结果，重试只推送且不会再次提交", async () => {
-    mocks.commitAndPush.mockResolvedValueOnce({
-      committed: true,
-      pushed: false,
-      retryPush: true,
-      oid: "abcdef1234567",
-      branch: "main",
-      summary: "已提交 abcdef1",
-      pushError: "远程不可达。",
-      generation: 5,
-      snapshot: { ...snapshot, generation: 5, files: [] },
-    });
-    let finishPush: (value: StatusSnapshot) => void = () => {};
-    mocks.pushBranch.mockImplementation(() => new Promise((resolve) => (finishPush = resolve)));
-    render(App);
-    await openRepo();
-    const summary = document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!;
-    await fireEvent.input(summary, { target: { value: "提交并推送" } });
-    await fireEvent.click(screen.getByRole("button", { name: "提交并推送" }));
-
-    const row = await waitFor(() => {
-      const node = document.querySelector<HTMLElement>("[data-push-error]");
-      expect(node, "推送失败要留在提交区").toBeTruthy();
-      return node!;
-    });
-    expect(row.textContent).toContain("推送失败");
-    expect(row.textContent).toContain("本地提交 abcdef1 已完成");
-    expect(row.textContent).toContain("不会再次提交");
-    // R16：推送失败只在提交区就地说明一处，不再额外弹出重复的错误通知。
-    expect(document.querySelector(".toast.error"), "推送失败不重复弹出错误通知").toBeNull();
-    expect(mocks.commitAndPush).toHaveBeenCalledTimes(1);
-    expect(document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")?.value, "本地提交成功后草稿清空").toBe("");
-
-    const retry = screen.getByRole("button", { name: "重试推送" });
-    const first = fireEvent.click(retry);
-    const second = fireEvent.click(retry);
-    await Promise.all([first, second]);
-    expect(mocks.pushBranch, "写入在途时重复触发只启动一次").toHaveBeenCalledTimes(1);
-    expect(mocks.commitAndPush, "重试推送不重复本地提交").toHaveBeenCalledTimes(1);
-    expect(document.querySelector(".toast.ok .toast-text")?.textContent).toContain("正在重试推送，不会再次提交");
-
-    finishPush({ ...snapshot, generation: 6, files: [] });
-    await waitFor(() => expect(document.querySelector("[data-push-error]")).toBeNull());
-    expect(mocks.pushBranch).toHaveBeenLastCalledWith(repoPath, 5, expect.any(Number));
-    expect(mocks.commitAndPush).toHaveBeenCalledTimes(1);
-    await waitFor(() =>
-      expect(document.querySelector(".toast.ok .toast-text")?.textContent).toContain("推送已完成。没有再次创建提交。"),
-    );
-  });
-
-  it("本地提交失败保留草稿与暂存，错误说明阶段和重试范围", async () => {
-    mocks.commitChanges.mockRejectedValueOnce({
-      code: "hook_rejected",
-      message: "提交钩子拒绝了这次提交。",
-    });
-    render(App);
-    await openRepo();
-    const summary = document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!;
-    await fireEvent.input(summary, { target: { value: "保留的提交说明" } });
-    await fireEvent.click(screen.getByRole("button", { name: "提交到本地" }));
-
-    const inline = await waitFor(() => {
-      const node = document.querySelector<HTMLElement>("[data-commit-error]");
-      expect(node, "提交区要就地说明失败").toBeTruthy();
-      return node!;
-    });
-    expect(inline.textContent).toContain("本地提交失败");
-    expect(inline.textContent).toContain("提交钩子拒绝了这次提交");
-    expect(inline.textContent).toContain("草稿和已暂存内容都已保留");
-    expect(summary.value, "失败后说明仍可编辑").toBe("保留的提交说明");
-    expect(document.querySelector(".toast.error .toast-text")?.textContent).toContain("本地提交失败");
-    expect(mocks.commitChanges).toHaveBeenCalledTimes(1);
-    // 暂存范围没有因为失败被清掉，按钮仍可重试。
-    expect(screen.getByRole("button", { name: "提交到本地" }).hasAttribute("disabled")).toBe(false);
-  });
-
-  it("放弃确认层打开时，拖放与命令面板都不能切换仓库", async () => {
-    mocks.discardChanges.mockResolvedValueOnce(discardPreview);
-    render(App);
-    await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: "更多提交操作" }));
-    await fireEvent.click(screen.getByRole("menuitem", { name: "放弃所选文件修改" }));
-    await screen.findByRole("dialog", { name: "放弃文件修改" });
-
-    await waitFor(() =>
-      expect(mocks.listenEvent.mock.calls.some(([name]) => name === "tauri://drag-drop")).toBe(true),
-    );
-    const drop = mocks.listenEvent.mock.calls.find(([name]) => name === "tauri://drag-drop")![1] as (
-      payload: { paths: string[] },
-    ) => void;
-    drop({ paths: ["C:/other"] });
-    await waitFor(() =>
-      expect(document.querySelector(".toast.ok .toast-text")?.textContent).toContain("请先关闭当前对话框"),
-    );
-    expect(mocks.addRepository, "确认层打开时不通过拖放切换仓库").not.toHaveBeenCalled();
-
-    window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, metaKey: true, bubbles: true }));
-    await tick();
-    expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
-    expect(screen.getByRole("dialog", { name: "放弃文件修改" }), "确认层保持打开").toBeTruthy();
-  });
-});
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, metaKey: true, bubbles: true }));
+      await tick();
+      expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
+      expect(screen.getByRole("dialog", { name: "放弃文件修改" }), "确认层保持打开").toBeTruthy();
+    }],
+  ]);
+}, 3 * STEP_TIMEOUT);

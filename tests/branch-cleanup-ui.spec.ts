@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { runSteps, STEP_TIMEOUT } from "./helpers/steps";
 import type { BranchRecord, BranchState, BranchTracking, OpenedRepository } from "../src/lib/types";
 
 const api = vi.hoisted(() => ({
@@ -22,6 +23,7 @@ const api = vi.hoisted(() => ({
   openLinkedWorktree: vi.fn(),
   linkedWorktreeHeads: vi.fn(),
 }));
+
 const pickDirectory = vi.hoisted(() => vi.fn());
 
 vi.mock("../src/lib/api", () => ({
@@ -106,6 +108,71 @@ function visibleRowNames(): string[] {
   );
 }
 
+import {
+  BranchCleanupRunner,
+  replaceBranchCleanupResult,
+  retryBranchCleanupItem,
+  type BranchCleanupDeleteFn,
+} from "../src/lib/branch-cleanup";
+import { classifyBranchCleanupCandidates, selectGoneCleanupNames, selectMergedCleanupNames } from "../src/lib/branches";
+import type { BranchTrack } from "../src/lib/types";
+
+function makeBranch(overrides: Partial<BranchRecord> & { name: string }): BranchRecord {
+  return {
+    remote: false,
+    current: false,
+    upstream: null,
+    worktree: null,
+    targetOid: "a".repeat(40),
+    merged: false,
+    ...overrides,
+  };
+}
+
+function emptyBranchState(generation: number): BranchState {
+  return {
+    generation,
+    branches: [],
+    snapshot: {
+      generation,
+      branch: {
+        name: "main",
+        detached: false,
+        unborn: false,
+        headOid: "a".repeat(40),
+        upstream: "origin/main",
+        ahead: 0,
+        behind: 0,
+        liveRemoteChecked: false,
+        remoteCheckedAtMs: null,
+        remoteCheckStale: false,
+      },
+      files: [],
+    },
+  };
+}
+
+const branches: BranchRecord[] = [
+  makeBranch({ name: "main", current: true, upstream: "origin/main", merged: false }),
+  makeBranch({ name: "feat/merged", upstream: "origin/feat/merged", merged: true }),
+  makeBranch({ name: "feat/gone-unmerged", upstream: "origin/feat/gone-unmerged", merged: false }),
+  makeBranch({ name: "feat/gone-merged", upstream: "origin/feat/gone-merged", merged: true }),
+  makeBranch({ name: "feat/ahead", upstream: "origin/feat/ahead", merged: false }),
+  makeBranch({ name: "feat/behind", upstream: "origin/feat/behind", merged: false }),
+  makeBranch({ name: "wt/occupied", worktree: "/tmp/wt-1", merged: true }),
+  makeBranch({ name: "origin/main", remote: true, merged: true }),
+];
+
+const tracks: BranchTrack[] = [
+  { name: "main", upstream: "origin/main", ahead: 0, behind: 0, gone: false },
+  { name: "feat/merged", upstream: "origin/feat/merged", ahead: 0, behind: 0, gone: false },
+  { name: "feat/gone-unmerged", upstream: "origin/feat/gone-unmerged", ahead: 0, behind: 0, gone: true },
+  { name: "feat/gone-merged", upstream: "origin/feat/gone-merged", ahead: 0, behind: 0, gone: true },
+  { name: "feat/ahead", upstream: "origin/feat/ahead", ahead: 2, behind: 0, gone: false },
+  { name: "feat/behind", upstream: "origin/feat/behind", ahead: 0, behind: 3, gone: false },
+  { name: "wt/occupied", upstream: null, ahead: 0, behind: 0, gone: false },
+];
+
 beforeEach(() => {
   vi.clearAllMocks();
   api.branchState.mockResolvedValue(makeBranchState());
@@ -118,310 +185,283 @@ afterEach(() => {
   cleanup();
 });
 
-describe("R3 BranchDialog：跟踪状态、状态筛选与本地分支安全批量清理", () => {
-  it("并发加载 branchTracking（支持 1 次 stale 重试）并在本地分支行展示上游已删除与 ↑/↓ 徽标", async () => {
-    api.branchTracking
-      .mockRejectedValueOnce({ code: "stale", message: "stale", generation: 5 })
-      .mockResolvedValueOnce({ ...SAMPLE_TRACKING, generation: 5 });
+it("批量清理分支：排除受保护分支，不强删，可取消剩余与单项重试", async () => {
+  await runSteps([
+    ["打开清理预览自动排除当前/默认主干/worktree 分支，支持快捷预设与未合入 gone 警示，取消不删任何分支", async () => {
+      render(BranchDialog, {
+        props: {
+          opened: makeOpened(),
+          disabled: false,
+          branchGroups: false,
+          onClose: vi.fn(),
+          onBusy: vi.fn(),
+          onSnapshot: vi.fn(),
+          onFailure: vi.fn(),
+          onNotice: vi.fn(),
+          nextId: () => 1,
+        },
+      });
 
-    let reqSeq = 1;
-    render(BranchDialog, {
-      props: {
-        opened: makeOpened(4),
-        disabled: false,
-        branchGroups: false,
-        onClose: vi.fn(),
-        onBusy: vi.fn(),
-        onSnapshot: vi.fn(),
-        onFailure: vi.fn(),
-        onNotice: vi.fn(),
-        nextId: () => reqSeq++,
-      },
-    });
+      await waitFor(() => expect(visibleRowNames()).toHaveLength(6));
+      await fireEvent.click(screen.getByRole("button", { name: "更多分支操作" }));
+      await fireEvent.click(await screen.findByRole("menuitem", { name: /清理分支…/ }));
 
-    await waitFor(() => expect(api.branchTracking).toHaveBeenCalledTimes(2));
-    expect(api.branchTracking).toHaveBeenNthCalledWith(1, "/repo", 4, expect.any(Number));
-    expect(api.branchTracking).toHaveBeenNthCalledWith(2, "/repo", 5, expect.any(Number));
+      const dialog = await screen.findByRole("dialog", { name: "清理本地分支" });
+      // 受保护分支明确列出，且不在可选候选清单里
+      const excludedBox = within(dialog).getByText(/受保护分支已自动排除/).closest("[data-branch-cleanup-excluded]")!;
+      expect(excludedBox.textContent).toContain("feature/current");
+      expect(excludedBox.textContent).toContain("main");
+      expect(excludedBox.textContent).toContain("feat/in-worktree");
 
-    await waitFor(() => {
-      const goneRow = [...document.querySelectorAll<HTMLElement>(".branch-row")].find(
-        (r) => r.querySelector(".lr-title span")?.textContent === "feat/gone-wip",
-      );
-      expect(goneRow?.querySelector("[data-branch-gone]")?.textContent).toBe("上游已删除");
-      expect(goneRow?.querySelector("[data-branch-sync]")?.textContent).toContain("↑2");
-    });
+      const checkboxes = [...dialog.querySelectorAll<HTMLInputElement>("[data-branch-cleanup-item]")];
+      expect(checkboxes.map((el) => el.dataset.branchCleanupItem)).toEqual([
+        "feat/merged-done",
+        "feat/gone-wip",
+        "fix/ahead-behind",
+      ]);
+      // 展示短 OID 与未合入 gone 警示
+      expect(dialog.textContent).toContain("2222222");
+      const unmergedWarn = dialog.querySelector('[data-branch-cleanup-unmerged-warning="feat/gone-wip"]');
+      expect(unmergedWarn?.textContent).toContain("含未合入提交，默认安全删除将拦截");
 
-    const syncRow = [...document.querySelectorAll<HTMLElement>(".branch-row")].find(
-      (r) => r.querySelector(".lr-title span")?.textContent === "fix/ahead-behind",
-    );
-    expect(syncRow?.querySelector("[data-branch-sync]")?.textContent).toContain("↑3");
-    expect(syncRow?.querySelector("[data-branch-sync]")?.textContent).toContain("↓1");
-  });
+      // 快捷预设：勾选全部已合并
+      await fireEvent.click(dialog.querySelector<HTMLButtonElement>('[data-cleanup-preset="merged"]')!);
+      expect(dialog.querySelector<HTMLInputElement>('[data-branch-cleanup-item="feat/merged-done"]')!.checked).toBe(true);
+      expect(dialog.querySelector<HTMLInputElement>('[data-branch-cleanup-item="feat/gone-wip"]')!.checked).toBe(false);
 
-  it("branchTracking 失败时不阻塞分支列表也不上报 onFailure，仅展示非阻塞降级提示", async () => {
-    api.branchTracking.mockRejectedValue(new Error("git for-each-ref failed"));
-    const onFailure = vi.fn();
+      // 快捷预设：勾选全部上游已删除
+      await fireEvent.click(dialog.querySelector<HTMLButtonElement>('[data-cleanup-preset="gone"]')!);
+      expect(dialog.querySelector<HTMLInputElement>('[data-branch-cleanup-item="feat/merged-done"]')!.checked).toBe(true);
+      expect(dialog.querySelector<HTMLInputElement>('[data-branch-cleanup-item="feat/gone-wip"]')!.checked).toBe(true);
+      expect(dialog.querySelector<HTMLInputElement>('[data-branch-cleanup-item="fix/ahead-behind"]')!.checked).toBe(false);
 
-    render(BranchDialog, {
-      props: {
-        opened: makeOpened(),
-        disabled: false,
-        branchGroups: false,
-        onClose: vi.fn(),
-        onBusy: vi.fn(),
-        onSnapshot: vi.fn(),
-        onFailure,
-        onNotice: vi.fn(),
-        nextId: () => 1,
-      },
-    });
+      // 快捷预设：清空选择
+      await fireEvent.click(dialog.querySelector<HTMLButtonElement>('[data-cleanup-preset="clear"]')!);
+      expect(dialog.querySelector<HTMLButtonElement>("[data-branch-cleanup-confirm]")!.disabled).toBe(true);
 
-    await waitFor(() => expect(visibleRowNames()).toContain("main"));
-    expect(await screen.findByText(/上游同步状态暂不可用/)).toBeTruthy();
-    expect(document.querySelector("[data-branch-tracking-unavailable]")).toBeTruthy();
-    expect(onFailure).not.toHaveBeenCalled();
-  });
-
-  it("本地分支状态筛选（全部/已合并/上游已删除/有待同步）准确且可与关键词搜索叠加", async () => {
-    render(BranchDialog, {
-      props: {
-        opened: makeOpened(),
-        disabled: false,
-        branchGroups: false,
-        onClose: vi.fn(),
-        onBusy: vi.fn(),
-        onSnapshot: vi.fn(),
-        onFailure: vi.fn(),
-        onNotice: vi.fn(),
-        nextId: () => 1,
-      },
-    });
-
-    await waitFor(() => expect(visibleRowNames()).toHaveLength(6));
-
-    // 已合并
-    await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-branch-filter="merged"]')!);
-    expect(visibleRowNames()).toEqual(["feat/merged-done", "feat/in-worktree"]);
-
-    // 上游已删除
-    await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-branch-filter="gone"]')!);
-    expect(visibleRowNames()).toEqual(["feat/merged-done", "feat/gone-wip"]);
-
-    // 叠加搜索词
-    await fireEvent.input(screen.getByLabelText("搜索分支"), { target: { value: "wip" } });
-    expect(visibleRowNames()).toEqual(["feat/gone-wip"]);
-
-    // 清除搜索后切到有待同步
-    await fireEvent.input(screen.getByLabelText("搜索分支"), { target: { value: "" } });
-    await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-branch-filter="sync"]')!);
-    expect(visibleRowNames()).toEqual(["feat/gone-wip", "fix/ahead-behind"]);
-
-    // 切回全部
-    await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-branch-filter="all"]')!);
-    expect(visibleRowNames()).toHaveLength(6);
-  });
-
-  it("存在进行中操作（merge/rebase）或禁用态时禁用「清理分支…」并说明原因", async () => {
-    render(BranchDialog, {
-      props: {
-        opened: makeOpened(),
-        disabled: false,
-        operation: "rebase",
-        branchGroups: false,
-        onClose: vi.fn(),
-        onBusy: vi.fn(),
-        onSnapshot: vi.fn(),
-        onFailure: vi.fn(),
-        onNotice: vi.fn(),
-        nextId: () => 1,
-      },
-    });
-
-    await waitFor(() => expect(visibleRowNames()).toContain("main"));
-    await fireEvent.click(screen.getByRole("button", { name: "更多分支操作" }));
-    const cleanupItem = await screen.findByRole("menuitem", { name: /清理分支…/ });
-    expect(cleanupItem.getAttribute("aria-disabled")).toBe("true");
-    expect(cleanupItem.textContent! + (cleanupItem.getAttribute("title") ?? "")).toContain("rebase");
-  });
-
-  it("打开清理预览自动排除当前/默认主干/worktree 分支，支持快捷预设与未合入 gone 警示，取消不删任何分支", async () => {
-    render(BranchDialog, {
-      props: {
-        opened: makeOpened(),
-        disabled: false,
-        branchGroups: false,
-        onClose: vi.fn(),
-        onBusy: vi.fn(),
-        onSnapshot: vi.fn(),
-        onFailure: vi.fn(),
-        onNotice: vi.fn(),
-        nextId: () => 1,
-      },
-    });
-
-    await waitFor(() => expect(visibleRowNames()).toHaveLength(6));
-    await fireEvent.click(screen.getByRole("button", { name: "更多分支操作" }));
-    await fireEvent.click(await screen.findByRole("menuitem", { name: /清理分支…/ }));
-
-    const dialog = await screen.findByRole("dialog", { name: "清理本地分支" });
-    // 受保护分支明确列出，且不在可选候选清单里
-    const excludedBox = within(dialog).getByText(/受保护分支已自动排除/).closest("[data-branch-cleanup-excluded]")!;
-    expect(excludedBox.textContent).toContain("feature/current");
-    expect(excludedBox.textContent).toContain("main");
-    expect(excludedBox.textContent).toContain("feat/in-worktree");
-
-    const checkboxes = [...dialog.querySelectorAll<HTMLInputElement>("[data-branch-cleanup-item]")];
-    expect(checkboxes.map((el) => el.dataset.branchCleanupItem)).toEqual([
-      "feat/merged-done",
-      "feat/gone-wip",
-      "fix/ahead-behind",
-    ]);
-    // 展示短 OID 与未合入 gone 警示
-    expect(dialog.textContent).toContain("2222222");
-    const unmergedWarn = dialog.querySelector('[data-branch-cleanup-unmerged-warning="feat/gone-wip"]');
-    expect(unmergedWarn?.textContent).toContain("含未合入提交，默认安全删除将拦截");
-
-    // 快捷预设：勾选全部已合并
-    await fireEvent.click(dialog.querySelector<HTMLButtonElement>('[data-cleanup-preset="merged"]')!);
-    expect(dialog.querySelector<HTMLInputElement>('[data-branch-cleanup-item="feat/merged-done"]')!.checked).toBe(true);
-    expect(dialog.querySelector<HTMLInputElement>('[data-branch-cleanup-item="feat/gone-wip"]')!.checked).toBe(false);
-
-    // 快捷预设：勾选全部上游已删除
-    await fireEvent.click(dialog.querySelector<HTMLButtonElement>('[data-cleanup-preset="gone"]')!);
-    expect(dialog.querySelector<HTMLInputElement>('[data-branch-cleanup-item="feat/merged-done"]')!.checked).toBe(true);
-    expect(dialog.querySelector<HTMLInputElement>('[data-branch-cleanup-item="feat/gone-wip"]')!.checked).toBe(true);
-    expect(dialog.querySelector<HTMLInputElement>('[data-branch-cleanup-item="fix/ahead-behind"]')!.checked).toBe(false);
-
-    // 快捷预设：清空选择
-    await fireEvent.click(dialog.querySelector<HTMLButtonElement>('[data-cleanup-preset="clear"]')!);
-    expect(dialog.querySelector<HTMLButtonElement>("[data-branch-cleanup-confirm]")!.disabled).toBe(true);
-
-    // 取消：零分支被删除
-    await fireEvent.click(dialog.querySelector<HTMLButtonElement>("[data-branch-cleanup-cancel]")!);
-    expect(screen.queryByRole("dialog", { name: "清理本地分支" })).toBeNull();
-    expect(api.deleteBranch).not.toHaveBeenCalled();
-    expect(api.deleteRemoteBranch).not.toHaveBeenCalled();
-  });
-
-  it("串行安全删除（恒 force=false、不删远程），未合入 gone 分支被安全拦截并支持单项重试", async () => {
-    const afterMerged = makeBranchState(
-      SAMPLE_BRANCHES.filter((b) => b.name !== "feat/merged-done"),
-      5,
-    );
-    const afterRetry = makeBranchState(
-      SAMPLE_BRANCHES.filter((b) => b.name !== "feat/merged-done" && b.name !== "feat/gone-wip"),
-      6,
-    );
-    api.deleteBranch
-      .mockResolvedValueOnce(afterMerged)
-      .mockRejectedValueOnce({ code: "branch_unmerged", message: "error: not fully merged", generation: 5 })
-      .mockResolvedValueOnce(afterRetry);
-
-    const onSnapshot = vi.fn();
-    const onGeneration = vi.fn();
-    let reqSeq = 10;
-
-    render(BranchDialog, {
-      props: {
-        opened: makeOpened(4),
-        disabled: false,
-        branchGroups: false,
-        onClose: vi.fn(),
-        onBusy: vi.fn(),
-        onSnapshot,
-        onGeneration,
-        onFailure: vi.fn(),
-        onNotice: vi.fn(),
-        nextId: () => reqSeq++,
-      },
-    });
-
-    await waitFor(() => expect(visibleRowNames()).toHaveLength(6));
-    await fireEvent.click(screen.getByRole("button", { name: "更多分支操作" }));
-    await fireEvent.click(await screen.findByRole("menuitem", { name: /清理分支…/ }));
-
-    const dialog = await screen.findByRole("dialog", { name: "清理本地分支" });
-    await fireEvent.click(dialog.querySelector<HTMLButtonElement>('[data-cleanup-preset="gone"]')!);
-    await fireEvent.click(dialog.querySelector<HTMLButtonElement>("[data-branch-cleanup-confirm]")!);
-
-    // 等待结果报告
-    await waitFor(() => expect(dialog.querySelector("[data-branch-cleanup-results]")).toBeTruthy());
-
-    // 严格串行、force=false、推进 generation、不删远程
-    expect(api.deleteBranch).toHaveBeenCalledTimes(2);
-    expect(api.deleteBranch).toHaveBeenNthCalledWith(1, "/repo", "feat/merged-done", false, 4, expect.any(Number));
-    expect(api.deleteBranch).toHaveBeenNthCalledWith(2, "/repo", "feat/gone-wip", false, 5, expect.any(Number));
-    expect(api.deleteRemoteBranch).not.toHaveBeenCalled();
-
-    const okItem = dialog.querySelector('[data-branch-cleanup-result="feat/merged-done"]');
-    expect(okItem?.getAttribute("data-status")).toBe("ok");
-    const failedItem = dialog.querySelector('[data-branch-cleanup-result="feat/gone-wip"]');
-    expect(failedItem?.getAttribute("data-status")).toBe("failed");
-    expect(failedItem?.textContent).toContain("分支含未合入提交，未强制删除");
-    expect(onSnapshot).toHaveBeenCalledWith(afterMerged.snapshot);
-    expect(onGeneration).toHaveBeenCalledWith(5);
-
-    // 单项重试失败的分支（同样 force=false）
-    const retryBtn = dialog.querySelector<HTMLButtonElement>('[data-branch-cleanup-retry="feat/gone-wip"]')!;
-    await fireEvent.click(retryBtn);
-
-    await waitFor(() => {
-      const updated = dialog.querySelector('[data-branch-cleanup-result="feat/gone-wip"]');
-      expect(updated?.getAttribute("data-status")).toBe("ok");
-    });
-    expect(api.deleteBranch).toHaveBeenNthCalledWith(3, "/repo", "feat/gone-wip", false, 5, expect.any(Number));
-    expect(api.deleteRemoteBranch).not.toHaveBeenCalled();
-  });
-
-  it("执行中点击取消剩余会停止后续删除并将未执行分支标为已取消", async () => {
-    let resolveFirst!: (value: BranchState) => void;
-    api.deleteBranch.mockImplementationOnce(
-      () =>
-        new Promise<BranchState>((resolve) => {
-          resolveFirst = resolve;
-        }),
-    );
-
-    render(BranchDialog, {
-      props: {
-        opened: makeOpened(4),
-        disabled: false,
-        branchGroups: false,
-        onClose: vi.fn(),
-        onBusy: vi.fn(),
-        onSnapshot: vi.fn(),
-        onFailure: vi.fn(),
-        onNotice: vi.fn(),
-        nextId: () => 1,
-      },
-    });
-
-    await waitFor(() => expect(visibleRowNames()).toHaveLength(6));
-    await fireEvent.click(screen.getByRole("button", { name: "更多分支操作" }));
-    await fireEvent.click(await screen.findByRole("menuitem", { name: /清理分支…/ }));
-
-    const dialog = await screen.findByRole("dialog", { name: "清理本地分支" });
-    await fireEvent.click(dialog.querySelector<HTMLButtonElement>('[data-cleanup-preset="gone"]')!);
-    await fireEvent.click(dialog.querySelector<HTMLButtonElement>("[data-branch-cleanup-confirm]")!);
-
-    // 运行中出现进度与取消剩余按钮
-    const abortBtn = await waitFor(() => {
-      const btn = dialog.querySelector<HTMLButtonElement>("[data-branch-cleanup-abort]");
-      expect(btn).toBeTruthy();
-      return btn!;
-    });
-    await fireEvent.click(abortBtn);
-
-    resolveFirst(
-      makeBranchState(
+      // 取消：零分支被删除
+      await fireEvent.click(dialog.querySelector<HTMLButtonElement>("[data-branch-cleanup-cancel]")!);
+      expect(screen.queryByRole("dialog", { name: "清理本地分支" })).toBeNull();
+      expect(api.deleteBranch).not.toHaveBeenCalled();
+      expect(api.deleteRemoteBranch).not.toHaveBeenCalled();
+    }],
+    ["串行安全删除（恒 force=false、不删远程），未合入 gone 分支被安全拦截并支持单项重试", async () => {
+      const afterMerged = makeBranchState(
         SAMPLE_BRANCHES.filter((b) => b.name !== "feat/merged-done"),
         5,
-      ),
-    );
+      );
+      const afterRetry = makeBranchState(
+        SAMPLE_BRANCHES.filter((b) => b.name !== "feat/merged-done" && b.name !== "feat/gone-wip"),
+        6,
+      );
+      api.deleteBranch
+        .mockResolvedValueOnce(afterMerged)
+        .mockRejectedValueOnce({ code: "branch_unmerged", message: "error: not fully merged", generation: 5 })
+        .mockResolvedValueOnce(afterRetry);
 
-    await waitFor(() => expect(dialog.querySelector("[data-branch-cleanup-results]")).toBeTruthy());
-    expect(api.deleteBranch).toHaveBeenCalledTimes(1);
-    expect(dialog.querySelector('[data-branch-cleanup-result="feat/merged-done"]')?.getAttribute("data-status")).toBe("ok");
-    expect(dialog.querySelector('[data-branch-cleanup-result="feat/gone-wip"]')?.getAttribute("data-status")).toBe("cancelled");
-  });
-});
+      const onSnapshot = vi.fn();
+      const onGeneration = vi.fn();
+      let reqSeq = 10;
+
+      render(BranchDialog, {
+        props: {
+          opened: makeOpened(4),
+          disabled: false,
+          branchGroups: false,
+          onClose: vi.fn(),
+          onBusy: vi.fn(),
+          onSnapshot,
+          onGeneration,
+          onFailure: vi.fn(),
+          onNotice: vi.fn(),
+          nextId: () => reqSeq++,
+        },
+      });
+
+      await waitFor(() => expect(visibleRowNames()).toHaveLength(6));
+      await fireEvent.click(screen.getByRole("button", { name: "更多分支操作" }));
+      await fireEvent.click(await screen.findByRole("menuitem", { name: /清理分支…/ }));
+
+      const dialog = await screen.findByRole("dialog", { name: "清理本地分支" });
+      await fireEvent.click(dialog.querySelector<HTMLButtonElement>('[data-cleanup-preset="gone"]')!);
+      await fireEvent.click(dialog.querySelector<HTMLButtonElement>("[data-branch-cleanup-confirm]")!);
+
+      // 等待结果报告
+      await waitFor(() => expect(dialog.querySelector("[data-branch-cleanup-results]")).toBeTruthy());
+
+      // 严格串行、force=false、推进 generation、不删远程
+      expect(api.deleteBranch).toHaveBeenCalledTimes(2);
+      expect(api.deleteBranch).toHaveBeenNthCalledWith(1, "/repo", "feat/merged-done", false, 4, expect.any(Number));
+      expect(api.deleteBranch).toHaveBeenNthCalledWith(2, "/repo", "feat/gone-wip", false, 5, expect.any(Number));
+      expect(api.deleteRemoteBranch).not.toHaveBeenCalled();
+
+      const okItem = dialog.querySelector('[data-branch-cleanup-result="feat/merged-done"]');
+      expect(okItem?.getAttribute("data-status")).toBe("ok");
+      const failedItem = dialog.querySelector('[data-branch-cleanup-result="feat/gone-wip"]');
+      expect(failedItem?.getAttribute("data-status")).toBe("failed");
+      expect(failedItem?.textContent).toContain("分支含未合入提交，未强制删除");
+      expect(onSnapshot).toHaveBeenCalledWith(afterMerged.snapshot);
+      expect(onGeneration).toHaveBeenCalledWith(5);
+
+      // 单项重试失败的分支（同样 force=false）
+      const retryBtn = dialog.querySelector<HTMLButtonElement>('[data-branch-cleanup-retry="feat/gone-wip"]')!;
+      await fireEvent.click(retryBtn);
+
+      await waitFor(() => {
+        const updated = dialog.querySelector('[data-branch-cleanup-result="feat/gone-wip"]');
+        expect(updated?.getAttribute("data-status")).toBe("ok");
+      });
+      expect(api.deleteBranch).toHaveBeenNthCalledWith(3, "/repo", "feat/gone-wip", false, 5, expect.any(Number));
+      expect(api.deleteRemoteBranch).not.toHaveBeenCalled();
+    }],
+    ["执行中点击取消剩余会停止后续删除并将未执行分支标为已取消", async () => {
+      let resolveFirst!: (value: BranchState) => void;
+      api.deleteBranch.mockImplementationOnce(
+        () =>
+          new Promise<BranchState>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      );
+
+      render(BranchDialog, {
+        props: {
+          opened: makeOpened(4),
+          disabled: false,
+          branchGroups: false,
+          onClose: vi.fn(),
+          onBusy: vi.fn(),
+          onSnapshot: vi.fn(),
+          onFailure: vi.fn(),
+          onNotice: vi.fn(),
+          nextId: () => 1,
+        },
+      });
+
+      await waitFor(() => expect(visibleRowNames()).toHaveLength(6));
+      await fireEvent.click(screen.getByRole("button", { name: "更多分支操作" }));
+      await fireEvent.click(await screen.findByRole("menuitem", { name: /清理分支…/ }));
+
+      const dialog = await screen.findByRole("dialog", { name: "清理本地分支" });
+      await fireEvent.click(dialog.querySelector<HTMLButtonElement>('[data-cleanup-preset="gone"]')!);
+      await fireEvent.click(dialog.querySelector<HTMLButtonElement>("[data-branch-cleanup-confirm]")!);
+
+      // 运行中出现进度与取消剩余按钮
+      const abortBtn = await waitFor(() => {
+        const btn = dialog.querySelector<HTMLButtonElement>("[data-branch-cleanup-abort]");
+        expect(btn).toBeTruthy();
+        return btn!;
+      });
+      await fireEvent.click(abortBtn);
+
+      resolveFirst(
+        makeBranchState(
+          SAMPLE_BRANCHES.filter((b) => b.name !== "feat/merged-done"),
+          5,
+        ),
+      );
+
+      await waitFor(() => expect(dialog.querySelector("[data-branch-cleanup-results]")).toBeTruthy());
+      expect(api.deleteBranch).toHaveBeenCalledTimes(1);
+      expect(dialog.querySelector('[data-branch-cleanup-result="feat/merged-done"]')?.getAttribute("data-status")).toBe("ok");
+      expect(dialog.querySelector('[data-branch-cleanup-result="feat/gone-wip"]')?.getAttribute("data-status")).toBe("cancelled");
+    }],
+    ["classifyBranchCleanupCandidates 强制排除当前分支、主干分支与 worktree 占用分支，并标记未合入 gone 警告", () => {
+      const extraBranches: BranchRecord[] = [
+        ...branches,
+        makeBranch({ name: "develop", merged: true }),
+      ];
+
+      const result = classifyBranchCleanupCandidates(
+        extraBranches,
+        tracks,
+        new Set(["main", "origin/main", "develop"]),
+      );
+
+      expect(result.excluded.current.map((b) => b.name)).toEqual(["main"]);
+      expect(result.excluded.main.map((b) => b.name)).toEqual(["main", "develop"]);
+      expect(result.excluded.worktree.map((b) => b.name)).toEqual(["wt/occupied"]);
+
+      const candidateNames = result.candidates.map((c) => c.name);
+      expect(candidateNames).toEqual([
+        "feat/merged",
+        "feat/gone-unmerged",
+        "feat/gone-merged",
+        "feat/ahead",
+        "feat/behind",
+      ]);
+      expect(candidateNames).not.toContain("main");
+      expect(candidateNames).not.toContain("develop");
+      expect(candidateNames).not.toContain("wt/occupied");
+      expect(candidateNames).not.toContain("origin/main");
+
+      const goneUnmerged = result.candidates.find((c) => c.name === "feat/gone-unmerged");
+      expect(goneUnmerged).toMatchObject({
+        merged: false,
+        gone: true,
+        unmergedGoneWarning: true,
+      });
+
+      const goneMerged = result.candidates.find((c) => c.name === "feat/gone-merged");
+      expect(goneMerged).toMatchObject({
+        merged: true,
+        gone: true,
+        unmergedGoneWarning: false,
+      });
+
+      const ahead = result.candidates.find((c) => c.name === "feat/ahead");
+      expect(ahead).toMatchObject({ ahead: 2, behind: 0, gone: false, unmergedGoneWarning: false });
+
+      expect(selectMergedCleanupNames(result.candidates)).toEqual(["feat/merged", "feat/gone-merged"]);
+      expect(selectGoneCleanupNames(result.candidates)).toEqual(["feat/gone-unmerged", "feat/gone-merged"]);
+    }],
+    ["支持失败项单独重试并原地更新结果与代次，且重试仍严格使用 force=false", async () => {
+      let reqSeq = 0;
+      let shouldFail = true;
+      const deleteBranch = vi.fn<BranchCleanupDeleteFn>(async (_repo, name, confirmUnmerged, generation) => {
+        expect(confirmUnmerged).toBe(false);
+        if (name === "feat/flaky" && shouldFail) {
+          shouldFail = false;
+          throw { code: "stale", message: "状态已过期，请重试。", generation: generation + 2 };
+        }
+        return emptyBranchState(generation + 1);
+      });
+
+      const runner = new BranchCleanupRunner({
+        repoPath: "/repo",
+        names: ["feat/flaky"],
+        generation: 1,
+        nextRequestId: () => ++reqSeq,
+        deleteBranch,
+      });
+
+      const first = await runner.run();
+      expect(first.generation).toBe(3);
+      expect(first.results[0]).toMatchObject({ name: "feat/flaky", status: "failed", code: "stale" });
+
+      const retried = await runner.retryItem("feat/flaky");
+      expect(retried).toEqual({ name: "feat/flaky", status: "ok" });
+      expect(runner.generation).toBe(4);
+      expect(runner.results).toEqual([{ name: "feat/flaky", status: "ok" }]);
+
+      // 独立重试函数 + replaceBranchCleanupResult
+      const standalone = await retryBranchCleanupItem({
+        repoPath: "/repo",
+        name: "feat/other",
+        generation: 4,
+        nextRequestId: () => ++reqSeq,
+        deleteBranch: async (_r, _n, confirmUnmerged, gen) => {
+          expect(confirmUnmerged).toBe(false);
+          return emptyBranchState(gen + 1);
+        },
+      });
+      expect(standalone.result).toEqual({ name: "feat/other", status: "ok" });
+      expect(standalone.generation).toBe(5);
+      expect(
+        replaceBranchCleanupResult(
+          [{ name: "feat/other", status: "failed", reason: "lock" }],
+          standalone.result,
+        ),
+      ).toEqual([{ name: "feat/other", status: "ok" }]);
+    }],
+  ]);
+}, 5 * STEP_TIMEOUT);

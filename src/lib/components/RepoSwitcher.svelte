@@ -866,7 +866,7 @@
   .rs-group { display: flex; align-items: center; gap: 6px; height: 30px; padding: 10px 12px 0; color: var(--fg-subtle); font-size: var(--text-xs); }
   .rs-group :global(.icon) { flex: none; color: var(--fg-subtle); }
   .rs-group-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-muted); font-weight: var(--weight-semibold); letter-spacing: 0.01em; }
-  .rs-group-count { flex: none; padding: 0 6px; border-radius: var(--radius-pill); background: var(--surface-3); color: var(--fg-subtle); font-size: var(--text-xs); line-height: 16px; font-variant-numeric: tabular-nums; }
+  .rs-group-count { flex: none; color: var(--fg-subtle); font-size: var(--text-xs); line-height: 16px; font-variant-numeric: tabular-nums; }
   .rs-group-line { flex: 1 1 auto; min-width: 12px; height: 1px; background: var(--border); }
   .rs-group-prune { flex: none; height: 18px; padding: 0 7px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--surface-2); color: var(--fg-muted); font-size: var(--text-xs); line-height: 16px; cursor: pointer; white-space: nowrap; }
   .rs-group-prune:hover { border-color: var(--danger); color: var(--danger-text); background: var(--danger-soft); }

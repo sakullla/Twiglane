@@ -171,7 +171,6 @@
     padding: var(--space-8) var(--space-12) var(--space-12);
     border-radius: var(--radius-sm);
     background: var(--surface-2);
-    border: 1px solid var(--border);
     font-size: var(--text-xs);
     color: var(--fg-muted);
     container-type: inline-size;

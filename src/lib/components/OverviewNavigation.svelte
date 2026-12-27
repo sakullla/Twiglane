@@ -81,7 +81,7 @@
     >
       <Icon name={item.icon} size={15} />
       <span class="label truncate">{item.name}</span>
-      <span class="count">{item.count}</span>
+      {#if item.count}<span class="count">{item.count}</span>{/if}
     </button>
   {/each}
 

@@ -4,7 +4,7 @@ const wide = { width: 1280, height: 840 };
 const node = (selector) => `document.querySelector(${JSON.stringify(selector)})`;
 const present = (d, selector, label) => d.until(`Boolean(${node(selector)}?.offsetWidth)`, label);
 const active = ".workbench-view[data-active=true]";
-const toggle = "[data-reading-toggle]";
+const tools = "[data-workbench-toolbar] [data-pane-tools]";
 const fileRow = active + " .file-row";
 
 // 容器自己没有滚动条时，内层 overflow:hidden 仍可能裁掉关键操作。
@@ -32,6 +32,13 @@ async function enter(d) {
   await d.click(".welcome-recent button");
   await present(d, "[data-workbench-toolbar]", "常驻工作台工具栏");
   await present(d, fileRow, "改动列表");
+}
+
+async function menuItem(d, text) {
+  const item = `[...document.querySelectorAll('.context-menu .context-item')].find(el => el.getAttribute('aria-label') === ${JSON.stringify(text)})`;
+  await d.until(`!!${item}`, "菜单项 " + text);
+  await d.evaluate(`${item}.setAttribute("data-scenario-item", ""); true`);
+  await d.click("[data-scenario-item]");
 }
 
 async function view(d, id) {
@@ -69,6 +76,14 @@ function tabStripScene(platform, viewport, theme) {
       : 'document.querySelector(".titlebar-context")?.getBoundingClientRect().left >= 78';
     await d.until(bounds, "系统窗口按钮区域");
     await reachable(d, ".repo-tab-overview", "[data-repo-tab-add]", "[data-repo-tab-overflow]", ".titlebar-palette", ".titlebar-settings");
+    await d.until(`(() => {
+      const shown = [...document.querySelectorAll(".repo-tab-main")].filter(tab => tab.querySelector(".repo-tab-name").textContent === "demo");
+      const texts = shown.map(tab => {
+        const hint = tab.querySelector("[data-tab-hint]");
+        return hint?.offsetWidth > 20 && hint.lastElementChild.offsetWidth > 0 ? hint.textContent : "";
+      });
+      return texts.length === 2 && texts.every(Boolean) && texts[0] !== texts[1];
+    })()`, "同名标签不悬停也能区分");
     await d.click("[data-repo-tab-overflow]");
     const input = '[aria-label="已打开的仓库标签"] input[role=combobox]';
     await present(d, input + ":focus", "自动定位筛选框");
@@ -195,8 +210,10 @@ export function workbenchScenarios(clickText) {
       await enter(d);
       await present(d, ".diff-pick-btn", "可选行差异");
       await d.until(`${node(".workspace")}?.dataset.objects === 'hidden' && ${node(active + " .diff")}?.clientWidth > 500`, "默认收起 Git 侧栏");
-      await reachable(d, ".wb-sidebar-toggle", "[data-sync-action=fetch]", ".composer-commit", toggle);
-      await d.click(toggle);
+      await reachable(d, ".wb-sidebar-toggle", "[data-sync-action=fetch]", ".composer-commit", tools);
+      await d.until(`!${node("[data-reading-toggle]")}`, "状态栏平时没有专注入口");
+      await d.click(tools);
+      await menuItem(d, "专注阅读");
       await present(d, ".workspace[data-reading-focus=changes]", "放大改动");
       await d.click(".diff-pick-btn");
       await present(d, "[data-line-pick]", "可选择的增删行");
@@ -209,6 +226,12 @@ export function workbenchScenarios(clickText) {
       await present(d, ".diff-scroll:focus", "选行按钮消失后键盘留在正文");
       await d.press("Escape");
       await present(d, ".workspace[data-sidebar=visible][data-objects=hidden] .file-list", "还原原先栏宽");
+      await d.click(tools);
+      await menuItem(d, "专注阅读");
+      await present(d, "[data-reading-toggle]", "专注期间状态栏提供退出");
+      await reachable(d, "[data-reading-toggle]");
+      await d.click("[data-reading-toggle]");
+      await d.until(`!${node(".workspace[data-reading-focus]")} && !!${node(tools + ":focus")}`, "退出后焦点回到入口");
     }),
 
     scene("长列表滚动、翻页与筛选后保持差异定位", async (d) => {
@@ -319,6 +342,49 @@ export function workbenchScenarios(clickText) {
       await d.press("Escape");
       await present(d, ".titlebar-palette:focus", "焦点回到命令入口");
     }),
+
+    ...[[narrow, "light"], [wide, "dark"]].map(([viewport, theme]) =>
+      scene(`总览工具栏单行、显示菜单与命令面板 ${viewport.width}`, async (d) => {
+        await present(d, ".repo-tab-overview", "总览");
+        await d.click(".repo-tab-overview");
+        await present(d, ".entry[data-project]", "可用项目");
+        if (!await d.evaluate(`!!${node(".entry[data-project][aria-current]")}`)) await d.click(".entry[data-project]");
+        await d.until("document.querySelectorAll('.overview .location').length === 60", "加载 60 个仓库");
+        const chip = '[data-filter-chip="conflict"]';
+        await present(d, chip, "有冲突时显示筛选");
+        const oneRow = `(() => {
+          const bar = ${node(".overview .tools")};
+          const boxes = [...bar.querySelectorAll("button, input")].map(el => el.getBoundingClientRect());
+          return bar.scrollWidth <= bar.clientWidth + 1 && Math.max(...boxes.map(b => b.top)) < Math.min(...boxes.map(b => b.bottom));
+        })()`;
+        await d.until(oneRow, "工具栏单行");
+        await reachable(d, "[data-overview-search]", chip, "[data-overview-display]", '[aria-label="切换仓库详情"]');
+        await d.until(`!${node(".overview .foot")} && !${node(".overview [aria-label^='仓库详情']")}`, "默认没有批量栏和详情");
+        const opened = '.context-menu[aria-label="显示"]';
+        await d.click("[data-overview-display]");
+        await present(d, opened, "鼠标打开显示菜单");
+        await d.press("Escape");
+        await present(d, "[data-overview-display]:focus", "Esc 归还焦点");
+        await d.press("ArrowDown");
+        await present(d, opened + " .context-item:focus", "键盘进入菜单");
+        await d.press("End");
+        await d.press("Enter");
+        await d.until(`!${node(opened)} && ${node('[data-filter-chip="unknown"]')}?.getAttribute("aria-pressed") === "true"`, "键盘选中末项待核对");
+        await d.click("[data-overview-display-reset]");
+        await d.click(".titlebar-palette");
+        await present(d, "#palette-input:focus", "命令面板");
+        await d.typeText("总览显示选项");
+        await d.press("Enter");
+        await present(d, opened + " .context-item:focus", "命令面板打开显示菜单并交出焦点");
+        await menuItem(d, "按名称");
+        await d.until(`${node("[data-overview-display]")}.innerText.includes("按名称")`, "已应用的显示状态可见");
+        await d.until(oneRow, "应用状态后仍为单行");
+        await d.click("[data-overview-display-reset]");
+        await d.until(`!${node("[data-overview-display-reset]")}`, "一次清除");
+        const open = ".overview .location:not(.focused) [data-row-open]";
+        await d.until(`getComputedStyle(${node(open)}).opacity === "0" && ${node(open)}.offsetWidth > 20`, "行内操作隐藏时仍占位");
+        await d.until(`[...document.querySelectorAll(".overview .location")].every(row => row.offsetHeight === 44)`, "统一行高");
+      }, { viewport, theme, params: "projects=1" })),
 
     scene("总览跨范围保留滚动并清除原勾选", async (d) => {
       await present(d, ".repo-tab-overview", "总览");

@@ -109,16 +109,8 @@
     border-radius: var(--radius-hair);
     background: var(--accent);
   }
-  .toolbar-views .count {
-    font-weight: var(--weight-semibold);
-    color: var(--fg-muted);
-    background: var(--surface-3);
-    font-variant-numeric: tabular-nums;
-  }
-  .toolbar-views button[aria-current="page"] .count {
-    color: var(--accent-text);
-    background: var(--accent-soft);
-  }
+  .toolbar-views .count { font-variant-numeric: tabular-nums; }
+  .toolbar-views button[aria-current="page"] .count { color: var(--accent-text); }
   @media (max-width: 1120px) {
     .toolbar-views button { padding-inline: var(--space-6); gap: var(--space-4); }
     .view-switcher.toolbar-views { gap: var(--space-2); }

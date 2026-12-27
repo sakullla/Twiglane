@@ -831,6 +831,15 @@ const REPO_COMMANDS: CommandSpec[] = [
     reason: (state) => !state.workbench ? "请先开启多仓工作台" : switchBlockedReason(state),
   },
   {
+    id: "workbench.display",
+    group: "仓库",
+    title: "总览显示选项…",
+    hint: "排序、分组和全部状态筛选",
+    keywords: "overview display sort group filter 多仓 工作台 总览 显示 排序 分组 筛选 待核对",
+    available: (state) => !!state.workbench && state.surface === "overview" && state.surfaceSearchable !== false,
+    reason: (state) => !state.workbench ? "请先开启多仓工作台" : state.surface !== "overview" ? "请先打开多仓总览" : "返回总览列表后可以调整显示",
+  },
+  {
     id: "workbench.tabs",
     group: "仓库",
     title: "查找已打开的仓库标签…",

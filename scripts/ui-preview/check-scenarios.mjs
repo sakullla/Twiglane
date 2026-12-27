@@ -2042,6 +2042,18 @@ async function main() {
     const onlyIndex = args.indexOf("--only");
     const only = onlyIndex >= 0 && args[onlyIndex + 1] ? args[onlyIndex + 1] : null;
     const results = [];
+    // 首次打开要等 Vite 编译全部模块，机器繁忙时会超过单个场景的等待时限，让排在最前的场景误报超时。
+    // 先用一次性页面编译完，再开始计时，场景自己的时限和断言不变。
+    {
+      const { result: context } = await send("Target.createBrowserContext", { disposeOnDetach: true });
+      const { result: target } = await send("Target.createTarget", { url: base + "/", browserContextId: context.browserContextId });
+      const { result: attached } = await send("Target.attachToTarget", { targetId: target.targetId, flatten: true });
+      for (let attempt = 0; attempt < 600; attempt += 1) {
+        if (await evaluate("!!document.querySelector('.shell')", attached.sessionId).catch(() => false)) break;
+        await pause(200);
+      }
+      await send("Target.disposeBrowserContext", { browserContextId: context.browserContextId });
+    }
     for (const scenario of SCENARIOS) {
       if (only && !scenario.name.includes(only)) continue;
       // 每个场景用独立的浏览器上下文：localStorage（例如已选业务项目）不会从上一个场景漏进来，

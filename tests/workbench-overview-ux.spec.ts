@@ -6,15 +6,11 @@ import type { ProjectLocation } from "../src/lib/batch-sync";
 import type { WorktreeItem } from "../src/lib/types";
 import {
   favoriteDisambiguationHints,
-  formatCompactOverviewPath,
   formatOverviewPath,
   groupLocationsByBranch,
   matchOverview,
-  OVERVIEW_DENSITY_STORAGE_KEY,
   OVERVIEW_GROUPING_STORAGE_KEY,
-  readOverviewDensity,
   readOverviewGrouping,
-  saveOverviewDensity,
   saveOverviewGrouping,
 } from "../src/lib/overview";
 
@@ -65,18 +61,18 @@ function readyItem(path: string, overrides: Partial<WorktreeItem> = {}): Worktre
 }
 
 beforeEach(() => {
-  localStorage.removeItem(OVERVIEW_DENSITY_STORAGE_KEY);
+  localStorage.removeItem("twiglane.overviewDensity");
   localStorage.removeItem(OVERVIEW_GROUPING_STORAGE_KEY);
 });
 
 afterEach(() => {
   cleanup();
   vi.resetAllMocks();
-  localStorage.removeItem(OVERVIEW_DENSITY_STORAGE_KEY);
+  localStorage.removeItem("twiglane.overviewDensity");
   localStorage.removeItem(OVERVIEW_GROUPING_STORAGE_KEY);
 });
 
-describe("overview.ts 路径段截断、密度持久化与收藏消歧", () => {
+describe("overview.ts 路径段截断、分组持久化与收藏消歧", () => {
   it("formatOverviewPath 按完整路径段截断且绝不半词左裁切", () => {
     expect(formatOverviewPath("/work/short/app")).toBe("/work/short/app");
     const longPath = "/Users/dev/northstar-business-platform/independent-services/service-04";
@@ -88,22 +84,9 @@ describe("overview.ts 路径段截断、密度持久化与收藏消歧", () => {
     const winPath = "C:\\Users\\dev\\northstar-business-platform\\independent-services\\service-04";
     expect(formatOverviewPath(winPath, 38)).toBe("…\\independent-services\\service-04");
 
-    // 紧凑模式省略与仓库名重复的末段，只保留父目录段
-    expect(
-      formatCompactOverviewPath("service-05", "/Users/dev/northstar-business-platform/independent-services/service-05"),
-    ).toBe("…/independent-services");
-    // 末段与展示名不同时保留完整末尾段（按段截断前缀，不省略末段 twiglane）
-    expect(formatCompactOverviewPath("demo", "C:/Users/dev/project/twiglane")).toBe("…/Users/dev/project/twiglane");
   });
 
-  it("密度与分组设置安全持久化并默认回退", () => {
-    expect(readOverviewDensity()).toBe("comfortable");
-    saveOverviewDensity("compact");
-    expect(localStorage.getItem(OVERVIEW_DENSITY_STORAGE_KEY)).toBe("compact");
-    expect(readOverviewDensity()).toBe("compact");
-    localStorage.setItem(OVERVIEW_DENSITY_STORAGE_KEY, "invalid-value");
-    expect(readOverviewDensity()).toBe("comfortable");
-
+  it("分组设置安全持久化并默认回退", () => {
     expect(readOverviewGrouping()).toBe("flat");
     saveOverviewGrouping("branch");
     expect(localStorage.getItem(OVERVIEW_GROUPING_STORAGE_KEY)).toBe("branch");
@@ -156,7 +139,7 @@ describe("overview.ts 路径段截断、密度持久化与收藏消歧", () => {
   });
 });
 
-describe("ProjectOverview UX 升级（选中/焦点分离、CTA 层级、密度切换、恢复动作、快捷键与 EmptyState）", () => {
+describe("ProjectOverview UX 升级（选中/焦点分离、CTA 层级、恢复动作、快捷键与 EmptyState）", () => {
   const sampleLocations: ProjectLocation[] = [
     {
       key: "/Users/dev/northstar-business-platform/core/twiglane",
@@ -196,7 +179,7 @@ describe("ProjectOverview UX 升级（选中/焦点分离、CTA 层级、密度�
     },
   ];
 
-  it("分离批量勾选态与聚焦态、降级添加仓库按钮、弱化零计数筛选、提供按段路径截断与密度持久化", async () => {
+  it("分离批量勾选态与聚焦态、降级添加仓库按钮、只显示有数量的筛选、提供按段路径截断", async () => {
     mock.overview.mockResolvedValue({
       items: [
         readyItem(sampleLocations[0].path!, { dirty: true, changed: 3, conflicted: 0 }),
@@ -235,13 +218,9 @@ describe("ProjectOverview UX 升级（选中/焦点分离、CTA 层级、密度�
     expect(addBtn.classList.contains("btn-secondary")).toBe(true);
     expect(addBtn.classList.contains("btn-primary")).toBe(false);
 
-    // 2. 零计数筛选（有冲突 0）应用 muted .zero 样式，非零筛选（有改动 / 异常）突出显示
-    const conflictChip = container.querySelector<HTMLButtonElement>('[data-filter-chip="conflict"]')!;
-    const dirtyChip = container.querySelector<HTMLButtonElement>('[data-filter-chip="dirty"]')!;
-    const issuesChip = container.querySelector<HTMLButtonElement>('[data-filter-chip="issues"]')!;
-    expect(conflictChip.classList.contains("zero")).toBe(true);
-    expect(dirtyChip.classList.contains("zero")).toBe(false);
-    expect(issuesChip.classList.contains("zero")).toBe(false);
+    // 2. 只显示有数量的筛选。待核对收在菜单里
+    expect([...container.querySelectorAll<HTMLElement>("[data-filter-chip]")].map((chip) => chip.dataset.filterChip))
+      .toEqual(["dirty", "sync", "issues"]);
 
     // 3. 长路径按完整路径段截断，完整路径保留在 title 中
     const pathEl = screen.getByText("…/independent-services/service-04");
@@ -275,24 +254,20 @@ describe("ProjectOverview UX 升级（选中/焦点分离、CTA 层级、密度�
     await fireEvent.click(screen.getByRole("button", { name: "重试读取 broken-svc" }));
     await waitFor(() => expect(mock.overview.mock.calls.length).toBeGreaterThan(retryCallsBefore));
 
-    // 7. 密度切换（紧凑 34px / 舒适 54px）生效并持久化，紧凑模式消除末段路径重复
-    const root = container.querySelector<HTMLElement>("[data-density]")!;
-    expect(root.dataset.density).toBe("comfortable");
-    expect(listItems[0].style.height).toBe("54px");
-    await fireEvent.click(screen.getByRole("button", { name: "紧凑" }));
-    expect(root.dataset.density).toBe("compact");
-    expect(listItems[0].style.height).toBe("34px");
-    expect(localStorage.getItem(OVERVIEW_DENSITY_STORAGE_KEY)).toBe("compact");
-    expect(screen.getAllByText("…/independent-services").length).toBeGreaterThan(0);
+    // 7. 统一行高
+    expect([...container.querySelectorAll<HTMLElement>(".location")].every((row) => row.style.height === "44px")).toBe(true);
 
-    // 8. 点击分支快速筛选，显示「显示 N / 共 M」+「清除筛选」胶囊；支持按分支分组与组内全选
+    // 8. 点击分支快速筛选；支持按分支分组与组内全选
     await fireEvent.click(screen.getAllByRole("button", { name: "按分支 main 筛选" })[0]);
     expect(screen.getByLabelText("搜索仓库或分支")).toHaveProperty("value", "branch:main");
-    expect(container.querySelector("[data-overview-filter-summary]")?.textContent).toContain("显示 2 / 共 5");
-    await fireEvent.click(screen.getByRole("button", { name: "清除筛选" }));
+    await fireEvent.click(screen.getByRole("button", { name: "清空" }));
+    expect(container.querySelector("[data-overview-status]")?.textContent).toContain("显示 2 / 共 5");
+    expect(screen.queryByRole("button", { name: /预览批量/ })).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "清除搜索" }));
     expect(screen.getByLabelText("搜索仓库或分支")).toHaveProperty("value", "");
 
-    await fireEvent.click(screen.getByRole("button", { name: "按分支" }));
+    await fireEvent.click(screen.getByRole("button", { name: "显示选项" }));
+    await fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "按分支" }));
     expect(localStorage.getItem(OVERVIEW_GROUPING_STORAGE_KEY)).toBe("branch");
     const mainGroup = container.querySelector('[data-branch-group="branch:main"]')!;
     expect(mainGroup).toBeTruthy();
@@ -358,6 +333,190 @@ describe("ProjectOverview UX 升级（选中/焦点分离、CTA 层级、密度�
     // Esc 清空搜索词
     await fireEvent.keyDown(search, { key: "Escape" });
     expect(search).toHaveProperty("value", "");
+  });
+});
+
+describe("总览精简后的显示、状态与勾选规则", () => {
+  const rows: ProjectLocation[] = ["clean", "dirty", "unread", "local-only", "detached"].map((name) => ({
+    key: "/w/" + name, path: "/w/" + name, displayPath: "/w/" + name, host: "本机", name, repositoryId: name, favorite: name === "dirty",
+  }));
+  const items = () => [
+    readyItem("/w/clean", { behind: 0 }),
+    readyItem("/w/dirty", { behind: 0, dirty: true, changed: 2, remoteCheckStale: true }),
+    readyItem("/w/unread", { behind: 0, dirty: null }),
+    readyItem("/w/local-only", { upstream: null, ahead: null, behind: null, remoteCheckedAtMs: null }),
+    readyItem("/w/detached", { branch: null, detached: "1a2b3c4", upstream: null, ahead: null, behind: null }),
+  ];
+  const mount = (extra: Record<string, unknown> = {}) => render(ProjectOverview, {
+    locations: rows, layout: "workbench", nextId, currentPath: null, blockedReason: null, onWriting: noop,
+    onOpenRepo: noop, onFavorite: noop, ...extra,
+  });
+  const row = (name: string) => screen.getByLabelText(new RegExp("^查看 " + name)).closest<HTMLElement>(".location")!;
+  const box = (name: string) => screen.getByLabelText(`选择 ${name} /w/${name}`);
+  const loaded = () => waitFor(() => expect(box("clean")).toHaveProperty("disabled", false));
+  const chips = () => [...document.querySelectorAll<HTMLElement>("[data-filter-chip]")].map((chip) => chip.dataset.filterChip);
+
+  it.each(["compact", "comfortable", "{bad"])("忽略旧的密度偏好 %s，也不改写它", async (value) => {
+    localStorage.setItem("twiglane.overviewDensity", value);
+    mock.overview.mockResolvedValue({ items: items() });
+    mount();
+    await loaded();
+    expect(row("clean").style.height).toBe("44px");
+    expect(screen.queryByRole("button", { name: /紧凑|舒适/ })).toBeNull();
+    expect(localStorage.getItem("twiglane.overviewDensity")).toBe(value);
+  });
+
+  it("干净一致的行没有状态文字，其他状态说明清楚，收藏标记常显而行内操作预留位置", async () => {
+    mock.overview.mockResolvedValue({ items: items() });
+    mount();
+    await loaded();
+    const facts = (name: string) => [...row(name).querySelectorAll(".fact, .tracking")].map((el) => el.textContent?.trim()).join("");
+    expect(facts("clean")).toBe("");
+    expect(facts("dirty")).toBe("2 个改动");
+    expect(facts("unread")).toBe("改动未知");
+    expect(facts("local-only")).toBe("无上游");
+    expect(row("detached").querySelector(".branch")?.textContent).toContain("游离 1a2b3c4");
+    expect(row("clean").querySelector(".favorite")?.classList.contains("quiet")).toBe(true);
+    expect(row("dirty").querySelector(".favorite")?.classList.contains("quiet")).toBe(false);
+    expect(row("clean").querySelector("[data-row-open]"), "隐藏时仍占位").toBeTruthy();
+  });
+
+  it("只有勾选行提示远程记录过期或未核对", async () => {
+    mock.overview.mockResolvedValue({ items: items() });
+    mount();
+    await loaded();
+    expect(document.querySelector("[data-remote-note]")).toBeNull();
+    for (const name of ["clean", "dirty", "local-only"]) await fireEvent.click(box(name));
+    expect(row("clean").querySelector("[data-remote-note]")).toBeNull();
+    expect(row("dirty").querySelector("[data-remote-note]")?.textContent).toBe("远程核对已过期");
+    expect(row("local-only").querySelector("[data-remote-note]")?.textContent).toBe("远程未核对");
+  });
+
+  it("正在使用的筛选归零后保留，切换后消失", async () => {
+    mock.overview.mockResolvedValue({ items: items() });
+    mount();
+    await loaded();
+    expect(chips()).toEqual(["dirty"]);
+    const chip = document.querySelector<HTMLElement>('[data-filter-chip="dirty"]')!;
+    chip.focus();
+    await fireEvent.click(chip);
+    mock.overview.mockResolvedValue({ items: items().map((item) => ({ ...item, dirty: false, changed: 0 })) });
+    await fireEvent.click(screen.getByRole("button", { name: "刷新本机" }));
+    await waitFor(() => expect(chip.textContent).toContain("0"));
+    expect(chips()).toEqual(["dirty"]);
+    chip.focus();
+    await fireEvent.click(chip);
+    expect(chips()).toEqual([]);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "显示选项" })));
+  });
+
+  it("显示菜单用方向键操作，偏离默认时写明状态并可一次清除", async () => {
+    mock.overview.mockResolvedValue({ items: items() });
+    mount();
+    await loaded();
+    const button = screen.getByRole("button", { name: "显示选项" });
+    button.focus();
+    await fireEvent.keyDown(button, { key: "ArrowDown" });
+    const menu = await screen.findByRole("menu", { name: "显示" });
+    expect([...menu.querySelectorAll('[role="menuitemcheckbox"]')].map((item) => item.getAttribute("aria-label"))).toEqual([
+      "默认排序", "异常优先", "按名称", "不分组", "按分支", "全部状态", "有改动 1", "有冲突", "待同步", "异常", "待核对 3",
+    ]);
+    await waitFor(() => expect(document.activeElement?.getAttribute("aria-label")).toBe("默认排序"));
+    for (const key of ["ArrowDown", "ArrowDown", "Enter"]) await fireEvent.keyDown(document.activeElement!, { key });
+    expect(button.getAttribute("aria-label")).toBe("显示选项：按名称");
+    expect(button.textContent).toContain("按名称");
+    await fireEvent.click(screen.getByRole("button", { name: "恢复默认显示" }));
+    expect(button.getAttribute("aria-label")).toBe("显示选项");
+    expect(screen.queryByRole("button", { name: "恢复默认显示" })).toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(button));
+  });
+
+  it("详情默认收起，展开后按范围记住，再次收起同样记住", async () => {
+    mock.overview.mockResolvedValue({ items: items() });
+    const memory = {};
+    const reopen = async () => {
+      cleanup();
+      mount({ memory });
+      await loaded();
+    };
+    await reopen();
+    expect(screen.queryByLabelText(/^仓库详情 /)).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "切换仓库详情" }));
+    expect(screen.getByLabelText(/^仓库详情 /)).toBeTruthy();
+    await reopen();
+    expect(screen.getByLabelText(/^仓库详情 /)).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "关闭详情" }));
+    await reopen();
+    expect(screen.queryByLabelText(/^仓库详情 /)).toBeNull();
+  });
+
+  it("勾选两项再筛掉一项，操作栏提示筛选外数量，快进预览仍列两项", async () => {
+    mock.overview.mockResolvedValue({ items: items() });
+    mock.connect.mockImplementation(async (path: string) => ({
+      preview: vi.fn().mockResolvedValue({ commonId: path, generation: 1, blocker: "没有可快进的提交", commits: [], files: [] }),
+      close: vi.fn().mockResolvedValue(undefined), apply: vi.fn(),
+    }));
+    mount();
+    await loaded();
+    expect(document.querySelector(".foot")).toBeNull();
+    await fireEvent.click(box("clean"));
+    await fireEvent.click(box("dirty"));
+    await fireEvent.click(document.querySelector('[data-filter-chip="dirty"]')!);
+    expect(screen.queryByLabelText("选择 clean /w/clean")).toBeNull();
+    expect(screen.getByRole("button", { name: "已选 2 个位置 · 1 个在筛选外" })).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "预览批量拉取（仅快进）" }));
+    await waitFor(() => expect(document.querySelectorAll(".preview-row")).toHaveLength(2));
+    expect(mock.connect).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("总览长清单按 44px 行高虚拟滚动", () => {
+  it("滚动、翻页、首尾定位和返回恢复都落在同一行高上", async () => {
+    const size = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains("rows") ? 440 : 0;
+    });
+    try {
+      const many: ProjectLocation[] = Array.from({ length: 150 }, (_, index) => {
+        const path = "/w/svc-" + String(index).padStart(3, "0");
+        return { key: path, path, displayPath: path, host: "本机", name: path.slice(3) };
+      });
+      mock.overview.mockImplementation(async (paths: string[]) => ({ items: paths.map((path) => readyItem(path)) }));
+      const memory = {};
+      const mount = () => render(ProjectOverview, {
+        locations: many, layout: "workbench", nextId, currentPath: null, blockedReason: null, onWriting: noop, memory,
+      });
+      const list = () => document.querySelector<HTMLElement>(".rows")!;
+      const shown = () => [...document.querySelectorAll<HTMLElement>(".location")];
+      const focused = () => document.querySelector<HTMLElement>(".location.focused")!;
+      const key = (name: string) => fireEvent.keyDown(focused().querySelector(".inspect")!, { key: name });
+      mount();
+      await waitFor(() => expect(screen.getByLabelText("选择 svc-000 /w/svc-000")).toHaveProperty("disabled", false));
+      expect(document.querySelector<HTMLElement>(".row-content")!.style.height).toBe(150 * 44 + "px");
+      expect(shown().length).toBeLessThan(30);
+
+      list().scrollTop = 60 * 44;
+      await fireEvent.scroll(list());
+      const at = shown().find((row) => row.getAttribute("aria-posinset") === "61")!;
+      expect(at.style.top).toBe(60 * 44 + "px");
+
+      await key("PageDown");
+      expect(focused().getAttribute("aria-posinset"), "440px 视口翻 9 行，留一行衔接").toBe("10");
+      await key("End");
+      expect(focused().getAttribute("aria-posinset")).toBe("150");
+      expect(focused().style.top).toBe(149 * 44 + "px");
+      await key("PageUp");
+      expect(focused().getAttribute("aria-posinset")).toBe("141");
+
+      list().scrollTop = 135 * 44;
+      await fireEvent.scroll(list());
+      cleanup();
+      mount();
+      await waitFor(() => expect(list().scrollTop).toBe(135 * 44));
+      expect(focused().getAttribute("aria-posinset")).toBe("141");
+      await waitFor(() => expect(document.activeElement).toBe(focused().querySelector(".inspect")));
+    } finally {
+      size.mockRestore();
+    }
   });
 });
 

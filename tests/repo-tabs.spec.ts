@@ -209,9 +209,11 @@ describe("RepoTabBar 固定标签、右键扩展菜单、状态提示与空状�
     expect(tabButtons[1].getAttribute("title")).toContain("未提交改动：2 个文件");
     expect(tabButtons[3].getAttribute("title")).toContain("状态：尚未核对");
 
-    // 非活动标签仍保留紧凑改动数与推送数指示器
-    expect(within(tabButtons[1]).getByText("2")).toBeTruthy();
-    expect(within(tabButtons[1]).getByText("↑1")).toBeTruthy();
+    // 标签只标最重要的一项，待推送留在提示；未核对不能看起来像正常
+    expect([...tabButtons[1].querySelectorAll("[data-tab-mark]")].map((mark) => mark.textContent)).toEqual(["2"]);
+    expect(tabButtons[1].getAttribute("title")).toContain("待推送 1");
+    expect(tabButtons[0].querySelector("[data-tab-mark]")).toBeNull();
+    expect(tabButtons[3].querySelector("[data-tab-mark]")?.getAttribute("aria-label")).toBe("状态待核对");
 
     // 点击固定标签的取消固定按钮
     await fireEvent.click(screen.getByRole("button", { name: "取消固定标签 core" }));

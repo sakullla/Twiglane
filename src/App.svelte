@@ -98,7 +98,7 @@
   import { startDesktopMeasure } from "./lib/measure";
   import { updateState, watchUpdateAvailable } from "./lib/update.svelte";
   import { isImeComposing, isTextEntry, shortcutCommand } from "./lib/shortcuts";
-  import { loadShortcutOverrides } from "./lib/shortcut-bindings.svelte";
+  import { effectiveShortcutLabel, loadShortcutOverrides } from "./lib/shortcut-bindings.svelte";
   import { getRecentBranches, previousRecentBranch, recordRecentBranch, removeRecentBranch } from "./lib/recent-branches";
   import { SUBMODULE_STATE_LABEL, submoduleCommitDetail, submoduleRepositoryPath } from "./lib/submodule";
   import type {
@@ -390,15 +390,9 @@
     }
   }
 
+  /** 总览角标只提示冲突、缺失和未知。改动与待同步由列表筛选给出数量。 */
   function overviewItemNeedsAttention(item: WorktreeItem): boolean {
-    return (
-      item.missing ||
-      item.status === "unknown" ||
-      (item.conflicted ?? 0) > 0 ||
-      item.dirty === true ||
-      (item.dirty !== false && (item.changed ?? 0) > 0) ||
-      (item.behind ?? 0) > 0
-    );
+    return item.missing || item.status === "unknown" || (item.conflicted ?? 0) > 0 || item.dirty === null;
   }
 
   const backgroundTabs = new BackgroundTabs(
@@ -935,11 +929,8 @@
       if (hasCheckedStatus) checkedOpenTabKeys.add(tab.key);
       if (
         (tab.conflictCount ?? 0) > 0 ||
-        (tab.dirtyCount ?? 0) > 0 ||
-        (tab.behind ?? 0) > 0 ||
         tab.missing ||
         Boolean(tab.note && tab.checkedAtMs === null) ||
-        tab.hasUnsavedEdits ||
         overviewVerification.needed(tab.path)
       ) {
         attentionKeys.add(tab.key);
@@ -1094,6 +1085,29 @@
         target?.focus({ preventScroll: true });
       });
     }
+  }
+
+  /** 状态栏的退出按钮随专注结束消失，焦点交回打开专注的菜单按钮。WebKit 点击按钮不移入焦点，因此只看结束后的落点。 */
+  function exitReadingFromStatus() {
+    runCommand("view.focus");
+    void tick().then(() => {
+      if (document.activeElement !== document.body || hasInteractionLayer()) return;
+      document.querySelector<HTMLElement>("[data-workbench-toolbar] [data-pane-tools]")?.focus({ preventScroll: true });
+    });
+  }
+
+  /** 专注阅读的菜单入口。各阅读区的「更多」菜单共用这一项，勾选状态与快捷键保持一致。 */
+  function readingFocusEntries(): ContextMenuEntry[] {
+    if (!canFocusReading) return [];
+    return [{
+      id: "reading-focus",
+      label: "专注阅读",
+      icon: "maximize",
+      checked: focusedReading,
+      shortcut: effectiveShortcutLabel("view.focus") || undefined,
+      title: focusedReading ? "恢复 Git 侧栏与文件列表" : "临时收起 Git 侧栏与文件列表，按 Esc 恢复",
+      run: () => runCommand("view.focus"),
+    }];
   }
   /** 底部终端与 Git 活动日志抽屉互斥协调；展开状态只在内存里，实测高度统一驱动 Toast 避让偏移。 */
   let terminalOpen = $state(false);
@@ -1316,8 +1330,11 @@
   const remoteConnectionStatus = $derived(remoteKey ? {
     status: remoteConnection.status,
     label: remoteConnection.label,
-    detail: remoteConnection.status === "connected" ? null : remoteConnection.failure?.message ?? null,
   } : null);
+  /** 断线原因只在信息条给出，自动重连期间同样可见。 */
+  const remoteFailureText = $derived(
+    remoteConnection.failure && remoteConnection.failure.message !== "远端连接已断开。" ? `：${remoteConnection.failure.message}` : "。",
+  );
   function reconnectRemoteNow() {
     void remoteConnection.reconnectNow();
   }
@@ -2111,28 +2128,8 @@
     jumpToHead: () => void;
     showList: () => boolean;
     onReadingKey: (event: KeyboardEvent) => void;
-    readingLocation: () => { label: string; path?: string | null };
     evictReading?: (repoPath: string) => boolean;
   } | null>(null);
-  const readingLocation = $derived.by(() => {
-    if (!repositoryVisible) return null;
-    if (drawerSurface) return { label: drawerSurface === "terminal" ? "终端" : "Git 活动日志" };
-    if (stashVisible && inlineStash) {
-      return { label: `储藏 ${shortOid(inlineStash.oid)}`, path: stashNavigation?.path };
-    }
-    switch (workspaceView) {
-      case "history": return historyView?.readingLocation() ?? { label: "提交历史" };
-      case "files": return { label: "仓库文件", path: filesView?.readingPath() };
-      case "review": return { label: "代码审查", path: taskSelectedPath };
-      case "tags": return { label: "标签" };
-      case "changes":
-        if (!selected) return null;
-        return {
-          label: filesByPath.get(selected.path)?.unmerged ? "冲突" : selected.side === "staged" ? "暂存区" : "工作区",
-          path: selected.path,
-        };
-    }
-  });
   let blameView = $state<{ location: () => NonNullable<BrowsePoint["blame"]> } | null>(null);
   let trail = $state.raw(emptyTrail<BrowsePoint>());
   let navigating = $state(false);
@@ -3297,6 +3294,9 @@
             }
           });
         } else showOverview();
+        return;
+      case "workbench.display":
+        overviewPanel?.openDisplayMenu();
         return;
       case "workbench.tabs":
         repoTabBar?.openList();
@@ -8043,6 +8043,13 @@
     const rect = anchor.getBoundingClientRect();
     const busy = writeLocked ? switchBlockedReason(commandState) : undefined;
     const entries = joinMenuGroups(
+      experimentalWorkbench ? readingFocusEntries() : [{
+        id: "tools-sidebar",
+        label: "隐藏侧栏",
+        icon: "sidebar",
+        shortcut: effectiveShortcutLabel("rail.toggle") || undefined,
+        run: () => runCommand("rail.toggle"),
+      }],
       [
         {
           id: "tools-local-review",
@@ -10583,7 +10590,6 @@
           label="业务项目"
           disabled={workbenchWriting}
           value={selectedProjectId ?? ""}
-          dot={Boolean(projectProblem || projectOutside)}
           title={projectProblem ? `名单快照待处理：${projectProblem}` : projectOutside ? `当前仓库不在此项目中：${selectedProject?.manifest.name ?? ""}` : selectedProject ? `${selectedProject.manifest.name} · ${selectedProject.manifest.repositories.length} 个仓库` : "未选择项目：仓库列表显示最近使用"}
           options={projectMenuOptions}
           actions={[{ id: "manage", label: "管理项目…", icon: "settings", disabledReason: writeLocked ? switchBlockedReason(commandState) : null, run: manageProjects }]}
@@ -10799,9 +10805,9 @@
           远端操作结果待确认：写入已禁用，重新打开这个远端仓库可核对原操作。
         {:else if remoteRepoState?.connected === false}
           {#if remoteConnection.status === "reconnecting"}
-            远端连接已断开，{remoteConnection.label}写入已暂停，重连成功后先核对未确认的写入。
+            远端连接已断开{remoteFailureText}{remoteConnection.label}写入已暂停，重连成功后先核对未确认的写入。
           {:else}
-            远端连接已断开{remoteConnection.failure && remoteConnection.failure.message !== "远端连接已断开。" ? `：${remoteConnection.failure.message}` : "。"}当前内容只读，旧终端已失效。
+            远端连接已断开{remoteFailureText}当前内容只读，旧终端已失效。
           {/if}
         {:else if remoteRepoState?.recoveryNotice}
           {remoteRepoState.recoveryNotice}
@@ -10876,7 +10882,7 @@
       data-pane-tools
       aria-label="更多工作区工具"
       aria-haspopup="menu"
-      title="更多工作区工具：本地审阅、补丁、清理、操作记录与活动日志"
+      title="更多工作区工具：布局、本地审阅、补丁、清理、操作记录与活动日志"
       onclick={(event) => openWorkspaceToolsMenu(event.currentTarget)}
     >
       <Icon name="more" size={15} />
@@ -11853,10 +11859,7 @@
     cloneCount={cloneTasks.visible.length}
     onClones={() => cloneListOpen = true}
     hasRepo={repositoryVisible}
-    location={readingLocation}
-    onCopyPath={(path) => void copyText(path, "相对路径")}
     overview={experimentalOverviewActive ? {
-      title: workbenchOverviewTitle,
       returnName: opened?.summary.name,
       onReturn: () => { if (opened) selectRepoTab(opened.summary.path); },
     } : null}
@@ -11870,7 +11873,7 @@
     {sidebarHidden}
     onToggleSidebar={experimentalWorkbench || drawerSurface ? undefined : () => runCommand("rail.toggle")}
     {focusedReading}
-    onToggleReading={!drawerSurface && canFocusReading ? () => runCommand("view.focus") : undefined}
+    onToggleReading={!drawerSurface && canFocusReading ? exitReadingFromStatus : undefined}
     {conflictCount}
     {mergeInProgress}
     mergeOperation={mergeOperation}
@@ -11890,7 +11893,6 @@
     {activityErrorCount}
     onToggleActivityLog={repositoryVisible ? () => runCommand("activityLog.toggle") : undefined}
     remoteConnection={remoteConnectionStatus}
-    onReconnect={reconnectRemoteNow}
     {experimentalWorkbench}
   />
 </div>

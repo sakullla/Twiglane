@@ -775,7 +775,7 @@ describe("主工作台", () => {
     expect(list.scrollTop).toBe(60);
   });
 
-  it("⌘B 与状态栏按钮切换侧栏，恢复后保留宽度和列表", async () => {
+  it("⌘B、更多菜单与状态栏切换侧栏，恢复后保留宽度和列表", async () => {
     renderApp();
     await openRepo();
     const workspace = document.querySelector<HTMLElement>(".workspace")!;
@@ -789,9 +789,10 @@ describe("主工作台", () => {
     await press("b");
     expect(workspace.dataset.sidebar).toBe("visible");
     expect(workspace.style.getPropertyValue("--files"), "恢复原宽度").toBe("360px");
-    expect(screen.getByRole("button", { name: "隐藏侧栏" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "显示侧栏" }), "侧栏可见时状态栏不占位").toBeNull();
 
-    await fireEvent.click(screen.getByRole("button", { name: "隐藏侧栏" }));
+    await fireEvent.click(screen.getByRole("button", { name: "更多工作区工具" }));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "隐藏侧栏" }));
     expect(workspace.dataset.sidebar).toBe("hidden");
     await fireEvent.click(screen.getByRole("button", { name: "显示侧栏" }));
     expect(workspace.dataset.sidebar).toBe("visible");
@@ -891,7 +892,7 @@ describe("主工作台", () => {
     await press("b");
     await openRepo();
     expect(document.querySelector<HTMLElement>(".workspace")!.dataset.sidebar).toBe("visible");
-    expect(screen.getByRole("button", { name: "隐藏侧栏" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "显示侧栏" })).toBeNull();
   });
 
   it("历史视图用同一份左栏宽度：视图切换和拖动条在历史里同样可用", async () => {

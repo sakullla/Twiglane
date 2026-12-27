@@ -1011,15 +1011,24 @@ describe("T7 实验性工作台总装、无损切换、多仓标签、统一侧�
     configureDefaults({ experimentalWorkbench: true, recent: [{ name: "twiglane-ux", path: repoPath }] });
     render(App);
     await fireEvent.click(await screen.findByRole("button", { name: /twiglane-ux/ }));
-    const enter = await screen.findByRole("button", { name: "专注阅读" });
+    // 入口在更多菜单，状态栏平时不占位。
+    const enter = async () => {
+      await fireEvent.click(document.querySelector("[data-workbench-toolbar] [data-pane-tools]")!);
+      await fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "专注阅读" }));
+    };
+    await waitFor(() => expect(document.querySelector(".file-row")).toBeTruthy());
+    expect(document.querySelector("[data-reading-toggle]")).toBeNull();
     const outer = document.querySelector<HTMLElement>(".workspace")!;
     const before = outer.dataset.objects;
     const pane = outer.querySelector<HTMLElement>(".pane.files")!;
     const toolbar = document.querySelector<HTMLElement>("[data-workbench-toolbar]")!;
-    await fireEvent.click(enter);
+    await enter();
     expect(outer.dataset).toMatchObject({ objects: "hidden", sidebar: "hidden", readingFocus: "changes" });
     expect(pane.inert).toBe(true);
-    expect(enter.getAttribute("aria-pressed")).toBe("true");
+    await fireEvent.click(document.querySelector("[data-reading-toggle]")!);
+    expect(outer.dataset.readingFocus).toBeUndefined();
+    await waitFor(() => expect(document.activeElement).toBe(toolbar.querySelector("[data-pane-tools]")));
+    await enter();
     const more = toolbar.querySelector<HTMLButtonElement>('[data-sync-action="more"]')!;
     await fireEvent.click(more);
     await screen.findByRole("menu", { name: "更多同步" });
@@ -1035,7 +1044,7 @@ describe("T7 实验性工作台总装、无损切换、多仓标签、统一侧�
     await waitFor(() => expect(document.activeElement?.id).toBe("file-search"));
     expect(outer.dataset.sidebar).toBe("visible");
     expect(outer.dataset.objects).toBe(before);
-    await fireEvent.click(enter);
+    await enter();
     await fireEvent.click(toolbar.querySelector('[data-view="files"]')!);
     expect(outer.dataset.readingFocus).toBeUndefined();
     expect(outer.dataset.sidebar).toBe("visible");
@@ -1417,7 +1426,7 @@ describe("T7 实验性工作台总装、无损切换、多仓标签、统一侧�
     expect(document.querySelector("[data-overview-return]")).toBeNull();
   });
 
-  it("底栏跟随前台内容，在总览时可以直接回到上次的仓库且不重新打开", async () => {
+  it("底栏不重复当前文件，在总览时可以直接回到上次的仓库且不重新打开", async () => {
     configureDefaults({
       experimentalWorkbench: true,
       snapshot: {
@@ -1426,14 +1435,13 @@ describe("T7 实验性工作台总装、无损切换、多仓标签、统一侧�
     });
     render(App);
     await fireEvent.click(await screen.findByRole("button", { name: /twiglane-ux/ }));
-    const location = () => document.querySelector("[data-status-location]");
-    await waitFor(() => expect(location()?.textContent).toContain("src/main.ts"));
+    await waitFor(() => expect(document.querySelector("[data-terminal-toggle]")).toBeTruthy());
+    expect(document.querySelector(".statusbar")?.textContent).not.toContain("src/main.ts");
     await fireEvent.click(document.querySelector("[data-repo-tab-overview]")!);
     await waitFor(() => expect(document.querySelector("[data-overview-return]")).toBeTruthy());
-    expect(location()).toBeNull();
     expect(document.querySelector(".sb-health, [data-terminal-toggle]")).toBeNull();
     await fireEvent.click(document.querySelector("[data-overview-return]")!);
-    await waitFor(() => expect(location()?.textContent).toContain("src/main.ts"));
+    await waitFor(() => expect(document.querySelector("[data-terminal-toggle]")).toBeTruthy());
     expect(mocks.openRepository).toHaveBeenCalledTimes(1);
   });
 

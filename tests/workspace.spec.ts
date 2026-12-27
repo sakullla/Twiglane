@@ -340,8 +340,8 @@ describe("重新验证状态", () => {
     render(StatusBar, {
       props: { hasRepo: true, refreshing: true, onRefresh } as never,
     });
-    // 健康点不因后台刷新变成警告：刷新不是降级。
-    expect(document.querySelector(".statusbar .sb-dot")?.className.trim()).toBe("sb-dot");
+    // 刷新不是降级，不出现异常提示。
+    expect(document.querySelector(".statusbar .sb-health")).toBeNull();
     // 后台刷新不在左侧插一条忙碌状态，也不当实时播报区反复播报。
     expect(document.querySelector(".statusbar .sb-busy")).toBeNull();
     expect(screen.queryByRole("status")).toBeNull();

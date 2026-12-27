@@ -261,13 +261,13 @@ describe("R7：全导航与帮助组件动态读取同一份生效快捷键", ()
     render(StatusBar, {
       props: {
         hasRepo: true,
-        sidebarHidden: false,
+        sidebarHidden: true,
         onToggleSidebar: vi.fn(),
         onToggleTerminal: vi.fn(),
         onRefresh: vi.fn(),
       },
     });
-    expect(screen.getByRole("button", { name: "隐藏侧栏" }).getAttribute("title")).toContain(
+    expect(screen.getByRole("button", { name: "显示侧栏" }).getAttribute("title")).toContain(
       effectiveShortcutTokens("rail.toggle").join("+"),
     );
     expect(screen.getByRole("button", { name: "展开终端" }).getAttribute("title")).toContain(

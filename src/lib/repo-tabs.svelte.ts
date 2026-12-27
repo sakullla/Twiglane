@@ -188,6 +188,27 @@ export function tabDisplayHints(tabs: readonly RepoTab[]): Map<string, string> {
   return hints;
 }
 
+export interface TabGitMark {
+  kind: "missing" | "conflicts" | "unknown" | "dirty" | "sync";
+  text: string;
+  label: string;
+}
+
+/** 标签只容得下一个 Git 状态：冲突或缺失、未知、改动、待同步依次取第一个，其余由提示列出。 */
+export function tabGitMark(tab: RepoTab): TabGitMark | null {
+  if (tab.missing) return { kind: "missing", text: "缺失", label: "仓库目录缺失" };
+  if (tab.conflictCount) return { kind: "conflicts", text: "!" + tab.conflictCount, label: `${tab.conflictCount} 个冲突文件` };
+  if (tab.dirtyCount === null || (tab.note && tab.checkedAtMs === null)) return { kind: "unknown", text: "?", label: "状态待核对" };
+  if (tab.dirtyCount > 0) return { kind: "dirty", text: String(tab.dirtyCount), label: `${tab.dirtyCount} 个未提交改动` };
+  const { ahead, behind } = tab;
+  if (!ahead && !behind) return null;
+  return {
+    kind: "sync",
+    text: (ahead ? "↑" + ahead : "") + (behind ? "↓" + behind : ""),
+    label: [ahead && `待推送 ${ahead} 个提交`, behind && `待拉取 ${behind} 个提交`].filter(Boolean).join("，"),
+  };
+}
+
 /** 远端只展示用户认识的主机与工作树路径，不渲染内部连接键。 */
 export function tabLocation(tab: RepoTab): string {
   if (!tab.remote) return tab.path;

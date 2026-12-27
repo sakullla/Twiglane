@@ -6,17 +6,13 @@
   import { mergeNotice } from "./MergeBanner.svelte";
 
   /**
-   * 状态栏：说明前台阅读位置、后台状态（监听健康点、写入/读取中、警告、新版本、侧栏隐藏时的合并提示）与
-   * 终端、刷新入口。同步结论只在标题栏的同步按钮上，分支名在标题栏、改动数在左栏，这里都不重复。
-   * 隐藏侧栏的按钮放在这里，因为左栏隐藏后它是唯一还看得见的鼠标入口。
-   * 左栏隐藏时合并提示跟着看不见，这里接替它，进行中的合并始终醒目且能一键进入（R7）。
-   * 新版本入口也常驻在这里（应用级提示，与是否打开仓库无关），点击进设置的应用更新分区（R1）。
+   * 状态栏：平时只有终端与刷新，总览时提供返回。任务、警告、监听降级、SSH 断线、新版本、
+   * 侧栏隐藏时的合并与二分提示按需出现。文件路径、分支和 SSH 正常态由各自视图显示，这里不重复。
+   * 左栏隐藏后，恢复按钮是唯一还看得见的鼠标入口，合并提示也由这里接替，进行中的合并始终能一键进入（R7）。
    */
   interface Props {
     hasRepo: boolean;
-    location?: { label: string; path?: string | null } | null;
-    onCopyPath?: (path: string) => void;
-    overview?: { title: string; returnName?: string; onReturn?: () => void } | null;
+    overview?: { returnName?: string; onReturn?: () => void } | null;
     onShowShortcuts?: () => void;
     busy?: boolean;
     /** 忙碌时的文字：读取仓库或续读差异时说「读取中」，不把只读操作说成写入（R3）。 */
@@ -27,6 +23,7 @@
     onRefresh?: () => void;
     sidebarHidden?: boolean;
     onToggleSidebar?: () => void;
+    /** 专注阅读中才出现的退出按钮。进入专注的入口在阅读区菜单、命令面板与快捷键。 */
     focusedReading?: boolean;
     onToggleReading?: () => void;
     conflictCount?: number;
@@ -53,12 +50,8 @@
     /** 当前仓库活动日志中的失败条数；大于 0 时显示弱化提醒计数。 */
     activityErrorCount?: number;
     onToggleActivityLog?: () => void;
-    /**
-     * SSH 远端仓库的连接状态（本机仓库为 null，不显示）：connected / reconnecting / disconnected。
-     * 断开时按钮立即重新连接；正在重连时只显示进度。
-     */
-    remoteConnection?: { status: "connected" | "reconnecting" | "disconnected"; label: string; detail?: string | null } | null;
-    onReconnect?: () => void;
+    /** SSH 远端仓库的连接状态（本机仓库为 null）。正常时不显示，断线原因与重连只在信息条给出。 */
+    remoteConnection?: { status: "connected" | "reconnecting" | "disconnected"; label: string } | null;
     cloneCount?: number;
     onClones?: () => void;
     /** R2：实验性工作台架构标记，供布局与回归核验定位。 */
@@ -67,8 +60,6 @@
 
   let {
     hasRepo,
-    location,
-    onCopyPath,
     overview,
     onShowShortcuts,
     busy = false,
@@ -97,23 +88,12 @@
     activityErrorCount = 0,
     onToggleActivityLog,
     remoteConnection = null,
-    onReconnect,
     cloneCount = 0,
     onClones,
     experimentalWorkbench = false,
   }: Props = $props();
 
-  let dotClass = $derived(degraded || warning ? "stale" : hasRepo ? "" : "off");
-  /** 健康点只说后台是否正常：监听降级、有警告、或还没有仓库。 */
-  let healthText = $derived(
-    !hasRepo
-      ? "无仓库"
-      : degraded
-        ? "文件监听已降级，改动可能需要手动刷新"
-        : warning
-          ? `后台有警告：${warning}`
-          : "后台运行正常",
-  );
+  let healthText = $derived(degraded ? "文件监听已降级，改动可能需要手动刷新" : `后台有警告：${warning}`);
   let revert = $derived(mergeOperation === "revert");
   let rebase = $derived(mergeOperation === "rebase");
   let cherryPick = $derived(mergeOperation === "cherry-pick");
@@ -123,9 +103,7 @@
       ? mergeNotice(conflictCount, mergeInProgress, mergeOperation, mergeCanContinue)
       : null,
   );
-  let sidebarAction = $derived(sidebarHidden ? "显示侧栏" : "隐藏侧栏");
   let sidebarShortcut = $derived(effectiveShortcutTokens("rail.toggle").join("+"));
-  const readingShortcut = $derived(effectiveShortcutTokens("view.focus").join("+"));
   let helpShortcut = $derived(effectiveShortcutTokens("dialog.shortcuts").join("+"));
   let terminalShortcut = $derived(effectiveShortcutTokens("terminal.toggle").join("+"));
   let refreshShortcut = $derived(effectiveShortcutTokens("view.refresh").join("+"));
@@ -143,13 +121,13 @@
 </script>
 
 <footer class="statusbar" data-experimental-workbench={experimentalWorkbench ? "true" : undefined} aria-label="状态栏">
-  {#if hasRepo && onToggleSidebar}
+  {#if hasRepo && sidebarHidden && onToggleSidebar}
     <button
       type="button"
       class="sb-item"
-      aria-label={sidebarAction}
-      aria-expanded={!sidebarHidden}
-      title={sidebarShortcut ? `${sidebarAction}（${sidebarShortcut}）` : sidebarAction}
+      aria-label="显示侧栏"
+      aria-expanded="false"
+      title={sidebarShortcut ? `显示侧栏（${sidebarShortcut}）` : "显示侧栏"}
       onclick={onToggleSidebar}
     >
       <Icon name="sidebar" size={12} />
@@ -169,11 +147,9 @@
         <span class="sb-text">返回 <bdi>{overview.returnName}</bdi></span>
       </button>
     {/if}
-    <span class="sb-item sb-location" title={overview.title}>
-      <span class="sb-text">总览 · <bdi>{overview.title}</bdi></span>
-    </span>
-  {:else if hasRepo || !onShowShortcuts}
-    <!-- 后台健康点：可键盘聚焦，形状 + 颜色表达正常/降级/无仓库；降级时按回车/空格或点击可直接触发刷新。 -->
+  {/if}
+  {#if degraded || warning}
+    <!-- 后台异常：可键盘聚焦，降级时按回车/空格或点击可直接触发刷新。 -->
     <button
       type="button"
       class="sb-item sb-health"
@@ -182,7 +158,7 @@
       title={healthText}
       onclick={onHealthActivate}
       onfocus={() => {
-        if (degraded || warning) healthTipOpen = true;
+        healthTipOpen = true;
       }}
       onblur={() => (healthTipOpen = false)}
       onkeydown={(event) => {
@@ -196,62 +172,27 @@
         }
       }}
     >
-      <span class={`sb-dot ${dotClass}`} aria-hidden="true"></span>
-      <span class="sr-only">{healthText}</span>
+      <span class="sb-dot stale" aria-hidden="true"></span>
+      {#if degraded && !healthTipOpen}<span class="sb-text">监听已降级</span>{/if}
     </button>
     {#if healthTipOpen}
       <span class="sb-item sb-health-note" role="status" aria-live="polite">{healthText}</span>
     {/if}
-    {#if hasRepo && location && !healthTipOpen && !busy && !warning}
-      <span class="sb-item sb-location" data-status-location>
-        <span class="sb-text">{location.label}</span>
-        {#if location.path && onCopyPath}
-          {@const path = location.path}
-          <Icon name="chevron-right" size={11} />
-          <button
-            class="sb-item sb-path"
-            type="button"
-            title={`复制相对路径 · ${path}`}
-            aria-label={`复制相对路径 ${path}`}
-            onclick={() => onCopyPath?.(path)}
-          >
-            <span class="sb-text" dir="rtl"><bdi dir="ltr">{path}</bdi></span>
-            <Icon name="copy" size={12} />
-          </button>
-        {/if}
-      </span>
-    {/if}
   {/if}
-  {#if hasRepo && remoteConnection}
-    {@const tip = remoteConnection.detail ? `${remoteConnection.label}：${remoteConnection.detail}` : remoteConnection.label}
-    {#if remoteConnection.status === "disconnected" && onReconnect}
-      <button
-        type="button"
-        class="sb-item sb-connection disconnected"
-        data-remote-connection="disconnected"
-        aria-label={`SSH ${remoteConnection.label}，重新连接`}
-        title={`${tip}。点击重新连接`}
-        onclick={onReconnect}
-      >
+  {#if hasRepo && remoteConnection && remoteConnection.status !== "connected"}
+    <span
+      class="sb-item sb-connection"
+      data-remote-connection={remoteConnection.status}
+      role="status"
+      aria-live="polite"
+    >
+      {#if remoteConnection.status === "reconnecting"}
+        <span class="spinner" aria-hidden="true"></span>
+      {:else}
         <span class="sb-dot stale" aria-hidden="true"></span>
-        <span class="sb-text">SSH {remoteConnection.label} · 重新连接</span>
-      </button>
-    {:else}
-      <span
-        class={`sb-item sb-connection ${remoteConnection.status}`}
-        data-remote-connection={remoteConnection.status}
-        role="status"
-        aria-live="polite"
-        title={tip}
-      >
-        {#if remoteConnection.status === "reconnecting"}
-          <span class="spinner" aria-hidden="true"></span>
-        {:else}
-          <span class="sb-dot" aria-hidden="true"></span>
-        {/if}
-        <span class="sb-text">SSH {remoteConnection.label}</span>
-      </span>
-    {/if}
+      {/if}
+      <span class="sb-text">SSH {remoteConnection.label}</span>
+    </span>
   {/if}
   {#if updateVersion && onOpenUpdate}
     <!-- 新版本入口循 .sb-merge 常驻按钮惯例：有 offer 就在，点开设置的应用更新分区；offer 清空即消失。 -->
@@ -322,25 +263,23 @@
     </button>
   {/if}
   <span class="sb-live" aria-hidden="true"></span>
-  {#if !hasRepo && onShowShortcuts}
+  {#if !hasRepo && !overview && onShowShortcuts}
     <button type="button" class="sb-item" aria-label="快捷键一览" onclick={onShowShortcuts}>
       <Icon name="keyboard" size={14} />
       <span>快捷键一览</span>
       {#if helpShortcut}<span class="sb-text">{helpShortcut}</span>{/if}
     </button>
   {/if}
-  {#if hasRepo && onToggleReading}
+  {#if hasRepo && focusedReading && onToggleReading}
     <button
       type="button"
       class="sb-item sb-reading"
       data-reading-toggle
-      aria-label={focusedReading ? "退出专注阅读" : "专注阅读"}
-      aria-pressed={focusedReading}
-      title={focusedReading ? "恢复 Git 侧栏与文件列表 · Esc" : "临时收起 Git 侧栏与文件列表" + (readingShortcut ? " · " + readingShortcut : "")}
+      title="恢复 Git 侧栏与文件列表 · Esc"
       onclick={onToggleReading}
     >
-      <Icon name={focusedReading ? "minimize" : "maximize"} size={12} />
-      <span class="sb-text">{focusedReading ? "退出专注" : "专注"}</span>
+      <Icon name="minimize" size={12} />
+      <span class="sb-text">退出专注</span>
     </button>
   {/if}
   <!-- 终端入口与命令面板的 terminal.toggle 走同一条命令；无仓库时不可用并说明原因。 -->

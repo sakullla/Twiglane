@@ -2866,7 +2866,7 @@ describe("应用外壳", () => {
       clone.finish();
       await waitFor(() => expect(mocks.openRepository.mock.calls.length).toBe(opens + 2));
       await waitFor(() => expect(mocks.refreshStatus).toHaveBeenCalled());
-      expect(dot()?.classList.contains("stale"), "接回成功不算降级").toBe(false);
+      expect(dot(), "接回成功不算降级").toBeNull();
     });
 
     it("重试也失败才退回低频重读", async () => {
@@ -3315,14 +3315,15 @@ describe("应用外壳", () => {
       expect(document.querySelector('[data-phase="provisioning"]')?.getAttribute("aria-current")).toBe("step");
     });
 
-    it("SSH 断线：状态栏显示正在重连并自动重连；不可重试码只保留手动重新连接", async () => {
+    it("SSH 断线：状态栏显示正在重连并自动重连；不可重试码只在信息条保留手动重新连接", async () => {
       let notify: () => void = () => {};
       mocks.onRemoteStateChange.mockImplementation((listener: () => void) => {
         notify = listener;
         return () => undefined;
       });
       await openRemoteRepo();
-      expect(document.querySelector("[data-remote-connection]")?.textContent).toContain("SSH 已连接");
+      expect(document.querySelector("[data-remote-connection]"), "正常时状态栏不重复").toBeNull();
+      expect(document.querySelector("[data-remote-repository]")?.textContent).toContain("构建主机 A");
       let state: { key: string; host: string; path: string; pending: boolean; reviewId: null; connected: boolean; disconnectCode: string | null; reconnecting: boolean; connectionId: string } = {
         key: remoteKey, host: "构建主机 A", path: "/srv/repo", pending: false, reviewId: null,
         connected: false, disconnectCode: "remote_disconnected", reconnecting: false, connectionId: "c1",
@@ -3346,7 +3347,7 @@ describe("应用外壳", () => {
       state = { ...state, connected: true, disconnectCode: null, connectionId: "c2" };
       finishReconnect();
       notify();
-      await waitFor(() => expect(document.querySelector("[data-remote-connection]")?.textContent).toContain("SSH 已连接"));
+      await waitFor(() => expect(document.querySelector("[data-remote-connection]")).toBeNull());
       await waitFor(() => expect(document.body.textContent).toContain("已重新连接 SSH 主机。上一次远端操作（提交）没有执行：钩子拒绝了提交。"));
 
       // 主机密钥不受信：不自动重连，状态栏与提示条保留“重新连接”。
@@ -3359,7 +3360,8 @@ describe("应用外壳", () => {
       } finally {
         vi.useRealTimers();
       }
-      const manual = screen.getByRole("button", { name: /^SSH 已断开.*重新连接$/ });
+      expect(document.querySelector("[data-remote-connection]")?.textContent).toContain("SSH 已断开");
+      const manual = screen.getByRole("button", { name: "重新连接" });
       expect(mocks.reconnectRemoteRepository).not.toHaveBeenCalled();
       expect(document.querySelector("[data-remote-reconnect]")).toBeTruthy();
       mocks.reconnectRemoteRepository.mockRejectedValueOnce({ code: "ssh_host_key_untrusted", message: "主机密钥不受信" });

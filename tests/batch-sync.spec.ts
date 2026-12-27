@@ -101,7 +101,7 @@ describe("项目总览与批量同步", () => {
     expect(connect).toHaveBeenCalledTimes(2);
   });
 
-  it("支持 workbench 布局、SelectMenu 状态筛选、统一 .checkbox 与可折叠预览控件（无裸 select/details）", async () => {
+  it("支持 workbench 布局、显示菜单状态筛选、统一 .checkbox 与可折叠预览控件（无裸 select/details）", async () => {
     mock.overview.mockResolvedValue({
       items: [
         { ...status("/one"), conflicted: 0, dirty: false },
@@ -133,9 +133,9 @@ describe("项目总览与批量同步", () => {
       expect(box.classList.contains("checkbox")).toBe(true);
     }
 
-    // 通过统一 SelectMenu 筛选「有冲突」仓库。
-    await fireEvent.click(screen.getByRole("button", { name: "筛选仓库状态" }));
-    await fireEvent.click(await screen.findByRole("option", { name: "有冲突" }));
+    // 通过显示菜单筛选「有冲突」仓库。
+    await fireEvent.click(screen.getByRole("button", { name: "显示选项" }));
+    await fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "有冲突 1" }));
     expect(screen.queryByText("/one")).toBeNull();
     expect(screen.getByText("/two")).toBeTruthy();
 
@@ -185,7 +185,7 @@ describe("项目总览与批量同步", () => {
     expect(screen.getByLabelText("搜索仓库或分支")).toHaveProperty("value", "repo /one");
     expect(await screen.findByText(/1 个位置失效/)).toBeTruthy();
     expect(screen.getByLabelText("选择 repo /one")).toHaveProperty("checked", false);
-    expect(screen.getByRole("button", { name: /预览批量拉取/ })).toHaveProperty("disabled", true);
+    expect(screen.queryByRole("button", { name: /预览批量/ }), "没有勾选就没有批量操作").toBeNull();
   });
 
   it("未核对的 SSH 不自动连接，未读位置不进入全选，本机刷新不覆盖过期记录", async () => {
@@ -196,8 +196,11 @@ describe("项目总览与批量同步", () => {
     ] });
     render(ProjectOverview, { locations: [...locations.slice(0, 2), remote], nextId, currentPath: null,
       blockedReason: null, onWriting: noop });
-    await screen.findByText("已过期");
-    await fireEvent.click(screen.getByLabelText(/全选筛选内的 1 个可用位置/));
+    const all = await screen.findByLabelText(/全选筛选内的 1 个可用位置/);
+    await waitFor(() => expect(all).toHaveProperty("disabled", false));
+    expect(screen.queryByText("远程核对已过期"), "未勾选时不提示").toBeNull();
+    await fireEvent.click(all);
+    expect(screen.getByText("远程核对已过期")).toBeTruthy();
     expect(screen.getByLabelText("选择 repo /two")).toHaveProperty("checked", false);
     await click(/刷新本机/);
     expect(mock.overview).toHaveBeenLastCalledWith(["/one", "/two"], 1);
@@ -219,13 +222,15 @@ describe("项目总览与批量同步", () => {
     const back = await screen.findByRole("button", { name: "返回总览" });
     await waitFor(() => expect(back).toHaveProperty("disabled", false));
     await fireEvent.click(back);
-    expect(screen.queryByText("已过期")).toBeNull();
+    await fireEvent.click(screen.getByLabelText(/全选筛选内的 2 个可用位置/));
+    expect(screen.queryByText("远程核对已过期")).toBeNull();
     const now = Date.now() + 601000;
     const clock = vi.spyOn(Date, "now").mockReturnValue(now);
     try {
       await click(/刷新本机/);
-      expect(await screen.findAllByText("已过期")).toHaveLength(2);
-      await click(/待核对/);
+      expect(await screen.findAllByText("远程核对已过期")).toHaveLength(2);
+      await click(/^显示选项/);
+      await fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "待核对 2" }));
       expect(screen.getAllByLabelText(/选择 repo/)).toHaveLength(2);
       mock.overview.mockResolvedValue({ items: items.map((item) => ({ ...item, remoteCheckedAtMs: now, remoteCheckStale: false })) });
       await click(/刷新本机/);

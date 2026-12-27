@@ -128,13 +128,13 @@ describe("项目管理实际交互", () => {
     await waitFor(() => expect(document.activeElement).toBe(search));
     expect(await screen.findByText("位置不存在")).toBeTruthy();
     expect(screen.getByLabelText("选择 service-2 /work/team-2/demo")).toHaveProperty("disabled", true);
-    await fireEvent.click(screen.getByRole("button", { name: "筛选仓库状态" }));
-    await fireEvent.click(await screen.findByRole("option", { name: "有冲突" }));
+    await fireEvent.click(screen.getByRole("button", { name: "显示选项" }));
+    await fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: /^有冲突/ }));
     expect(screen.queryByText("/work/team-0/demo")).toBeNull();
     expect(screen.getByText("/work/team-1/demo")).toBeTruthy();
     expect(screen.getByText(/↑1 ↓2/)).toBeTruthy();
     expect(onOpenRepo).not.toHaveBeenCalled();
-    await fireEvent.click(screen.getByRole("button", { name: "打开" }));
+    await fireEvent.click(screen.getByRole("button", { name: /^打开 .*\/work\/team-1\/demo$/ }));
     expect(onOpenRepo).toHaveBeenCalledWith("/work/team-1/demo", undefined);
     await fireEvent.click(screen.getByRole("button", { name: "项目成员" }));
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "总览与同步" })));

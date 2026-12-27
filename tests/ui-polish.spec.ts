@@ -973,14 +973,9 @@ describe("UI/UX 交互与视觉细节", () => {
       await fireEvent.keyDown(warnBtn, { key: "Escape" });
       expect(document.querySelector(".sb-health-note")).toBeNull();
 
+      // 恢复正常后不留常态圆点。
       await rerender({ hasRepo: true, degraded: false, warning: null, onRefresh });
-      const okBtn = screen.getByRole("button", { name: "后台运行正常" });
-      await fireEvent.focus(okBtn);
-      expect(document.querySelector(".sb-health-note")).toBeNull();
-      await fireEvent.keyDown(okBtn, { key: "Enter" });
-      expect(document.querySelector(".sb-health-note")?.textContent).toBe("后台运行正常");
-      await fireEvent.keyDown(okBtn, { key: "Escape" });
-      expect(document.querySelector(".sb-health-note")).toBeNull();
+      expect(document.querySelector(".sb-health, .sb-health-note")).toBeNull();
 
       // 活动日志按钮默认隐藏，仅在展开中或存在失败计数时浮现；二分排查文案统一中文
       const onToggleActivityLog = vi.fn();
@@ -1171,7 +1166,6 @@ describe("T1 实验性新工作台设置 API 与窄屏标题栏/状态栏结构�
         busyLabel: "正在执行长时间仓库操作",
         warning: "磁盘空间偏低，请清理临时文件",
         remoteConnection: { status: "disconnected", label: "prod-build-host.internal" },
-        onReconnect: vi.fn(),
         onOpenMerge: vi.fn(),
         onToggleTerminal: vi.fn(),
         onRefresh: vi.fn(),

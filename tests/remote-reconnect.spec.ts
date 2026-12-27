@@ -521,29 +521,23 @@ describe("原地重连", () => {
 });
 
 describe("状态栏的连接状态", () => {
-  it("远端仓库显示正在重连；断开时可点重新连接；本机仓库不显示", async () => {
-    const onReconnect = vi.fn();
+  it("断线与重连中显示状态，正常和本机仓库不显示；原因与重连入口不在状态栏重复", async () => {
     const { rerender } = render(StatusBar, {
       hasRepo: true,
       remoteConnection: { status: "reconnecting", label: "正在重连（第 1/5 次）…" },
-      onReconnect,
     });
-    const item = document.querySelector<HTMLElement>("[data-remote-connection]")!;
-    expect(item.dataset.remoteConnection).toBe("reconnecting");
-    expect(item.textContent).toContain("SSH 正在重连（第 1/5 次）…");
+    const item = () => document.querySelector<HTMLElement>("[data-remote-connection]");
+    expect(item()?.dataset.remoteConnection).toBe("reconnecting");
+    expect(item()?.textContent).toContain("SSH 正在重连（第 1/5 次）…");
+
+    await rerender({ hasRepo: true, remoteConnection: { status: "disconnected", label: "已断开" } });
+    expect(item()?.textContent).toContain("SSH 已断开");
     expect(screen.queryByRole("button", { name: /重新连接/ })).toBeNull();
 
-    await rerender({ hasRepo: true, remoteConnection: { status: "disconnected", label: "已断开", detail: "网络不可达" }, onReconnect });
-    const button = screen.getByRole("button", { name: "SSH 已断开，重新连接" });
-    expect(button.title).toContain("网络不可达");
-    await fireEvent.click(button);
-    expect(onReconnect).toHaveBeenCalledTimes(1);
-
-    await rerender({ hasRepo: true, remoteConnection: { status: "connected", label: "已连接" }, onReconnect });
-    expect(document.querySelector("[data-remote-connection]")?.textContent).toContain("SSH 已连接");
-
-    await rerender({ hasRepo: true, remoteConnection: null, onReconnect });
-    expect(document.querySelector("[data-remote-connection]")).toBeNull();
+    await rerender({ hasRepo: true, remoteConnection: { status: "connected", label: "已连接" } });
+    expect(item()).toBeNull();
+    await rerender({ hasRepo: true, remoteConnection: null });
+    expect(item()).toBeNull();
   });
 });
 

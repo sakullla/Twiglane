@@ -2,7 +2,7 @@
   import { onMount, tick } from "svelte";
   import { tabStrip } from "../actions/tabStrip";
   import { tabReorder } from "../actions/tabReorder";
-  import { filterRepoTabs, isTabClean, tabDisplayHints, tabKeyFor, tabLocation, type RepoTab } from "../repo-tabs.svelte";
+  import { filterRepoTabs, isTabClean, tabDisplayHints, tabGitMark, tabKeyFor, tabLocation, type RepoTab, type TabGitMark } from "../repo-tabs.svelte";
   import { effectiveShortcutLabel, isImeComposing, isTextEntry, matchShortcutCommand } from "../shortcut-bindings.svelte";
   import { BUSY_REASON, displayPath, hueOf, repoBadgeLetter, repoBadgeLetters } from "../ui";
   import { WINDOW_PLATFORM, type WindowPlatform } from "../window";
@@ -152,9 +152,8 @@
     if (tab.branch) lines.push(`分支：${tab.branch}`);
     else if (tab.detached) lines.push(`游离 HEAD：${tab.detached.slice(0, 7)}`);
     if (tab.linked) lines.push("附属工作树（worktree）");
-    if ((tab.conflictCount ?? 0) > 0) {
-      lines.push(`冲突：${tab.conflictCount} 个文件`);
-    } else if ((tab.dirtyCount ?? 0) > 0) {
+    if ((tab.conflictCount ?? 0) > 0) lines.push(`冲突：${tab.conflictCount} 个文件`);
+    if ((tab.dirtyCount ?? 0) > 0) {
       lines.push(`未提交改动：${tab.dirtyCount} 个文件`);
     } else if (!tab.missing && !tab.note && tab.dirtyCount === 0) {
       lines.push("工作区：干净");
@@ -487,6 +486,10 @@
   });
 </script>
 
+{#snippet gitMark(mark: TabGitMark)}
+  <span class="repo-tab-mark" data-tab-mark={mark.kind} role="img" aria-label={mark.label}>{mark.text}</span>
+{/snippet}
+
 <nav
   class="repo-tabbar"
   class:embedded
@@ -511,7 +514,7 @@
     <Icon name="overview" size={14} />
     <span>总览</span>
     {#if overviewBadge > 0}
-      <span class="count" aria-label={`${overviewBadge} 个待关注仓库`}>{overviewBadge}</span>
+      <span class="count" aria-label={`${overviewBadge} 个仓库有冲突、缺失或状态未知`}>{overviewBadge}</span>
     {/if}
   </button>
 
@@ -528,10 +531,7 @@
     {#each tabs as tab, index (tab.key)}
       {@const isActive = !overviewActive && activeKey === tab.key}
       {@const hint = hints.get(tab.key)}
-      {@const hasConflicts = (tab.conflictCount ?? 0) > 0}
-      {@const hasDirty = (tab.dirtyCount ?? 0) > 0}
-      {@const ahead = tab.ahead ?? 0}
-      {@const behind = tab.behind ?? 0}
+      {@const mark = tabGitMark(tab)}
       <div
         class="repo-tab-shell"
         class:active={isActive}
@@ -583,33 +583,17 @@
           <span class="repo-tab-labels">
             <span class="repo-tab-name">{tab.name}</span>
             {#if hint}
-              <span class="repo-tab-hint" data-tab-hint>{hint}</span>
+              <!-- 差异多在末尾（beta-1 / beta-2），变窄时省略中段，末几位始终可见。 -->
+              <span class="repo-tab-hint" data-tab-hint>{#if hint.length > 4}<span class="hint-head">{hint.slice(0, -4)}</span>{/if}<span class="hint-tail">{hint.slice(-4)}</span></span>
             {/if}
           </span>
           <span class="repo-tab-status">
             {#if tab.hasUnsavedEdits}
               <span class="repo-tab-edit-dot" data-tab-dirty-edits title="存在未保存的文件编辑" aria-label="存在未保存的文件编辑"></span>
             {/if}
-            {#if tab.hasActiveTerminal}
-              <span class="repo-tab-term" data-tab-terminal title="终端运行中" aria-label="终端运行中">
-                <Icon name="terminal" size={11} />
-              </span>
-            {/if}
-            {#if tab.missing}
-              <span class="repo-tab-pill danger" data-tab-missing aria-label="仓库目录缺失">缺失</span>
-            {:else if tab.note && tab.checkedAtMs === null}
-              <span class="repo-tab-pill warning" data-tab-unknown aria-label="状态待核对">?</span>
-            {:else if hasConflicts}
-              <span class="repo-tab-pill danger" data-tab-conflicts aria-label={`${tab.conflictCount} 个冲突文件`}>!{tab.conflictCount}</span>
-            {:else if hasDirty}
-              <span class="repo-tab-pill warning" data-tab-dirty aria-label={`${tab.dirtyCount} 个未提交改动`}>{tab.dirtyCount}</span>
-            {/if}
             <!-- 当前仓库的同步计数由侧栏（或标题栏）的同步按钮显示，标签上不重复。 -->
-            {#if ahead > 0 && !(embedded && isActive)}
-              <span class="repo-tab-sync ahead" data-tab-ahead aria-label={`待推送 ${ahead} 个提交`}>↑{ahead}</span>
-            {/if}
-            {#if behind > 0 && !(embedded && isActive)}
-              <span class="repo-tab-sync behind" data-tab-behind aria-label={`待拉取 ${behind} 个提交`}>↓{behind}</span>
+            {#if mark && openingKey !== tab.key && !(mark.kind === "sync" && embedded && isActive)}
+              {@render gitMark(mark)}
             {/if}
           </span>
         </button>
@@ -728,6 +712,7 @@
           {@const isActive = !overviewActive && activeKey === tab.key}
           {@const hint = hints.get(tab.key)}
           {@const ref = tab.branch ?? tab.detached?.slice(0, 7)}
+          {@const mark = tabGitMark(tab)}
           <div
             id={`${listId}-${index}`}
             role="option"
@@ -763,22 +748,7 @@
               <span class="repo-tab-status">
                 {#if isActive}<Icon name="check" size={13} />{/if}
                 {#if tab.hasUnsavedEdits}<span class="repo-tab-edit-dot" aria-label="未保存的编辑"></span>{/if}
-                {#if tab.hasActiveTerminal}<Icon name="terminal" size={12} />{/if}
-                {#if tab.missing}
-                  <span class="repo-tab-pill danger">缺失</span>
-                {:else if tab.note && tab.checkedAtMs === null}
-                  <span class="repo-tab-pill warning">待核对</span>
-                {:else if (tab.conflictCount ?? 0) > 0}
-                  <span class="repo-tab-pill danger">!{tab.conflictCount}</span>
-                {:else if (tab.dirtyCount ?? 0) > 0}
-                  <span class="repo-tab-pill warning">{tab.dirtyCount}</span>
-                {/if}
-                {#if (tab.ahead ?? 0) > 0}
-                  <span class="repo-tab-sync ahead">↑{tab.ahead}</span>
-                {/if}
-                {#if (tab.behind ?? 0) > 0}
-                  <span class="repo-tab-sync behind">↓{tab.behind}</span>
-                {/if}
+                {#if mark}{@render gitMark(mark)}{/if}
               </span>
             </button>
             <button
@@ -898,7 +868,7 @@
   /* 关闭按钮有独立命中区。切换和悬停时不挤动标签，也不盖住同步计数。 */
   .embedded .repo-tab-shell .repo-tab-close { width: var(--control-h-22); }
   @media (hover: hover) and (pointer: fine) {
-    .embedded .repo-tab-shell:not(.active, .pinned, :hover, :focus-within) .repo-tab-close {
+    .embedded .repo-tab-shell:not(.active, :hover, :focus-within) .repo-tab-close {
       opacity: 0;
       pointer-events: none;
     }
@@ -926,15 +896,15 @@
     .embedded .repo-tab-name {
       max-width: 82px;
     }
+    /* 同名仓库靠来源区分。空间不足时先缩短名称，来源保留开头和末几位。 */
+    .embedded .repo-tab-shell:has([data-tab-hint]) { max-width: 196px; }
+    .embedded .repo-tab-name { flex: 0 1 auto; }
     .embedded .repo-tab-hint {
-      display: none;
+      flex: none;
+      max-width: 60px;
     }
     .embedded .repo-tab-status {
       gap: var(--space-2);
-    }
-    .embedded .repo-tab-pill {
-      min-width: var(--control-h-16);
-      padding: 0 var(--space-4);
     }
   }
   .embedded .repo-tab-overflow-btn {
@@ -1171,6 +1141,10 @@
     flex: 0 1 auto;
   }
 
+  [data-tab-hint] { display: inline-flex; }
+  .hint-head { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+  .hint-tail { flex: none; white-space: pre; }
+
   .repo-tab-status {
     display: inline-flex;
     align-items: center;
@@ -1189,42 +1163,28 @@
     flex: none;
   }
 
-  .repo-tab-term {
-    display: inline-flex;
-    align-items: center;
-    color: var(--fg-subtle);
-  }
-
-  .repo-tab-pill {
+  .repo-tab-mark {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-width: var(--control-h-16);
     height: var(--control-h-16);
-    padding: 0 var(--space-4);
-    border-radius: var(--radius-pill);
     font-weight: var(--weight-semibold);
     line-height: 1;
   }
-  .repo-tab-pill.warning {
-    background: var(--warning-soft);
-    color: var(--warning-text);
-  }
-  .repo-tab-pill.danger {
+  /* 只有冲突、缺失和未知用底色，改动与待同步是普通计数。 */
+  .repo-tab-mark:is([data-tab-mark="missing"], [data-tab-mark="conflicts"], [data-tab-mark="unknown"]) {
+    min-width: var(--control-h-16);
+    padding: 0 var(--space-4);
+    border-radius: var(--radius-pill);
     background: var(--danger-soft);
     color: var(--danger-text);
   }
-
-  .repo-tab-sync {
-    font-weight: var(--weight-semibold);
-    line-height: 1;
+  .repo-tab-mark[data-tab-mark="unknown"] {
+    background: var(--warning-soft);
+    color: var(--warning-text);
   }
-  .repo-tab-sync.ahead {
-    color: var(--accent-text);
-  }
-  .repo-tab-sync.behind {
-    color: var(--info-text);
-  }
+  .repo-tab-mark[data-tab-mark="dirty"] { color: var(--warning-text); }
+  .repo-tab-mark[data-tab-mark="sync"] { color: var(--accent-text); }
 
   .repo-tab-close {
     display: inline-grid;

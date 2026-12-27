@@ -146,6 +146,16 @@ describe("前台工作台命令范围", () => {
     }
   });
 
+  it("总览显示选项只在总览列表可用，关闭工作台时不进面板", () => {
+    const command = commandById("workbench.display")!;
+    const workbench = { tabs: 0, closed: 0, canReturn: false };
+    const list = state({ hasRepo: false, workbench, surface: "overview", surfaceSearchable: true });
+    expect(commandAvailable(command, list)).toBe(true);
+    expect(commandReason(command, { ...list, surfaceSearchable: false })).toContain("返回总览列表");
+    expect(commandReason(command, { ...list, surface: undefined })).toContain("先打开多仓总览");
+    expect(paletteItems({ ...list, workbench: undefined }).some((item) => item.id === command.id)).toBe(false);
+  });
+
   it("总览刷新只读本机数据，预览批量操作时禁用刷新和列表搜索", () => {
     const list = state({ hasRepo: false, surface: "overview", surfaceSearchable: true });
     expect(commandAvailable(commandById("view.refresh")!, list)).toBe(true);

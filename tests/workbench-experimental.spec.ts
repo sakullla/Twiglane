@@ -12,6 +12,7 @@ import {
   filterRepoTabs,
   isSafePersistedTabPath,
   tabDisplayHints,
+  tabGitMark,
   type RepoTab,
 } from "../src/lib/repo-tabs.svelte";
 import type {
@@ -441,6 +442,21 @@ describe("工作台后台标签读取", () => {
   });
 });
 
+describe("标签 Git 状态优先级", () => {
+  const tab = (status: Partial<RepoTab>) => ({
+    missing: false, note: null, checkedAtMs: 1, dirtyCount: 0, conflictCount: 0, ahead: 0, behind: 0, ...status,
+  }) as RepoTab;
+  it.each([
+    [{ missing: true, dirtyCount: null }, "missing"],
+    [{ conflictCount: 1, dirtyCount: 5, ahead: 1 }, "conflicts"],
+    [{ dirtyCount: null, conflictCount: null, ahead: 2 }, "unknown"],
+    [{ note: "读取失败", checkedAtMs: null, dirtyCount: 4 }, "unknown"],
+    [{ dirtyCount: 5, ahead: 1, behind: 2 }, "dirty"],
+    [{ ahead: 1, behind: 2 }, "sync"],
+    [{}, undefined],
+  ])("%j 显示 %s", (status, kind) => expect(tabGitMark(tab(status))?.kind).toBe(kind));
+});
+
 describe("R3：多仓库标签栏组件（RepoTabBar.svelte）", () => {
   function sampleTabs(): RepoTab[] {
     const store = createRepoTabsStore(null);
@@ -494,16 +510,17 @@ describe("R3：多仓库标签栏组件（RepoTabBar.svelte）", () => {
     await fireEvent.click(overviewBtn);
     expect(onOpenOverview).toHaveBeenCalledTimes(1);
 
-    // 改动数 / 冲突数 / ↑↓ / 未保存编辑点 / 活跃终端
+    // Git 状态只取最重要的一项，其余与终端进入提示，未保存标记单独保留
     const renderedTabs = screen.getAllByRole("tab");
     expect(renderedTabs).toHaveLength(2);
     expect(renderedTabs[0].getAttribute("aria-selected")).toBe("true");
     expect(within(renderedTabs[0]).getByText("3")).toBeTruthy();
-    expect(within(renderedTabs[0]).getByText("↑2")).toBeTruthy();
-    expect(within(renderedTabs[0]).getByText("↓1")).toBeTruthy();
+    expect(renderedTabs.map((tab) => [...tab.querySelectorAll<HTMLElement>("[data-tab-mark]")].map((mark) => mark.dataset.tabMark)))
+      .toEqual([["dirty"], ["conflicts"]]);
+    for (const text of ["未提交改动：3 个文件", "待推送 2 · 待拉取 1"]) expect(renderedTabs[0].title).toContain(text);
+    for (const text of ["冲突：2 个文件", "未提交改动：1 个文件", "未保存", "终端会话"]) expect(renderedTabs[1].title).toContain(text);
     expect(within(renderedTabs[1]).getByText("!2")).toBeTruthy();
     expect(renderedTabs[1].querySelector("[data-tab-dirty-edits]")).toBeTruthy();
-    expect(renderedTabs[1].querySelector("[data-tab-terminal]")).toBeTruthy();
 
     // 点击切签与中键关闭
     await fireEvent.click(renderedTabs[1]);
@@ -1507,7 +1524,6 @@ describe("Wave 3：外壳集成与低内存接线（App.svelte / mock-api）", (
     expect(appSource).toContain("recordOverviewStatuses(items)");
     expect(appSource).toContain("overviewStatusCache.delete(tabKeyFor(path))");
     expect(appSource).toContain("overviewItemNeedsAttention(cached)");
-    expect(appSource).toContain("(item.dirty !== false && (item.changed ?? 0) > 0)");
     // mock 干净仓库（dirty: false）与 changed/unstaged 保持一致为 0，避免把干净仓误计入总览关注数
     expect(mockApiSource).toContain("changed: missing ? null : main ? files.length : index % 3 === 0 ? null : 0,");
     expect(mockApiSource).toContain("unstaged: missing ? null : main ? 9 : index % 3 === 0 ? null : 0,");

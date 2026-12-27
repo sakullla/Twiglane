@@ -181,6 +181,16 @@ export function pageViews(ctx) {
       await pointer(".popover .select-menu-action");
       await ready("!!document.querySelector('[data-workspace-manager]')", "项目管理");
     }),
+    page("project-overview", "projects=1", "项目管理弹窗中的仓库总览", async () => {
+      await ready("!!document.querySelector('[aria-label=\"业务项目\"]')", "项目入口");
+      await pointer('[aria-label="业务项目"]');
+      await ready("!!document.querySelector('.popover .select-menu-action')", "管理项目");
+      await pointer(".popover .select-menu-action");
+      await ready("[...document.querySelectorAll('[data-workspace-manager] button')].some((el) => el.textContent.includes('总览与同步'))", "总览入口");
+      await evaluate("[...document.querySelectorAll('[data-workspace-manager] button')].find((el) => el.textContent.includes('总览与同步')).setAttribute('data-shot-row', ''); true");
+      await pointer("[data-shot-row]");
+      await ready(PROJECT_ROWS + " && !document.querySelector('[data-overview-status]')?.textContent", "弹窗总览");
+    }),
     ...COMMAND_DIALOGS.map(([name, text, title]) => page(name, "conflict=none", "弹窗：" + text, async () => {
       await enter();
       await command(text, title);
@@ -210,6 +220,7 @@ export function pageViews(ctx) {
     }),
     page("activity-log", "conflict=none&activity=failure", "活动日志", async () => {
       await enter();
+      await ready("!!document.querySelector('[data-activity-log-toggle]')", "失败提示");
       await pointer("[data-activity-log-toggle]");
       await ready("!!document.querySelector('[data-activity-status=error]')", "失败记录");
     }),
@@ -217,6 +228,39 @@ export function pageViews(ctx) {
 
   const workbench = [
     page("overview", "projects=1", "多仓总览，60 个成员", overview),
+    page("tabs", "projects=1&conflict=none", "同名仓库标签", async () => {
+      const alpha = "[...document.querySelectorAll('.welcome-recent button')].find((el) => el.textContent.includes('alpha'))";
+      await ready("!!" + alpha, "最近仓库");
+      await evaluate(alpha + ".setAttribute('data-shot-row', ''); true");
+      await pointer("[data-shot-row]");
+      await ready(`!!document.querySelector('${ACTIVE} .file-row')`, "改动列表");
+      await overview();
+      const beta = '.overview .location input[aria-label*="/work/beta/demo"]:enabled';
+      await ready(`!!document.querySelector(${JSON.stringify(beta)})`, "同名仓库");
+      await pointer(beta);
+      await pointer("[data-overview-open-tabs]");
+      await ready("document.querySelectorAll('.repo-tab-main').length === 2", "已打开标签");
+      await pointer(".repo-tab-main");
+      await ready(`!!document.querySelector('${ACTIVE} .file-row')`, "改动列表");
+    }),
+    page("overview-display", "projects=1", "多仓总览，显示菜单", async () => {
+      await overview();
+      await ready("!document.querySelector('[data-overview-status]')?.textContent", "总览读取完成");
+      await pointer("[data-overview-display]");
+      await ready("!!document.querySelector('.context-menu[aria-label=\"显示\"]')", "显示菜单");
+    }),
+    page("overview-details", "projects=1", "多仓总览，展开详情", async () => {
+      await overview();
+      await pointer(".overview .location .inspect");
+      await ready("!!document.querySelector('.overview [aria-label^=\"仓库详情\"]') && !document.querySelector('.overview').innerText.includes('正在读取详情')", "仓库详情");
+    }),
+    page("reading-focus", "conflict=none", "专注阅读", async () => {
+      await enter();
+      await pointer("[data-workbench-toolbar] [data-pane-tools]");
+      await ready("!!document.querySelector('.context-item')", "更多菜单");
+      await ctx.menuItem("专注阅读");
+      await ready("!!document.querySelector('[data-reading-toggle]')", "专注阅读");
+    }),
     page("overview-selected", "projects=1&batch=many", "多仓总览，已勾选两项", async () => {
       await overview();
       for (const path of ["/work/beta/demo", "service-04"]) {

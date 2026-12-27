@@ -704,30 +704,13 @@ describe("自绘标题栏", () => {
 });
 
 describe("状态栏", () => {
-  it("底栏复制的是原始相对路径，警告和繁忙优先占用空间", async () => {
-    const path = "src/含 空格/گزارش/README.md";
-    const onCopyPath = vi.fn();
-    const props = { hasRepo: true, location: { label: "暂存区", path }, onCopyPath };
-    const { container, rerender } = render(StatusBar, { props });
-    const location = () => container.querySelector("[data-status-location]");
-    expect(location()?.textContent).toContain("暂存区");
-    await fireEvent.click(screen.getByRole("button", { name: `复制相对路径 ${path}` }));
-    expect(onCopyPath).toHaveBeenCalledWith(path);
-    await rerender({ ...props, busy: true });
-    expect(location()).toBeNull();
-    await rerender({ ...props, busy: false, warning: "未能读取文件" });
-    expect(location()).toBeNull();
-    await rerender({ ...props, warning: null });
-    expect(location()?.textContent).toContain(path);
-  });
-
-  it("只保留后台状态与终端/刷新入口，不重复同步结论、分支名、改动数和冲突数", async () => {
+  it("平时只有终端与刷新，不重复路径、同步结论、分支名、改动数和冲突数", async () => {
     const onRefresh = vi.fn();
     const onToggleTerminal = vi.fn();
     const { container } = render(StatusBar, { props: { hasRepo: true, onRefresh, onToggleTerminal } as never });
     // 同步结论只在标题栏的同步按钮上，状态栏不再重复。
     expect(container.querySelector(".statusbar .sb-sync")).toBeNull();
-    expect(container.querySelector(".statusbar .sb-health")?.getAttribute("title")).toBe("后台运行正常");
+    expect([...container.querySelectorAll(".statusbar .sb-item")].map((item) => item.textContent?.trim())).toEqual(["终端", "刷新"]);
     const text = container.textContent ?? "";
     expect(text).not.toMatch(/领先|落后|同步/);
     expect(text).not.toContain("改动");
@@ -738,20 +721,38 @@ describe("状态栏", () => {
     expect(onToggleTerminal).toHaveBeenCalled();
   });
 
-  it("健康态圆点保持语义绿，降级或有警告时变警告，没有仓库时熄灭", async () => {
+  it("后台正常时不占位，降级或有警告时说明原因，恢复后消失", async () => {
     const { container, rerender } = render(StatusBar, { props: { hasRepo: true } as never });
-    const dot = () => container.querySelector(".sb-dot")!.className.trim();
-    const health = () => container.querySelector(".sb-health")!.getAttribute("title");
-    expect(dot()).toBe("sb-dot");
+    const health = () => container.querySelector(".sb-health");
+    expect(health()).toBeNull();
     await rerender({ hasRepo: true, degraded: true } as never);
-    expect(dot()).toContain("stale");
-    expect(health()).toContain("监听已降级");
+    expect(health()?.getAttribute("title")).toContain("监听已降级");
+    expect(health()?.textContent, "不悬停也能看到").toContain("监听已降级");
     await rerender({ hasRepo: true, degraded: false, warning: "设置写入失败" } as never);
-    expect(dot()).toContain("stale");
+    expect(health()?.getAttribute("title")).toContain("设置写入失败");
     expect(screen.getByText("设置写入失败", { selector: ".sb-text" })).toBeTruthy();
-    await rerender({ hasRepo: false, degraded: false, warning: null } as never);
-    expect(dot()).toContain("off");
-    expect(health()).toBe("无仓库");
+    await rerender({ hasRepo: true, degraded: false, warning: null } as never);
+    expect(health()).toBeNull();
+  });
+
+  it("退出专注只在专注阅读时出现", async () => {
+    const onToggleReading = vi.fn();
+    const { rerender } = render(StatusBar, { props: { hasRepo: true, onToggleReading } as never });
+    expect(screen.queryByRole("button", { name: /专注/ })).toBeNull();
+    await rerender({ hasRepo: true, focusedReading: true, onToggleReading } as never);
+    await fireEvent.click(screen.getByRole("button", { name: "退出专注" }));
+    expect(onToggleReading).toHaveBeenCalledTimes(1);
+  });
+
+  it("总览只保留返回，没有可返回的仓库时留空", async () => {
+    const onReturn = vi.fn();
+    const props = { hasRepo: false, onShowShortcuts: vi.fn() };
+    const { container, rerender } = render(StatusBar, { props: { ...props, overview: { returnName: "demo", onReturn } } as never });
+    expect(container.querySelectorAll(".sb-item")).toHaveLength(1);
+    await fireEvent.click(screen.getByRole("button", { name: "返回 demo" }));
+    expect(onReturn).toHaveBeenCalledTimes(1);
+    await rerender({ ...props, overview: {} } as never);
+    expect(container.querySelectorAll(".sb-item")).toHaveLength(0);
   });
 
   it("写入中就地显示，刷新不可用", () => {
@@ -817,16 +818,16 @@ describe("状态栏", () => {
     expect(container.querySelector("[data-merge-status]")?.textContent).toContain("可以继续还原");
   });
 
-  it("隐藏侧栏按钮说出下一步动作，没有仓库时不显示", async () => {
+  it("侧栏隐藏后才提供恢复按钮，没有仓库时不显示", async () => {
     const onToggleSidebar = vi.fn();
     const { rerender } = render(StatusBar, { props: { hasRepo: true, onToggleSidebar } as never });
-    const toggle = screen.getByRole("button", { name: "隐藏侧栏" });
-    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.queryByRole("button", { name: /侧栏/ })).toBeNull();
+    await rerender({ hasRepo: true, sidebarHidden: true, onToggleSidebar } as never);
+    const toggle = screen.getByRole("button", { name: "显示侧栏" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
     await fireEvent.click(toggle);
     expect(onToggleSidebar).toHaveBeenCalledTimes(1);
-    await rerender({ hasRepo: true, sidebarHidden: true, onToggleSidebar } as never);
-    expect(screen.getByRole("button", { name: "显示侧栏" }).getAttribute("aria-expanded")).toBe("false");
-    await rerender({ hasRepo: false, onToggleSidebar } as never);
+    await rerender({ hasRepo: false, sidebarHidden: true, onToggleSidebar } as never);
     expect(screen.queryByRole("button", { name: /侧栏/ })).toBeNull();
   });
 });

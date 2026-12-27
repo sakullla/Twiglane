@@ -166,9 +166,6 @@
 
 <aside class="inspector" aria-label={"仓库详情 " + row.name}>
   <header>
-    <span class="mark">
-      <Icon name={remote ? "cloud" : status?.linked ? "layers" : "folder-open"} size={18} />
-    </span>
     <div class="identity">
       <h3>{row.name}</h3>
       <p>{row.host}{status?.linked ? " · 附属工作树" : ""}{current ? " · 当前" : ""}</p>
@@ -239,9 +236,7 @@
             <h4>分支状态</h4>
             {#if conflict}
               <strong class="danger"><Icon name="alert" size={13} />{status.conflicted} 个冲突</strong>
-            {:else if status.dirty === false}
-              <strong><Icon name="check" size={13} />干净</strong>
-            {:else}
+            {:else if status.dirty !== false}
               <strong class="warning">{status.dirty && status.changed != null ? status.changed + " 个改动" : "改动未知"}</strong>
             {/if}
           </div>
@@ -249,7 +244,7 @@
             <div class="line mono"><Icon name="branch" size={14} />{status.branch ?? status.detached ?? "未检出分支"}</div>
             <div class="pair">
               <span class="mono">{status.upstream ?? "无上游"}</span>
-              {#if status.upstream}
+              {#if status.upstream && !(status.ahead === 0 && status.behind === 0)}
                 <strong class="sync" title="本地记录 · ↑ 待推送 · ↓ 待拉取">{trackingLabel(status)}</strong>
               {/if}
             </div>
@@ -352,16 +347,6 @@
     min-width: 0;
   }
   header { padding: var(--space-16) var(--space-16) var(--space-8); max-height: 40%; overflow: auto; }
-  .mark {
-    display: grid;
-    place-items: center;
-    flex: none;
-    width: var(--control-h-32);
-    height: var(--control-h-32);
-    border-radius: var(--radius);
-    color: var(--accent-text);
-    background: var(--accent-soft);
-  }
   .identity { min-width: 0; flex: 1; }
   h3, h4, p { margin: 0; }
   h3 { font-size: var(--text-lg); line-height: var(--leading-tight); }
@@ -385,14 +370,12 @@
     padding: 0 var(--space-6);
     font-size: var(--text-xs);
     color: var(--fg-muted);
-    border: 1px solid var(--field-border);
-    background: var(--surface);
+    background: var(--surface-3);
     border-radius: var(--radius-sm);
   }
   .quick-btn:hover:not(:disabled) {
-    border-color: var(--control-border-hover);
     color: var(--fg);
-    background: var(--hover);
+    background: var(--active);
   }
   .quick-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: -1px; }
   .copy-result, .acknowledge { margin-bottom: var(--space-8); }
@@ -439,10 +422,6 @@
   .tracking {
     display: grid;
     gap: var(--space-8);
-    background: var(--surface);
-    border: 1px solid var(--border);
-    padding: var(--space-12);
-    border-radius: var(--radius);
   }
   .tracking .pair { color: var(--fg-muted); }
   .line, .notice { align-items: baseline; }

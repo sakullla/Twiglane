@@ -5,8 +5,8 @@ import { checkoutKey } from "./workspaces";
 import type { BatchItem, ProjectLocation } from "./batch-sync";
 import type { WorktreeItem } from "./types";
 
-export const OVERVIEW_DENSITY_STORAGE_KEY = "twiglane.overviewDensity";
-export type OverviewDensity = "compact" | "comfortable";
+/** 列表行、虚拟滚动、翻页和返回定位共用同一行高。 */
+export const OVERVIEW_ROW_HEIGHT = 44;
 export const OVERVIEW_GROUPING_STORAGE_KEY = "twiglane.overviewGrouping";
 export type OverviewGrouping = "flat" | "branch";
 
@@ -18,24 +18,6 @@ function defaultStorage(): Storage | null {
     return typeof localStorage !== "undefined" ? localStorage : null;
   } catch {
     return null;
-  }
-}
-
-export function readOverviewDensity(storage: StorageReader | null = defaultStorage()): OverviewDensity {
-  if (!storage) return "comfortable";
-  try {
-    return storage.getItem(OVERVIEW_DENSITY_STORAGE_KEY) === "compact" ? "compact" : "comfortable";
-  } catch {
-    return "comfortable";
-  }
-}
-
-export function saveOverviewDensity(density: OverviewDensity, storage: StorageWriter | null = defaultStorage()): void {
-  if (!storage) return;
-  try {
-    storage.setItem(OVERVIEW_DENSITY_STORAGE_KEY, density);
-  } catch {
-    // 忽略存储配额或私密模式写入失败，保留当前会话密度设置。
   }
 }
 
@@ -80,24 +62,6 @@ export function formatOverviewPath(displayPath: string, maxLength = 38): string 
   }
   if (kept.length === parts.length) return trimmed;
   return prefix + kept.join(separator);
-}
-
-/**
- * 紧凑单行模式路径格式化：若末段目录名与仓库展示名一致，仅展示父目录（如 …/independent-services），
- * 避免长仓库名与重复路径同时截断成不可读的残片。
- */
-export function formatCompactOverviewPath(name: string, displayPath: string, maxLength = 28): string {
-  const trimmed = displayPath.trim().replace(/[\\/]+$/, "");
-  if (!trimmed) return "";
-  const leaf = baseName(trimmed);
-  if (leaf && name.trim() && leaf.toLocaleLowerCase() === name.trim().toLocaleLowerCase()) {
-    const cut = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
-    if (cut > 0) {
-      const parent = trimmed.slice(0, cut);
-      return formatOverviewPath(parent, maxLength);
-    }
-  }
-  return formatOverviewPath(trimmed, maxLength);
 }
 
 /** 提取路径最后一段之前的父目录名，用于同名仓库的紧凑辨识。 */

@@ -1,0 +1,249 @@
+{
+ "sides": {
+  "base": "a1e8b30",
+  "slim": "1ad21c3",
+  "final": "036b660"
+ },
+ "samples": [
+  {
+   "side": "base",
+   "step": "clean-build",
+   "round": 1,
+   "wall": 64.9,
+   "cpu": 209.0,
+   "load": 4.9,
+   "code": 0,
+   "command": "cargo build --locked --manifest-path src-tauri/Cargo.toml"
+  },
+  {
+   "side": "base",
+   "step": "clean-build-agent",
+   "round": 1,
+   "wall": 22.7,
+   "cpu": 55.7,
+   "load": 5.6,
+   "code": 0,
+   "command": "cargo build --locked --manifest-path remote-agent/v2/Cargo.toml"
+  },
+  {
+   "side": "base",
+   "step": "git-edit-build",
+   "round": 1,
+   "wall": 4.0,
+   "cpu": 5.3,
+   "load": 5.0,
+   "code": 0,
+   "command": "cargo build --locked --manifest-path src-tauri/Cargo.toml"
+  },
+  {
+   "side": "base",
+   "step": "entry-edit-build",
+   "round": 1,
+   "wall": 3.7,
+   "cpu": 5.3,
+   "load": 5.0,
+   "code": 0,
+   "command": "cargo build --locked --manifest-path src-tauri/Cargo.toml"
+  },
+  {
+   "side": "base",
+   "step": "test-compile",
+   "round": 1,
+   "wall": 30.6,
+   "cpu": 72.7,
+   "load": 4.8,
+   "code": 0,
+   "command": "cargo test --no-run --locked --manifest-path src-tauri/Cargo.toml"
+  },
+  {
+   "side": "base",
+   "step": "test-compile-agent",
+   "round": 1,
+   "wall": 2.9,
+   "cpu": 5.2,
+   "load": 4.2,
+   "code": 0,
+   "command": "cargo test --no-run --locked --manifest-path remote-agent/v2/Cargo.toml"
+  },
+  {
+   "side": "base",
+   "step": "rust-test",
+   "round": 1,
+   "wall": 77.2,
+   "cpu": 76.8,
+   "load": 4.1,
+   "code": 0,
+   "command": "cargo test --no-fail-fast --locked --manifest-path src-tauri/Cargo.toml"
+  },
+  {
+   "side": "base",
+   "step": "rust-test-agent",
+   "round": 1,
+   "wall": 27.0,
+   "cpu": 34.9,
+   "load": 2.8,
+   "code": 0,
+   "command": "cargo test --no-fail-fast --locked --manifest-path remote-agent/v2/Cargo.toml"
+  },
+  {
+   "side": "base",
+   "step": "git-edit-test-compile",
+   "round": 1,
+   "wall": 4.4,
+   "cpu": 10.0,
+   "load": 2.6,
+   "code": 0,
+   "command": "cargo test --no-run --locked --manifest-path src-tauri/Cargo.toml"
+  },
+  {
+   "side": "slim",
+   "step": "clean-build",
+   "round": 1,
+   "wall": 53.0,
+   "cpu": 168.9,
+   "load": 2.5,
+   "code": 0,
+   "command": "cargo build --locked --manifest-path src-tauri/Cargo.toml"
+  },
+  {
+   "side": "slim",
+   "step": "clean-build-agent",
+   "round": 1,
+   "wall": 22.6,
+   "cpu": 55.1,
+   "load": 3.8,
+   "code": 0,
+   "command": "cargo build --locked --manifest-path remote-agent/v2/Cargo.toml"
+  },
+  {
+   "side": "slim",
+   "step": "git-edit-build",
+   "round": 1,
+   "wall": 3.8,
+   "cpu": 5.3,
+   "load": 3.4,
+   "code": 0,
+   "command": "cargo build --locked --manifest-path src-tauri/Cargo.toml"
+  },
+  {
+   "side": "slim",
+   "step": "entry-edit-build",
+   "round": 1,
+   "wall": 3.8,
+   "cpu": 5.3,
+   "load": 3.4,
+   "code": 0,
+   "command": "cargo build --locked --manifest-path src-tauri/Cargo.toml"
+  },
+  {
+   "side": "slim",
+   "step": "test-compile",
+   "round": 1,
+   "wall": 29.7,
+   "cpu": 72.0,
+   "load": 3.3,
+   "code": 0,
+   "command": "cargo test --no-run --locked --manifest-path src-tauri/Cargo.toml"
+  },
+  {
+   "side": "slim",
+   "step": "test-compile-agent",
+   "round": 1,
+   "wall": 2.7,
+   "cpu": 4.5,
+   "load": 3.3,
+   "code": 0,
+   "command": "cargo test --no-run --locked --manifest-path remote-agent/v2/Cargo.toml"
+  },
+  {
+   "side": "slim",
+   "step": "rust-test",
+   "round": 1,
+   "wall": 69.6,
+   "cpu": 66.4,
+   "load": 3.1,
+   "code": 0,
+   "command": "cargo test --no-fail-fast --locked --manifest-path src-tauri/Cargo.toml"
+  },
+  {
+   "side": "slim",
+   "step": "rust-test-agent",
+   "round": 1,
+   "wall": 22.9,
+   "cpu": 28.5,
+   "load": 2.5,
+   "code": 0,
+   "command": "cargo test --no-fail-fast --locked --manifest-path remote-agent/v2/Cargo.toml"
+  },
+  {
+   "side": "slim",
+   "step": "git-edit-test-compile",
+   "round": 1,
+   "wall": 4.8,
+   "cpu": 10.1,
+   "load": 2.9,
+   "code": 0,
+   "command": "cargo test --no-run --locked --manifest-path src-tauri/Cargo.toml"
+  },
+  {
+   "side": "final",
+   "step": "clean-build",
+   "round": 1,
+   "wall": 50.9,
+   "cpu": 172.8,
+   "load": 2.9,
+   "code": 0,
+   "command": "cargo build --locked --manifest-path src-tauri/Cargo.toml"
+  },
+  {
+   "side": "final",
+   "step": "clean-build-agent",
+   "round": 1,
+   "wall": 20.9,
+   "cpu": 58.6,
+   "load": 3.5,
+   "code": 0,
+   "command": "cargo build --locked --manifest-path remote-agent/v2/Cargo.toml"
+  },
+  {
+   "side": "final",
+   "step": "git-edit-build",
+   "round": 1,
+   "wall": 3.4,
+   "cpu": 5.8,
+   "load": 3.8,
+   "code": 0,
+   "command": "cargo build --locked --manifest-path src-tauri/Cargo.toml"
+  },
+  {
+   "side": "final",
+   "step": "entry-edit-build",
+   "round": 1,
+   "wall": 2.3,
+   "cpu": 3.9,
+   "load": 3.8,
+   "code": 0,
+   "command": "cargo build --locked --manifest-path src-tauri/Cargo.toml"
+  },
+  {
+   "side": "final",
+   "step": "test-compile",
+   "round": 1,
+   "wall": 27.1,
+   "cpu": 96.7,
+   "load": 3.6,
+   "code": 0,
+   "command": "cargo test --no-run --workspace --locked --manifest-path src-tauri/Cargo.toml"
+  },
+  {
+   "side": "final",
+   "step": "test-compile-agent",
+   "round": 1,
+   "wall": 12.8,
+   "cpu": 22.7,
+   "load": 4.0,
+   "code": 0,
+   "command": "cargo test --no-run --locked --manifest-path remote-agent/v2/Cargo.toml"
+  }
+ ]
+}

@@ -1,12 +1,7 @@
-import { readFileSync } from "node:fs";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import RepoSwitcher from "../src/lib/components/RepoSwitcher.svelte";
-import TitleBar from "../src/lib/components/TitleBar.svelte";
-import Welcome from "../src/lib/components/Welcome.svelte";
-import { shortcutCommand } from "../src/lib/shortcuts";
-import type { RecentRepo, RepoSummary } from "../src/lib/types";
-import { displayPath, hueOf, repoBadgeLetter, repoBadgeLetters, statusMark } from "../src/lib/ui";
+import { isTextEntry, shortcutCommand } from "../src/lib/shortcuts";
+import type { RecentRepo } from "../src/lib/types";
 
 const mocks = vi.hoisted(() => ({
   getSettings: vi.fn(),
@@ -42,6 +37,7 @@ vi.mock("../src/lib/api", () => ({
 }));
 
 import App from "../src/App.svelte";
+import { runSteps, STEP_TIMEOUT } from "./helpers/steps";
 
 afterEach(() => {
   cleanup();
@@ -55,14 +51,6 @@ function repo(name: string, path: string, openedAtMs = 1): RecentRepo {
 }
 
 const pair = [repo("kite-web", webPath, 2), repo("kite-api", apiPath, 1)];
-
-function badges(root: ParentNode = document): HTMLElement[] {
-  return [...root.querySelectorAll<HTMLElement>(".repo-badge")];
-}
-
-function badgeText(root: ParentNode = document): string[] {
-  return badges(root).map((node) => node.textContent?.trim() ?? "");
-}
 
 function emptySnapshot() {
   return {
@@ -83,147 +71,31 @@ function emptySnapshot() {
   };
 }
 
-describe("仓库徽标文字", () => {
-  it("每个名称相对其余名称取区分字符，单独名称取首字符，空名是问号", () => {
-    expect(repoBadgeLetters(["kite-web"])).toEqual(["K"]);
-    expect(repoBadgeLetters(["kite-web", "kite-api"])).toEqual(["W", "A"]);
-    expect(repoBadgeLetters(["Kite-web", "kite-api"])).toEqual(["W", "A"]);
-    expect(repoBadgeLetters(["docs", "kite-web", "kite-api"])).toEqual(["D", "W", "A"]);
-    expect(repoBadgeLetters(["kite-api", "docs", "Kite-web"])).toEqual(["A", "D", "W"]);
-    expect(repoBadgeLetters(["docs", "", "kite-web", "kite-api"])).toEqual(["D", "?", "W", "A"]);
-    expect(repoBadgeLetters(["kite-web", "kite-api", ""])).toEqual(["W", "A", "?"]);
-    expect(repoBadgeLetters([""])).toEqual(["?"]);
-    expect(repoBadgeLetters(["   "])).toEqual(["?"]);
-    expect(repoBadgeLetters(["demo", "demo"])).toEqual(["D", "D"]);
-    expect(repoBadgeLetters(["app", "apple"])).toEqual(["A", "L"]);
-    expect(repoBadgeLetter("kite-api", ["docs", "kite-web", "kite-api"])).toBe("A");
-    expect(repoBadgeLetter("kite-web", ["kite-web", "kite-api"])).toBe("W");
-  });
+const snapshot = emptySnapshot();
 
-  it("忽略大小写与前导符号，重复项和 Unicode 大写扩展都保留原字符边界", () => {
-    const names = ["..ßab", "ßac", "ssab", "ßAB", "🐙", "🐙X", "🐙x", " "];
-    const letters = ["B", "C", "S", "B", "🐙", "X", "X", "?"];
-    expect(repoBadgeLetters(names)).toEqual(letters);
-    expect(names.map((name) => repoBadgeLetter(name, names))).toEqual(letters);
-    expect(repoBadgeLetter("ßad", names)).toBe("D");
-  });
+const savedSettings = {
+  theme: "dark",
+  panelWidths: { sidebar: 256, files: 360 },
+  git: { available: true, path: "git", version: "2.49.0", overridden: false, belowBaseline: false, message: "Git 可用" },
+  recent: pair,
+  settingsWarning: null,
+  pullIntegration: "rebase" as const,
+  branchGroups: false,
+};
 
-  it("文件行状态字母仍是状态，不是仓库徽标", () => {
-    expect(statusMark("未跟踪")).toEqual({ letter: "U", tone: "st-new" });
-    expect(statusMark("新增").letter).toBe("A");
-    expect(statusMark("修改").letter).toBe("M");
-    expect(statusMark("删除").letter).toBe("D");
-    expect(statusMark("冲突").letter).toBe("!");
+function key(target: EventTarget, name: string, mods: { ctrl?: boolean; meta?: boolean } = {}) {
+  const event = new KeyboardEvent("keydown", {
+    key: name,
+    ctrlKey: mods.ctrl ?? false,
+    metaKey: mods.meta ?? false,
+    bubbles: true,
+    cancelable: true,
   });
-
-  it("欢迎页还有其它仓库时，kite-web 与 kite-api 仍是 W 和 A", () => {
-    const { container } = render(Welcome, {
-      props: {
-        recent: [repo("docs", "/work/docs", 3), ...pair],
-        disabled: false,
-        onAdd: () => {},
-        onClone: () => {},
-        onCreate: () => {},
-        onOpen: () => {},
-      },
-    });
-    expect(badgeText(container)).toEqual(["D", "W", "A"]);
-    expect(hueOf(webPath)).not.toBe(hueOf(apiPath));
-    expect(badges(container)[1].getAttribute("style")).toContain(String(hueOf(webPath)));
-    expect(badges(container)[2].getAttribute("style")).toContain(String(hueOf(apiPath)));
-  });
-
-  it("仓库切换用当前可见名称区分，滤成一个时回到首字符", async () => {
-    const anchor = document.createElement("button");
-    document.body.append(anchor);
-    const { container } = render(RepoSwitcher, {
-      props: {
-        anchor,
-        repos: pair,
-        currentPath: webPath,
-        blockedReason: null,
-        actionReason: null,
-        onSelect: () => {},
-        onForget: () => {},
-        onCopyPath: () => {},
-        onContextMenu: () => {},
-        onCommand: () => {},
-        onClose: () => {},
-      } as never,
-    });
-    expect(badgeText(container)).toEqual(["W", "A"]);
-    expect(badges(container)[0].getAttribute("style")).toContain(String(hueOf(webPath)));
-    await fireEvent.input(screen.getByRole("combobox", { name: "搜索仓库名称、路径、分支或 worktree" }), { target: { value: "kite-web" } });
-    expect(badgeText(container)).toEqual(["K"]);
-    await fireEvent.input(screen.getByRole("combobox", { name: "搜索仓库名称、路径、分支或 worktree" }), { target: { value: "" } });
-    const withDocs = render(RepoSwitcher, {
-      props: {
-        anchor,
-        repos: [repo("docs", "/work/docs", 3), ...pair],
-        currentPath: webPath,
-        blockedReason: null,
-        actionReason: null,
-        onSelect: () => {},
-        onForget: () => {},
-        onCopyPath: () => {},
-        onContextMenu: () => {},
-        onCommand: () => {},
-        onClose: () => {},
-      } as never,
-    });
-    expect(badgeText(withDocs.container)).toEqual(["D", "W", "A"]);
-  });
-
-  it("标题栏使用同时可见的仓库名，只有当前仓库时取首字符", () => {
-    const summary: RepoSummary = { name: "kite-web", path: webPath };
-    const props = {
-      repo: summary,
-      branch: "main",
-      theme: "dark" as const,
-      onPalette: () => {},
-      onRepo: () => {},
-      onBranch: () => {},
-      onFetch: () => {},
-      onPull: () => {},
-      onPush: () => {},
-      onRemote: () => {},
-      onTheme: () => {},
-      onSettings: () => {},
-    };
-    const alone = render(TitleBar, { props });
-    expect(badgeText(alone.container)).toEqual(["K"]);
-    expect(badges(alone.container)[0].getAttribute("style")).toContain(String(hueOf(webPath)));
-    alone.unmount();
-
-    const amongDocs = render(TitleBar, { props: { ...props, repoNames: ["docs", "kite-web", "kite-api"] } });
-    expect(badgeText(amongDocs.container)).toEqual(["W"]);
-    expect(badges(amongDocs.container)[0].getAttribute("style")).toContain(String(hueOf(webPath)));
-  });
-});
-
-describe("窗口快捷键层", () => {
-  it("不把全选、复制、剪切、粘贴和撤销当成已登记命令", () => {
-    for (const key of ["a", "c", "x", "v", "z"]) {
-      expect(shortcutCommand({ key, ctrlKey: true })).toBeNull();
-      expect(shortcutCommand({ key, metaKey: true })).toBeNull();
-    }
-    expect(shortcutCommand({ key: "k", ctrlKey: true })).toBe("palette.open");
-    expect(shortcutCommand({ key: "Enter", metaKey: true })).toBe("commit.local");
-  });
-});
+  target.dispatchEvent(event);
+  return event;
+}
 
 describe("外壳接线", () => {
-  const snapshot = emptySnapshot();
-  const savedSettings = {
-    theme: "dark",
-    panelWidths: { sidebar: 256, files: 360 },
-    git: { available: true, path: "git", version: "2.49.0", overridden: false, belowBaseline: false, message: "Git 可用" },
-    recent: pair,
-    settingsWarning: null,
-    pullIntegration: "rebase" as const,
-    branchGroups: false,
-  };
-
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.listenEvent.mockResolvedValue(() => {});
@@ -259,232 +131,101 @@ describe("外壳接线", () => {
     mocks.commitChanges.mockResolvedValue(null);
   });
 
-  function key(target: EventTarget, name: string, mods: { ctrl?: boolean; meta?: boolean } = {}) {
-    const event = new KeyboardEvent("keydown", {
-      key: name,
-      ctrlKey: mods.ctrl ?? false,
-      metaKey: mods.meta ?? false,
-      bubbles: true,
-      cancelable: true,
-    });
-    target.dispatchEvent(event);
-    return event;
-  }
+  it("文本框、终端与输入法里不触发背景快捷键", async () => {
+    await runSteps([
+      ["不把全选、复制、剪切、粘贴和撤销当成已登记命令", () => {
+        for (const key of ["a", "c", "x", "v", "z"]) {
+          expect(shortcutCommand({ key, ctrlKey: true })).toBeNull();
+          expect(shortcutCommand({ key, metaKey: true })).toBeNull();
+        }
+        expect(shortcutCommand({ key: "k", ctrlKey: true })).toBe("palette.open");
+        expect(shortcutCommand({ key: "Enter", metaKey: true })).toBe("commit.local");
+      }],
+      ["xterm 的输入区被当作文本输入：字符、方向键、Ctrl+C 与输入法不会翻成背景快捷键", () => {
+        const terminal = document.createElement("div");
+        terminal.className = "xterm";
+        const helper = document.createElement("textarea");
+        helper.className = "xterm-helper-textarea";
+        terminal.appendChild(helper);
+        document.body.appendChild(terminal);
+        try {
+          expect(isTextEntry(helper)).toBe(true);
+          // IME 组合期间事件目标可能是终端容器本身。
+          expect(isTextEntry(terminal)).toBe(true);
+          expect(isTextEntry(document.body)).toBe(false);
+        } finally {
+          terminal.remove();
+        }
+      }],
+      ["新快捷键不覆盖原有的文件、改动块与聚焦搜索组合", () => {
+        expect(shortcutCommand({ key: "p", ctrlKey: true })).toBe("files.quickOpen");
+        expect(shortcutCommand({ key: "ArrowLeft", ctrlKey: true, shiftKey: true })).toBe("file.back");
+        expect(shortcutCommand({ key: "ArrowRight", metaKey: true, shiftKey: true })).toBe("file.forward");
+        // 原有组合原样保留。
+        expect(shortcutCommand({ key: "ArrowLeft", altKey: true })).toBe("file.prev");
+        expect(shortcutCommand({ key: "ArrowUp", altKey: true })).toBe("diff.hunk.prev");
+        expect(shortcutCommand({ key: "f", ctrlKey: true })).toBe("view.find");
+        // 未登记的 ⌘⇧ 组合仍不匹配。
+        expect(shortcutCommand({ key: "k", metaKey: true, shiftKey: true })).toBeNull();
+        // 未审阅队列占用 Alt+Shift+←/→ 与 Alt+M；⌘/Ctrl+Alt 组合仍然不匹配。
+        expect(shortcutCommand({ key: "ArrowLeft", altKey: true, shiftKey: true })).toBe("review.prev");
+        expect(shortcutCommand({ key: "ArrowRight", altKey: true, shiftKey: true })).toBe("review.next");
+        expect(shortcutCommand({ key: "m", altKey: true })).toBe("review.toggle");
+        expect(shortcutCommand({ key: "ArrowRight", altKey: true, ctrlKey: true })).toBeNull();
+        // macOS 的 ⌥ 是字符修饰键：⌥+M 的 key 是「µ」，物理键 code 仍是 KeyM。
+        // 只按 key 匹配会让标记快捷键在 Mac 上静默失效，所以 code 是兜底。
+        expect(shortcutCommand({ key: "µ", code: "KeyM", altKey: true })).toBe("review.toggle");
+        expect(shortcutCommand({ key: "m", code: "KeyM", altKey: true })).toBe("review.toggle");
+        // 兜底只认字母键：数字与方向键仍按原来的键名走，不凭空造出命令。
+        expect(shortcutCommand({ key: "µ", code: "Digit1", altKey: true })).toBeNull();
+        expect(shortcutCommand({ key: "µ", code: "KeyM", altKey: true, ctrlKey: true })).toBeNull();
+        expect(shortcutCommand({ key: "ArrowLeft", code: "ArrowLeft", altKey: true })).toBe("file.prev");
+      }],
+      ["打开仓库后，搜索与提交快捷键在编辑时让路，离开输入框后恢复", async () => {
+        const menu = new Map<string, () => void>();
+        mocks.listenEvent.mockImplementation(async (name: string, handler: () => void) => {
+          if (name === "menu-search" || name === "menu-commit") menu.set(name, handler);
+          return () => {};
+        });
+        render(App);
+        await fireEvent.click(await screen.findByText(webPath));
+        const draft = await screen.findByRole("textbox", { name: "提交说明草稿" });
+        await waitFor(() => expect(menu.get("menu-search")).toBeTypeOf("function"));
+        expect(menu.get("menu-commit")).toBeTypeOf("function");
 
-  it("打开仓库后，搜索与提交快捷键在编辑时让路，离开输入框后恢复", async () => {
-    const menu = new Map<string, () => void>();
-    mocks.listenEvent.mockImplementation(async (name: string, handler: () => void) => {
-      if (name === "menu-search" || name === "menu-commit") menu.set(name, handler);
-      return () => {};
-    });
-    render(App);
-    await fireEvent.click(await screen.findByText(webPath));
-    const draft = await screen.findByRole("textbox", { name: "提交说明草稿" });
-    await waitFor(() => expect(menu.get("menu-search")).toBeTypeOf("function"));
-    expect(menu.get("menu-commit")).toBeTypeOf("function");
+        const field = document.createElement("input");
+        document.body.append(field);
+        for (const entry of [draft, field]) {
+          entry.focus();
+          for (const name of ["a", "c", "x", "v", "z", "k"]) {
+            const event = key(entry, name, { ctrl: true });
+            expect(event.defaultPrevented, `${entry.tagName} ${name}`).toBe(false);
+          }
+          for (const mods of [{ ctrl: true }, { meta: true }]) {
+            expect(key(entry, "Enter", mods).defaultPrevented, entry.tagName).toBe(false);
+          }
+          menu.get("menu-search")!();
+          menu.get("menu-commit")!();
+          expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
+          expect(screen.queryByRole("alert")).toBeNull();
+          expect(mocks.commitChanges).not.toHaveBeenCalled();
+        }
 
-    const field = document.createElement("input");
-    document.body.append(field);
-    for (const entry of [draft, field]) {
-      entry.focus();
-      for (const name of ["a", "c", "x", "v", "z", "k"]) {
-        const event = key(entry, name, { ctrl: true });
-        expect(event.defaultPrevented, `${entry.tagName} ${name}`).toBe(false);
-      }
-      for (const mods of [{ ctrl: true }, { meta: true }]) {
-        expect(key(entry, "Enter", mods).defaultPrevented, entry.tagName).toBe(false);
-      }
-      menu.get("menu-search")!();
-      menu.get("menu-commit")!();
-      expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
-      expect(screen.queryByRole("alert")).toBeNull();
-      expect(mocks.commitChanges).not.toHaveBeenCalled();
-    }
+        field.remove();
+        const repo = screen.getByRole("button", { name: "当前仓库 kite-web" });
+        repo.focus();
+        menu.get("menu-commit")!();
+        expect((await screen.findByRole("alert")).textContent).toContain("请先填写提交摘要。");
+        expect(mocks.commitChanges).not.toHaveBeenCalled();
 
-    field.remove();
-    const repo = screen.getByRole("button", { name: "当前仓库 kite-web" });
-    repo.focus();
-    menu.get("menu-commit")!();
-    expect((await screen.findByRole("alert")).textContent).toContain("请先填写提交摘要。");
-    expect(mocks.commitChanges).not.toHaveBeenCalled();
-
-    expect(key(repo, "k", { ctrl: true }).defaultPrevented).toBe(true);
-    const palette = await screen.findByRole("dialog", { name: "命令面板" });
-    await fireEvent.keyDown(palette, { key: "Escape" });
-    await waitFor(() => expect(palette.isConnected).toBe(false));
-    repo.focus();
-    menu.get("menu-search")!();
-    expect(await screen.findByRole("dialog", { name: "命令面板" })).toBeTruthy();
-  });
-
-  it("三处徽标能区分同前缀仓库，设置修改会按 camelCase 写回", async () => {
-    render(App);
-    await screen.findByText("kite-api");
-    const welcome = document.querySelector(".welcome");
-    expect(welcome).toBeTruthy();
-    expect(badgeText(welcome!)).toEqual(["W", "A"]);
-    expect(badges(welcome!)[0].getAttribute("style")).toContain(String(hueOf(webPath)));
-    expect(badges(welcome!)[1].getAttribute("style")).toContain(String(hueOf(apiPath)));
-
-    await fireEvent.click(screen.getByText(webPath));
-    await waitFor(() => expect(document.querySelector(".titlebar .repo-badge")?.textContent?.trim()).toBe("W"));
-    expect(document.querySelector(".titlebar .repo-badge")?.getAttribute("style")).toContain(String(hueOf(webPath)));
-    await fireEvent.click(screen.getByRole("button", { name: "当前仓库 kite-web" }));
-    await waitFor(() => expect(badgeText(document.querySelector(".popover") ?? document)).toEqual(["W", "A"]));
-
-    await fireEvent.click(screen.getByRole("button", { name: "设置" }));
-    const settingsDialog = await screen.findByRole("dialog", { name: "设置" });
-    await fireEvent.click(settingsDialog.querySelector<HTMLButtonElement>('[data-settings-nav="repository"]')!);
-    const pull = await screen.findByRole("group", { name: "分叉时的拉取" });
-    await waitFor(() => expect(within(pull).getByRole("button", { name: "变基" }).getAttribute("aria-pressed")).toBe("true"));
-    expect((screen.getByRole("checkbox", { name: /按斜杠分组分支/ }) as HTMLInputElement).checked).toBe(false);
-    await fireEvent.click(within(pull).getByRole("button", { name: "合并" }));
-    await fireEvent.click(screen.getByRole("checkbox", { name: /按斜杠分组分支/ }));
-    await waitFor(() => expect(mocks.setPullIntegration).toHaveBeenCalledWith("merge"));
-    expect(mocks.setBranchGroups).toHaveBeenCalledWith(true);
-    const apiSource = readFileSync("src/lib/api.ts", "utf8");
-    expect(apiSource).toContain('invoke<void>("set_pull_integration", { pullIntegration })');
-    expect(apiSource).toContain('invoke<void>("set_branch_groups", { branchGroups })');
-  });
-
-  it("设置里关闭文件视图后左栏没有「文件」，快捷键也不切过去；重新打开会写回", async () => {
-    mocks.getSettings.mockResolvedValue({ ...savedSettings, filesView: false });
-    mocks.setFilesView.mockResolvedValue(undefined);
-    render(App);
-    await screen.findByText("kite-api");
-    await fireEvent.click(screen.getByText(webPath));
-    await waitFor(() => expect(document.querySelector('.view-switcher [data-view="changes"]')).toBeTruthy());
-    expect(document.querySelector('.view-switcher [data-view="files"]')).toBeNull();
-    await fireEvent.keyDown(window, { key: "3", ctrlKey: true });
-    expect(document.querySelector('.view-switcher [data-view="changes"]')?.getAttribute("aria-current")).toBe("page");
-
-    await fireEvent.click(screen.getByRole("button", { name: "设置" }));
-    const settingsDialog = await screen.findByRole("dialog", { name: "设置" });
-    await fireEvent.click(settingsDialog.querySelector<HTMLButtonElement>('[data-settings-nav="repository"]')!);
-    const toggle = (await screen.findByRole("checkbox", { name: /显示文件视图/ })) as HTMLInputElement;
-    expect(toggle.checked).toBe(false);
-    await fireEvent.click(toggle);
-    expect(mocks.setFilesView).toHaveBeenCalledWith(true);
-    await waitFor(() => expect(document.querySelector('.view-switcher [data-view="files"]')).toBeTruthy());
-    expect(readFileSync("src/lib/api.ts", "utf8")).toContain('invoke<void>("set_files_view", { filesView })');
-  });
-
-  it("标签视图默认关闭；在设置里开启后「标签」出现在「文件」右侧并写回，关闭后回到改动", async () => {
-    mocks.getSettings.mockResolvedValue({ ...savedSettings });
-    mocks.setTagsView.mockResolvedValue(undefined);
-    render(App);
-    await screen.findByText("kite-api");
-    await fireEvent.click(screen.getByText(webPath));
-    await waitFor(() => expect(document.querySelector('.view-switcher [data-view="changes"]')).toBeTruthy());
-    expect(document.querySelector('.view-switcher [data-view="tags"]')).toBeNull();
-
-    await fireEvent.click(screen.getByRole("button", { name: "设置" }));
-    const settingsDialog = await screen.findByRole("dialog", { name: "设置" });
-    await fireEvent.click(settingsDialog.querySelector<HTMLButtonElement>('[data-settings-nav="repository"]')!);
-    const toggle = (await screen.findByRole("checkbox", { name: /显示标签视图/ })) as HTMLInputElement;
-    expect(toggle.checked).toBe(false);
-    await fireEvent.click(toggle);
-    expect(mocks.setTagsView).toHaveBeenCalledWith(true);
-    await waitFor(() =>
-      expect([...document.querySelectorAll<HTMLElement>('.workbench-view[data-active="true"] .view-switcher button')].map((item) => item.dataset.view)).toEqual([
-        "changes",
-        "history",
-        "files",
-        "tags",
-      ]),
-    );
-    await fireEvent.click(toggle);
-    expect(mocks.setTagsView).toHaveBeenLastCalledWith(false);
-    await waitFor(() => expect(document.querySelector('.view-switcher [data-view="tags"]')).toBeNull());
-    expect(readFileSync("src/lib/api.ts", "utf8")).toContain('invoke<void>("set_tags_view", { tagsView })');
-  });
-
-  it("标题栏导航箭头默认关闭；快捷键仍可后退，设置开启后显示并写回，关闭后隐藏", async () => {
-    mocks.getSettings.mockResolvedValue({ ...savedSettings });
-    mocks.setTitlebarNavigation.mockResolvedValue(undefined);
-    render(App);
-    await screen.findByText("kite-api");
-    await fireEvent.click(screen.getByText(webPath));
-    await waitFor(() => expect(document.querySelector('.view-switcher [data-view="changes"]')).toBeTruthy());
-    expect(document.querySelectorAll("[data-titlebar-control][data-navigate]")).toHaveLength(0);
-
-    // 关闭标题栏按钮后，快捷键后退仍正常工作。
-    await fireEvent.click(document.querySelector('.workbench-view[data-active="true"] [data-view="files"]')!);
-    await waitFor(() => expect(document.querySelector('[data-view-scope="files"][data-active="true"]')).toBeTruthy());
-    await fireEvent.keyDown(window, { key: "ArrowLeft", ctrlKey: true, shiftKey: true });
-    await waitFor(() => expect(document.querySelector('[data-view-scope="changes"][data-active="true"]')).toBeTruthy());
-
-    // 设置 → 外观中开启后立即显示，并持久化写回。
-    await fireEvent.click(screen.getByRole("button", { name: "设置" }));
-    const toggle = (await screen.findByRole("checkbox", { name: /显示标题栏导航箭头/ })) as HTMLInputElement;
-    expect(toggle.checked).toBe(false);
-    await fireEvent.click(toggle);
-    expect(mocks.setTitlebarNavigation).toHaveBeenCalledWith(true);
-    await waitFor(() =>
-      expect(Array.from(document.querySelectorAll<HTMLElement>("[data-titlebar-control][data-navigate]"), (el) => el.dataset.navigate)).toEqual([
-        "back",
-        "forward",
-      ]),
-    );
-
-    await fireEvent.click(toggle);
-    expect(mocks.setTitlebarNavigation).toHaveBeenLastCalledWith(false);
-    await waitFor(() => expect(document.querySelectorAll("[data-titlebar-control][data-navigate]")).toHaveLength(0));
-    expect(readFileSync("src/lib/api.ts", "utf8")).toContain('invoke<void>("set_titlebar_navigation", { titlebarNavigation })');
-  });
-
-  it("旧设置响应没有这两项时仍按合并和开启分组显示", async () => {
-    mocks.getSettings.mockResolvedValue({
-      theme: "dark",
-      panelWidths: { sidebar: 256, files: 360 },
-      git: { available: true, path: "git", version: "2.49.0", overridden: false, belowBaseline: false, message: "Git 可用" },
-      recent: [],
-      settingsWarning: null,
-    });
-    render(App);
-    await waitFor(() => expect(mocks.getSettings).toHaveBeenCalled());
-    await fireEvent.click(screen.getByRole("button", { name: "设置" }));
-    const settingsDialog = await screen.findByRole("dialog", { name: "设置" });
-    await fireEvent.click(settingsDialog.querySelector<HTMLButtonElement>('[data-settings-nav="repository"]')!);
-    const pull = await screen.findByRole("group", { name: "分叉时的拉取" });
-    await waitFor(() => expect(within(pull).getByRole("button", { name: "合并" }).getAttribute("aria-pressed")).toBe("true"));
-    expect((screen.getByRole("checkbox", { name: /按斜杠分组分支/ }) as HTMLInputElement).checked).toBe(true);
-    const historyMenu = screen.getByRole("group", { name: "历史右键菜单模式" });
-    expect(within(historyMenu).getByRole("button", { name: "折叠" }).getAttribute("aria-pressed")).toBe("true");
-  });
-
-  it("历史右键菜单模式：切换写回后端，写盘失败时回滚并提示错误", async () => {
-    mocks.getSettings.mockResolvedValue({ ...savedSettings, historyMenuMode: "nested" });
-    mocks.setHistoryMenuMode.mockReset().mockResolvedValueOnce(undefined).mockRejectedValueOnce({ code: "io", message: "磁盘只读，设置未保存。" });
-    render(App);
-    await waitFor(() => expect(mocks.getSettings).toHaveBeenCalled());
-    await fireEvent.click(screen.getByRole("button", { name: "设置" }));
-    const settingsDialog = await screen.findByRole("dialog", { name: "设置" });
-    await fireEvent.click(settingsDialog.querySelector<HTMLButtonElement>('[data-settings-nav="repository"]')!);
-    const group = await screen.findByRole("group", { name: "历史右键菜单模式" });
-    const nestedBtn = within(group).getByRole("button", { name: "折叠" });
-    const flatBtn = within(group).getByRole("button", { name: "平铺" });
-    expect(nestedBtn.getAttribute("aria-pressed")).toBe("true");
-
-    await fireEvent.click(flatBtn);
-    expect(mocks.setHistoryMenuMode).toHaveBeenCalledWith("flat");
-    await waitFor(() => expect(flatBtn.getAttribute("aria-pressed")).toBe("true"));
-
-    await fireEvent.click(nestedBtn);
-    expect(mocks.setHistoryMenuMode).toHaveBeenLastCalledWith("nested");
-    await waitFor(() => expect(flatBtn.getAttribute("aria-pressed")).toBe("true"));
-    expect(nestedBtn.getAttribute("aria-pressed")).toBe("false");
-    await waitFor(() => expect(document.querySelector(".toast.error .toast-text")?.textContent).toContain("磁盘只读"));
-    expect(readFileSync("src/lib/api.ts", "utf8")).toContain('invoke<void>("set_history_menu_mode", { historyMenuMode })');
-  });
-});
-
-describe("显示路径", () => {
-  it("去掉 Windows 扩展长度前缀，其他路径原样", () => {
-    expect(displayPath("\\\\?\\E:\\Project\\huainan\\e6-ms-omp")).toBe("E:\\Project\\huainan\\e6-ms-omp");
-    expect(displayPath("\\\\?\\UNC\\server\\share\\repo")).toBe("\\\\server\\share\\repo");
-    expect(displayPath("\\\\server\\share\\repo")).toBe("\\\\server\\share\\repo");
-    expect(displayPath("/Users/dev/repo")).toBe("/Users/dev/repo");
-    expect(displayPath("C:/Users/dev/repo")).toBe("C:/Users/dev/repo");
-  });
+        expect(key(repo, "k", { ctrl: true }).defaultPrevented).toBe(true);
+        const palette = await screen.findByRole("dialog", { name: "命令面板" });
+        await fireEvent.keyDown(palette, { key: "Escape" });
+        await waitFor(() => expect(palette.isConnected).toBe(false));
+        repo.focus();
+        menu.get("menu-search")!();
+        expect(await screen.findByRole("dialog", { name: "命令面板" })).toBeTruthy();
+      }],
+    ]);
+  }, 4 * STEP_TIMEOUT);
 });

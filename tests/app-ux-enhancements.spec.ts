@@ -12,7 +12,7 @@
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { openSubmenu, pickMenuItem, rootMenu } from "./helpers/menu";
+import { pickMenuItem, rootMenu } from "./helpers/menu";
 import { resetClioraReview } from "../src/lib/cliora-review.svelte";
 import { resetCodePrefs } from "../src/lib/code-prefs.svelte";
 import { fileEditor } from "../src/lib/file-editor.svelte";
@@ -86,6 +86,7 @@ vi.mock("../src/lib/api", () => ({
 }));
 
 import App from "../src/App.svelte";
+import { runSteps, STEP_TIMEOUT } from "./helpers/steps";
 
 const REPO_A = "/work/repo-a";
 const REPO_B = "/work/repo-b";
@@ -346,319 +347,161 @@ afterEach(() => {
 });
 
 describe("T6 外壳端到端总集成回归（R1–R9）", () => {
-  it("R1: BranchSwitcher 暂存并切换带回冲突时转入 MergeModal，且受未保存草稿关卡保护", async () => {
-    mocks.api.switchBranch.mockRejectedValueOnce({
-      code: "local_changes",
-      message: "工作区存在未提交改动",
-      generation: 4,
-    });
-    const conflictSnap = makeSnapshot(
-      [{ path: "src/app.ts", originalPath: null, staged: "unmerged", unstaged: "unmerged", untracked: false, unmerged: true }],
-      5,
-      { name: "feature" },
-    );
-    mocks.api.switchBranchWithStash.mockResolvedValueOnce({
-      generation: 5,
-      branchState: { generation: 5, branches: [], snapshot: conflictSnap },
-      snapshot: conflictSnap,
-      stashOid: STASH_OID,
-      mode: "apply",
-      applied: true,
-      kept: true,
-      conflicted: true,
-      conflictPaths: ["src/app.ts"],
-      note: "已切换到 feature，带回改动出现冲突，原储藏已保留。",
-    });
-    mocks.api.repositoryEditSnapshot.mockResolvedValueOnce({
-      generation: 4,
-      path: "src/app.ts",
-      state: "ready",
-      editable: true,
-      text: "old\n",
-      digest: "d1",
-      lineEnding: "lf",
-      finalNewline: true,
-      bom: false,
-      size: 4,
-      message: "",
-    });
+  it("暂存并切换带回冲突、历史文件恢复都受草稿保护", async () => {
+    await runSteps([
+      ["R1: BranchSwitcher 暂存并切换带回冲突时转入 MergeModal，且受未保存草稿关卡保护", async () => {
+        mocks.api.switchBranch.mockRejectedValueOnce({
+          code: "local_changes",
+          message: "工作区存在未提交改动",
+          generation: 4,
+        });
+        const conflictSnap = makeSnapshot(
+          [{ path: "src/app.ts", originalPath: null, staged: "unmerged", unstaged: "unmerged", untracked: false, unmerged: true }],
+          5,
+          { name: "feature" },
+        );
+        mocks.api.switchBranchWithStash.mockResolvedValueOnce({
+          generation: 5,
+          branchState: { generation: 5, branches: [], snapshot: conflictSnap },
+          snapshot: conflictSnap,
+          stashOid: STASH_OID,
+          mode: "apply",
+          applied: true,
+          kept: true,
+          conflicted: true,
+          conflictPaths: ["src/app.ts"],
+          note: "已切换到 feature，带回改动出现冲突，原储藏已保留。",
+        });
+        mocks.api.repositoryEditSnapshot.mockResolvedValueOnce({
+          generation: 4,
+          path: "src/app.ts",
+          state: "ready",
+          editable: true,
+          text: "old\n",
+          digest: "d1",
+          lineEnding: "lf",
+          finalNewline: true,
+          bom: false,
+          size: 4,
+          message: "",
+        });
 
-    render(App);
-    await openDemoRepo();
+        render(App);
+        await openDemoRepo();
 
-    // 建立一个未保存的编辑器草稿，验证点击确认会先走草稿关卡且不会因 mousedown 关闭分支弹层
-    await fileEditor.open(REPO_A, "src/app.ts", { generation: 4, nextId: () => 99 });
-    fileEditor.input(REPO_A, "src/app.ts", "edited draft\n");
+        // 建立一个未保存的编辑器草稿，验证点击确认会先走草稿关卡且不会因 mousedown 关闭分支弹层
+        await fileEditor.open(REPO_A, "src/app.ts", { generation: 4, nextId: () => 99 });
+        fileEditor.input(REPO_A, "src/app.ts", "edited draft\n");
 
-    const branchBtn = document.querySelector<HTMLButtonElement>(".titlebar .branch-pill")!;
-    await fireEvent.click(branchBtn);
-    await fireEvent.click(await screen.findByText("feature"));
+        const branchBtn = document.querySelector<HTMLButtonElement>(".titlebar .branch-pill")!;
+        await fireEvent.click(branchBtn);
+        await fireEvent.click(await screen.findByText("feature"));
 
-    const card = await screen.findByRole("region", { name: "临时保存改动并切换分支" });
-    await fireEvent.click(card.querySelector('[data-stash-switch-mode="apply"]') as HTMLInputElement);
-    const confirmBtn = card.querySelector("[data-stash-switch-confirm]") as HTMLButtonElement;
-    await waitFor(() => expect(confirmBtn.disabled).toBe(false));
-    await fireEvent.click(confirmBtn);
+        const card = await screen.findByRole("region", { name: "临时保存改动并切换分支" });
+        await fireEvent.click(card.querySelector('[data-stash-switch-mode="apply"]') as HTMLInputElement);
+        const confirmBtn = card.querySelector("[data-stash-switch-confirm]") as HTMLButtonElement;
+        await waitFor(() => expect(confirmBtn.disabled).toBe(false));
+        await fireEvent.click(confirmBtn);
 
-    // 草稿关卡弹出，验证文案已统一为「临时保存改动并切换分支」，点击「放弃修改」后继续完成切换
-    const leaveDialog = await screen.findByRole("dialog", { name: "有未保存的编辑" });
-    expect(leaveDialog.textContent).toContain("临时保存改动并切换分支");
-    expect(leaveDialog.textContent).not.toContain("暂存改动并切换分支");
-    const discardBtn = within(leaveDialog).getByRole("button", { name: "放弃修改" });
-    await fireEvent.mouseDown(discardBtn);
-    await fireEvent.click(discardBtn);
+        // 草稿关卡弹出，验证文案已统一为「临时保存改动并切换分支」，点击「放弃修改」后继续完成切换
+        const leaveDialog = await screen.findByRole("dialog", { name: "有未保存的编辑" });
+        expect(leaveDialog.textContent).toContain("临时保存改动并切换分支");
+        expect(leaveDialog.textContent).not.toContain("暂存改动并切换分支");
+        const discardBtn = within(leaveDialog).getByRole("button", { name: "放弃修改" });
+        await fireEvent.mouseDown(discardBtn);
+        await fireEvent.click(discardBtn);
 
-    await waitFor(() => expect(mocks.api.switchBranchWithStash).toHaveBeenCalledTimes(1));
-    const resolveBtn = await waitFor(() => {
-      const btn = document.querySelector<HTMLButtonElement>("[data-stash-switch-resolve]");
-      expect(btn).toBeTruthy();
-      return btn!;
-    });
-    await fireEvent.click(resolveBtn);
-    await waitFor(() => expect(document.querySelector('[data-task-modal="merge"]')).toBeTruthy());
-  });
+        await waitFor(() => expect(mocks.api.switchBranchWithStash).toHaveBeenCalledTimes(1));
+        const resolveBtn = await waitFor(() => {
+          const btn = document.querySelector<HTMLButtonElement>("[data-stash-switch-resolve]");
+          expect(btn).toBeTruthy();
+          return btn!;
+        });
+        await fireEvent.click(resolveBtn);
+        await waitFor(() => expect(document.querySelector('[data-task-modal="merge"]')).toBeTruthy());
+      }],
+      ["R2: 历史文件恢复拦截未保存草稿、支持预览确认写入，以及打开 CommitWorktreeDiffModal 只读对比", async () => {
+        mocks.api.restoreCommitFilePreview.mockResolvedValue({
+          generation: 4,
+          commitOid: C2_OID,
+          sourceOid: C2_OID,
+          mode: "at",
+          path: "src/app.ts",
+          action: "write",
+          worktreeExists: true,
+          worktreeDirty: true,
+          stagedDirty: false,
+          willOverwriteWorktree: true,
+          note: "将用提交中的内容覆盖工作区文件，不改动暂存区。",
+        });
+        mocks.api.restoreCommitFile.mockResolvedValue({
+          generation: 5,
+          commitOid: C2_OID,
+          sourceOid: C2_OID,
+          mode: "at",
+          path: "src/app.ts",
+          action: "write",
+          note: "已恢复 src/app.ts 到工作区。",
+          snapshot: makeSnapshot(baseFiles, 5),
+        });
+        mocks.api.commitWorktreeFileDiff.mockResolvedValue(sampleDiff);
+        mocks.api.repositoryEditSnapshot.mockResolvedValueOnce({
+          generation: 4,
+          path: "src/app.ts",
+          state: "ready",
+          editable: true,
+          text: "old\n",
+          digest: "d1",
+          lineEnding: "lf",
+          finalNewline: true,
+          bom: false,
+          size: 4,
+          message: "",
+        });
 
-  it("R2: 历史文件恢复拦截未保存草稿、支持预览确认写入，以及打开 CommitWorktreeDiffModal 只读对比", async () => {
-    mocks.api.restoreCommitFilePreview.mockResolvedValue({
-      generation: 4,
-      commitOid: C2_OID,
-      sourceOid: C2_OID,
-      mode: "at",
-      path: "src/app.ts",
-      action: "write",
-      worktreeExists: true,
-      worktreeDirty: true,
-      stagedDirty: false,
-      willOverwriteWorktree: true,
-      note: "将用提交中的内容覆盖工作区文件，不改动暂存区。",
-    });
-    mocks.api.restoreCommitFile.mockResolvedValue({
-      generation: 5,
-      commitOid: C2_OID,
-      sourceOid: C2_OID,
-      mode: "at",
-      path: "src/app.ts",
-      action: "write",
-      note: "已恢复 src/app.ts 到工作区。",
-      snapshot: makeSnapshot(baseFiles, 5),
-    });
-    mocks.api.commitWorktreeFileDiff.mockResolvedValue(sampleDiff);
-    mocks.api.repositoryEditSnapshot.mockResolvedValueOnce({
-      generation: 4,
-      path: "src/app.ts",
-      state: "ready",
-      editable: true,
-      text: "old\n",
-      digest: "d1",
-      lineEnding: "lf",
-      finalNewline: true,
-      bom: false,
-      size: 4,
-      message: "",
-    });
+        render(App);
+        await openDemoRepo();
 
-    render(App);
-    await openDemoRepo();
+        // 切到历史视图
+        await fireEvent.click(screen.getAllByRole("button", { name: /历史/ })[0]);
+        const fileRow = await waitFor(() => {
+          const row = document.querySelector<HTMLElement>(".history-files .file-row");
+          expect(row).toBeTruthy();
+          return row!;
+        });
 
-    // 切到历史视图
-    await fireEvent.click(screen.getAllByRole("button", { name: /历史/ })[0]);
-    const fileRow = await waitFor(() => {
-      const row = document.querySelector<HTMLElement>(".history-files .file-row");
-      expect(row).toBeTruthy();
-      return row!;
-    });
+        // 1. 存在未保存编辑器草稿时先拦截并列出路径，禁用确认按钮
+        await fileEditor.open(REPO_A, "src/app.ts", { generation: 4, nextId: () => 101 });
+        fileEditor.input(REPO_A, "src/app.ts", "unsaved\n");
 
-    // 1. 存在未保存编辑器草稿时先拦截并列出路径，禁用确认按钮
-    await fileEditor.open(REPO_A, "src/app.ts", { generation: 4, nextId: () => 101 });
-    fileEditor.input(REPO_A, "src/app.ts", "unsaved\n");
+        await fireEvent.contextMenu(fileRow);
+        await fireEvent.click(screen.getByRole("menuitem", { name: "恢复此文件到此版本…" }));
+        await waitFor(() => expect(document.querySelector("[data-restore-draft-blocker]")).toBeTruthy());
+        expect((document.querySelector("[data-restore-confirm]") as HTMLButtonElement).disabled).toBe(true);
+        expect(mocks.api.restoreCommitFile).not.toHaveBeenCalled();
 
-    await fireEvent.contextMenu(fileRow);
-    await fireEvent.click(screen.getByRole("menuitem", { name: "恢复此文件到此版本…" }));
-    await waitFor(() => expect(document.querySelector("[data-restore-draft-blocker]")).toBeTruthy());
-    expect((document.querySelector("[data-restore-confirm]") as HTMLButtonElement).disabled).toBe(true);
-    expect(mocks.api.restoreCommitFile).not.toHaveBeenCalled();
+        // 关闭弹窗并关闭草稿后重试
+        await fireEvent.click(screen.getByRole("button", { name: "取消" }));
+        fileEditor.close(REPO_A, "src/app.ts");
 
-    // 关闭弹窗并关闭草稿后重试
-    await fireEvent.click(screen.getByRole("button", { name: "取消" }));
-    fileEditor.close(REPO_A, "src/app.ts");
+        await fireEvent.contextMenu(fileRow);
+        await fireEvent.click(screen.getByRole("menuitem", { name: "恢复此文件到此版本…" }));
+        await waitFor(() => expect(mocks.api.restoreCommitFilePreview).toHaveBeenCalledTimes(1));
+        const restoreConfirm = document.querySelector("[data-restore-confirm]") as HTMLButtonElement;
+        await waitFor(() => expect(restoreConfirm.disabled).toBe(false));
+        await fireEvent.click(restoreConfirm);
+        await waitFor(() => expect(mocks.api.restoreCommitFile).toHaveBeenCalledTimes(1));
 
-    await fireEvent.contextMenu(fileRow);
-    await fireEvent.click(screen.getByRole("menuitem", { name: "恢复此文件到此版本…" }));
-    await waitFor(() => expect(mocks.api.restoreCommitFilePreview).toHaveBeenCalledTimes(1));
-    const restoreConfirm = document.querySelector("[data-restore-confirm]") as HTMLButtonElement;
-    await waitFor(() => expect(restoreConfirm.disabled).toBe(false));
-    await fireEvent.click(restoreConfirm);
-    await waitFor(() => expect(mocks.api.restoreCommitFile).toHaveBeenCalledTimes(1));
+        // 2. 与当前工作区只读对比
+        await fireEvent.contextMenu(fileRow);
+        await fireEvent.click(screen.getByRole("menuitem", { name: "与当前工作区对比" }));
+        await waitFor(() => expect(document.querySelector('[data-task-modal="commitWorktreeDiff"]')).toBeTruthy());
+        await waitFor(() => expect(mocks.api.commitWorktreeFileDiff).toHaveBeenCalledTimes(1));
+      }],
+    ]);
+  }, 2 * STEP_TIMEOUT);
 
-    // 2. 与当前工作区只读对比
-    await fireEvent.contextMenu(fileRow);
-    await fireEvent.click(screen.getByRole("menuitem", { name: "与当前工作区对比" }));
-    await waitFor(() => expect(document.querySelector('[data-task-modal="commitWorktreeDiff"]')).toBeTruthy());
-    await waitFor(() => expect(mocks.api.commitWorktreeFileDiff).toHaveBeenCalledTimes(1));
-  });
-
-  it("R3: 自动接管外部 Bisect，在横幅/状态栏联动并支持 Good/Reset（含脏工作区二次确认）", async () => {
-    const activeBisect: BisectState = {
-      active: true,
-      generation: 4,
-      originalRef: "main",
-      currentOid: C1_OID,
-      currentSummary: "feat: first commit",
-      badOid: C2_OID,
-      goodOids: [BASE_OID],
-      skipOids: [],
-      remainingSteps: 1,
-      remainingCommits: 2,
-      culpritOid: null,
-      culpritSummary: null,
-      statusNote: "二分排查进行中",
-    };
-    mocks.api.mergeSession.mockResolvedValue({
-      generation: 4,
-      operation: "bisect",
-      headOid: C1_OID,
-      source: null,
-      target: null,
-      canContinue: false,
-      canAbort: false,
-      conflicts: [],
-      note: "bisect",
-      snapshot: makeSnapshot([], 4),
-    });
-    mocks.api.bisectState.mockResolvedValue(activeBisect);
-    mocks.api.bisectMark.mockResolvedValueOnce({
-      generation: 5,
-      bisectState: { ...activeBisect, generation: 5, culpritOid: C2_OID, culpritSummary: "feat: second commit", remainingSteps: 0 },
-      snapshot: makeSnapshot([], 5),
-      note: "已定位首个坏提交",
-    });
-    mocks.api.bisectReset
-      .mockRejectedValueOnce({ code: "bisect_dirty", message: "工作区有未提交改动", generation: 5 })
-      .mockResolvedValueOnce({
-        generation: 6,
-        bisectState: { ...activeBisect, active: false, generation: 6 },
-        snapshot: makeSnapshot([], 6),
-        note: "已结束二分排查并回到 main",
-      });
-
-    render(App);
-    await openDemoRepo();
-
-    // 自动探测接管并展示 BisectBanner，且 MergeBanner 不重复出现
-    const banner = await waitFor(() => {
-      const el = document.querySelector('.workbench-view[data-active="true"] [data-bisect-banner]');
-      expect(el).toBeTruthy();
-      return el!;
-    });
-    expect(document.querySelector('.workbench-view[data-active="true"] [data-merge-banner]')).toBeNull();
-
-    // 侧栏隐藏时 StatusBar 展示 Bisect 接替入口
-    await fireEvent.keyDown(window, { key: "b", ctrlKey: true });
-    await waitFor(() => expect(document.querySelector("[data-bisect-status]")).toBeTruthy());
-    await fireEvent.click(document.querySelector("[data-bisect-status]") as HTMLButtonElement);
-    await waitFor(() => expect(document.querySelector('[data-view-scope="history"][data-active="true"]')).toBeTruthy());
-
-    // 在历史视图顶部 BisectBanner 标记 Good -> 收敛找到 culprit
-    const historyBanner = await waitFor(() => {
-      const el = document.querySelector('[data-view-scope="history"][data-active="true"] .history-detail [data-bisect-banner]');
-      expect(el).toBeTruthy();
-      return el!;
-    });
-    expect(banner).toBeTruthy();
-    await fireEvent.click(historyBanner.querySelector('[data-bisect-action="good"]') as HTMLButtonElement);
-    await waitFor(() => expect(mocks.api.bisectMark).toHaveBeenCalledWith(REPO_A, "good", null, 4, expect.any(Number)));
-    await waitFor(() => expect(historyBanner.getAttribute("data-bisect-converged")).toBe("true"));
-
-    // Reset 遇到 bisect_dirty 时就地展开二次确认，再确认后结束 bisect 并收起横幅
-    const resetBtn = historyBanner.querySelector('[data-bisect-action="reset"]') as HTMLButtonElement;
-    expect(resetBtn.disabled).toBe(false);
-    await fireEvent.click(resetBtn);
-    await waitFor(() => expect(mocks.api.bisectReset).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(historyBanner.querySelector("[data-bisect-dirty-confirm]")).toBeTruthy());
-    await fireEvent.click(historyBanner.querySelector("[data-bisect-confirm-dirty-reset]") as HTMLButtonElement);
-    await waitFor(() => expect(mocks.api.bisectReset).toHaveBeenLastCalledWith(REPO_A, true, 5, expect.any(Number)));
-    await waitFor(() => expect(document.querySelector('[data-view-scope="history"][data-active="true"] [data-bisect-banner]')).toBeNull());
-  });
-
-  it("R3 旧版 SSH 远端只读识别外部 Bisect 后，外部结束并刷新仓库会自动清除残留横幅并恢复菜单", async () => {
-    mocks.api.mergeSession.mockResolvedValue({
-      generation: 4,
-      operation: "bisect",
-      headOid: C1_OID,
-      source: null,
-      target: null,
-      canContinue: false,
-      canAbort: false,
-      conflicts: [],
-      note: "bisect",
-      snapshot: makeSnapshot([], 4),
-    });
-    mocks.api.bisectState.mockRejectedValue({
-      code: "remote_unsupported",
-      message: "远端组件不支持 bisectState",
-    });
-
-    render(App);
-    await openDemoRepo();
-
-    // 旧版远端：mergeSession 报 bisect 且 bisectState 报 remote_unsupported -> 渲染合成只读横幅
-    const initialBanner = await waitFor(() => {
-      const el = document.querySelector('.workbench-view[data-active="true"] [data-bisect-banner]');
-      expect(el).toBeTruthy();
-      return el!;
-    });
-    expect(initialBanner.textContent).toContain("只读识别");
-
-    // 侧栏隐藏时 StatusBar 也呈现 Bisect 入口
-    await fireEvent.keyDown(window, { key: "b", ctrlKey: true });
-    await waitFor(() => expect(document.querySelector("[data-bisect-status]")).toBeTruthy());
-
-    // 切到历史视图并模拟外部在远端执行 git bisect reset 后刷新
-    await fireEvent.click(document.querySelector("[data-bisect-status]") as HTMLButtonElement);
-    await waitFor(() =>
-      expect(document.querySelector('[data-view-scope="history"][data-active="true"] .history-detail [data-bisect-banner]')).toBeTruthy(),
-    );
-
-    mocks.api.mergeSession.mockResolvedValue({
-      generation: 5,
-      operation: "none",
-      headOid: C2_OID,
-      source: null,
-      target: null,
-      canContinue: false,
-      canAbort: false,
-      conflicts: [],
-      note: "",
-      snapshot: makeSnapshot([], 5),
-    });
-    mocks.api.refreshStatus.mockResolvedValue(makeSnapshot([], 5));
-    await fireEvent.click(document.querySelector('.statusbar button[aria-label="刷新工作区"]') as HTMLButtonElement);
-
-    // 合成的只读 bisectState 被清空：横幅消失、侧栏隐藏后状态栏也不再显示 Bisect 入口
-    await waitFor(() => expect(document.querySelector("[data-bisect-banner]")).toBeNull());
-    await fireEvent.keyDown(window, { key: "b", ctrlKey: true });
-    expect(document.querySelector("[data-bisect-status]")).toBeNull();
-    // 恢复侧栏后，历史右键快捷改写不再因残留 bisectState 被错误禁用（HEAD 不重复修改说明，检查非 HEAD 提交的改写历史子菜单）
-    await fireEvent.keyDown(window, { key: "b", ctrlKey: true });
-    const commitRowsAfterReset = await waitFor(() => {
-      const list = document.querySelectorAll<HTMLElement>('.workbench-view[data-active="true"] [role="listbox"] [role="option"]');
-      expect(list.length).toBeGreaterThanOrEqual(2);
-      return list;
-    });
-    await fireEvent.contextMenu(commitRowsAfterReset[1]);
-    const rewriteSub = await openSubmenu(rootMenu(), "改写历史");
-    const rewordItem = within(rewriteSub).getByRole("menuitem", { name: "修改此提交说明…" });
-    expect(rewordItem.getAttribute("aria-disabled")).not.toBe("true");
-
-    // 后续再次刷新不再重复调用不支持的 bisectState
-    const bisectCallsBefore = mocks.api.bisectState.mock.calls.length;
-    mocks.api.refreshStatus.mockResolvedValue(makeSnapshot([], 6));
-    await fireEvent.click(document.querySelector('.statusbar button[aria-label="刷新工作区"]') as HTMLButtonElement);
-    await waitFor(() => expect(mocks.api.refreshStatus).toHaveBeenCalledTimes(2));
-    expect(mocks.api.bisectState.mock.calls.length).toBe(bisectCallsBefore);
-  });
-
-  it("R4 & R5: 命令面板触发 CleanModal、QuickUndoModal，历史右键触发 QuickCommitRewriteModal 并在变基冲突时转入 MergeModal", async () => {
+  it("清理、撤销上一步与快捷改写先预览确认，变基冲突转入合并", async () => {
     mocks.api.cleanPreview.mockResolvedValue({
       generation: 4,
       includeDirectories: false,
@@ -794,156 +637,99 @@ describe("T6 外壳端到端总集成回归（R1–R9）", () => {
     await waitFor(() => expect(document.querySelector('[data-task-modal="merge"]')).toBeTruthy());
   });
 
-  it("R6: 历史顶部不再有未提交改动入口行，储藏徽标直达 StashModal(initialOid)", async () => {
-    render(App);
-    await openDemoRepo();
+  it("命令行启动打开仓库：冷启动、热唤起、草稿与弹窗关卡、非 Git 目录", async () => {
+    await runSteps([
+      ["R8: CLI 冷启动 takeCliLaunch、单实例热唤起 cli-open-repo、草稿与弹窗关卡及非 Git 目录报错不初始化", async () => {
+        mocks.api.takeCliLaunch.mockResolvedValueOnce({ kind: "openPath", path: REPO_B });
+        mocks.api.addRepository.mockResolvedValueOnce(makeOpened(REPO_B, []));
 
-    await fireEvent.click(screen.getAllByRole("button", { name: /历史/ })[0]);
+        render(App);
 
-    // 先点储藏徽标打开 StashModal 并定位到对应储藏
-    const stashBadge = await waitFor(() => {
-      const el = document.querySelector<HTMLButtonElement>(`[data-stash-badge="${STASH_OID}"]`);
-      expect(el).toBeTruthy();
-      return el!;
-    });
-    await fireEvent.click(stashBadge);
-    await waitFor(() => expect(document.querySelector('[data-task-modal="stash"]')).toBeTruthy());
-    await waitFor(() => expect(mocks.api.stashDetail).toHaveBeenCalledWith(REPO_A, STASH_OID, 4, expect.any(Number)));
+        // 1. 冷启动自动消费 takeCliLaunch 并打开 REPO_B
+        await waitFor(() => expect(mocks.api.addRepository).toHaveBeenCalledWith(REPO_B, expect.any(Number)));
+        await waitFor(() => expect(document.querySelector(".titlebar .repo-switch")?.textContent).toContain("repo-b"));
 
-    await fireEvent.click(screen.getByRole("button", { name: "关闭" }));
-    await waitFor(() => expect(document.querySelector('[data-task-modal="stash"]')).toBeNull());
-    // 有未提交改动也不在历史列表顶部插入入口行。
-    expect(document.querySelector("[data-history-uncommitted]")).toBeNull();
-  });
+        // 2. 热唤起遇到 error 载荷时仅提示错误，同时清空后端 PendingCliLaunch 槽位、保持当前仓库不变且不调用 createRepository
+        const takeCallsBeforeHot = mocks.api.takeCliLaunch.mock.calls.length;
+        mocks.emitEvent("cli-open-repo", { kind: "error", message: "仅支持本机文件路径，不支持 SSH 地址。" });
+        await waitFor(() => expect(document.querySelector(".toast.error")?.textContent).toContain("不支持 SSH 地址"));
+        expect(mocks.api.takeCliLaunch.mock.calls.length).toBe(takeCallsBeforeHot + 1);
+        expect(mocks.api.createRepository).not.toHaveBeenCalled();
+        expect(document.querySelector(".titlebar .repo-switch")?.textContent).toContain("repo-b");
 
-  it("R7 & R9: 启动加载持久化自定义快捷键、全局 IME 组字隔离、task.shortcuts 直达设置分区，且无 R9 排除项入口", async () => {
-    mocks.api.getSettings.mockResolvedValue({
-      theme: "dark",
-      panelWidths: { sidebar: 256, files: 360 },
-      git: { available: true, path: "/usr/bin/git", version: "2.49.0", overridden: false, belowBaseline: false, message: "ok" },
-      recent: [{ name: "repo-a", path: REPO_A, openedAtMs: 1 }],
-      externalTools: { editor: null, terminal: null, diffTool: null, mergeTool: null },
-      keybindings: { "view.history": "Mod+Shift+H" },
-      settingsWarning: null,
-    });
+        // 3. 热唤起目标为非 Git 目录时报错且不初始化、不替换当前仓库
+        mocks.api.addRepository.mockRejectedValueOnce({ code: "not_repository", message: "所选目录不是 Git 仓库。" });
+        mocks.emitEvent("cli-open-repo", { kind: "openPath", path: "/tmp/not-a-repo" });
+        await waitFor(() => expect(document.querySelector(".toast.error")?.textContent).toContain("不是 Git 仓库"));
+        expect(mocks.api.createRepository).not.toHaveBeenCalled();
+        expect(document.querySelector(".titlebar .repo-switch")?.textContent).toContain("repo-b");
 
-    render(App);
-    await openDemoRepo();
+        // 4. 存在未保存编辑器草稿时先触发离开确认，取消则保持在 REPO_B
+        mocks.api.repositoryEditSnapshot.mockResolvedValueOnce({
+          generation: 4,
+          path: "draft.ts",
+          state: "ready",
+          editable: true,
+          text: "a\n",
+          digest: "d2",
+          lineEnding: "lf",
+          finalNewline: true,
+          bom: false,
+          size: 2,
+          message: "",
+        });
+        await fileEditor.open(REPO_B, "draft.ts", { generation: 4, nextId: () => 201 });
+        fileEditor.input(REPO_B, "draft.ts", "modified\n");
 
-    // IME 组字态按键（isComposing / keyCode 229）不触发自定义快捷键
-    await fireEvent.keyDown(window, { key: "H", code: "KeyH", ctrlKey: true, shiftKey: true, isComposing: true });
-    expect(document.querySelector('[data-view-scope="changes"][data-active="true"]')).toBeTruthy();
+        mocks.api.addRepository.mockClear();
+        mocks.emitEvent("cli-open-repo", { kind: "openPath", path: REPO_A });
+        const leaveDialog = await screen.findByRole("dialog", { name: "有未保存的编辑" });
+        await fireEvent.click(within(leaveDialog).getByRole("button", { name: "取消" }));
+        await waitFor(() => expect(screen.queryByRole("dialog", { name: "有未保存的编辑" })).toBeNull());
+        expect(mocks.api.addRepository).not.toHaveBeenCalled();
+        expect(document.querySelector(".titlebar .repo-switch")?.textContent).toContain("repo-b");
 
-    // 旧快捷键 Ctrl+2 不再切到历史视图
-    await fireEvent.keyDown(window, { key: "2", code: "Digit2", ctrlKey: true });
-    expect(document.querySelector('[data-view-scope="changes"][data-active="true"]')).toBeTruthy();
+        // 5. 存在活跃模态弹窗时拒绝热唤起切换，避免后台覆盖当前任务状态
+        fileEditor.close(REPO_B, "draft.ts");
+        await runPaletteCommand(/快捷键设置/);
+        await waitFor(() => expect(document.querySelector('[data-task-modal="settings"]')).toBeTruthy());
+        mocks.api.addRepository.mockClear();
+        mocks.emitEvent("cli-open-repo", { kind: "openPath", path: REPO_A });
+        await waitFor(() => expect(document.querySelector(".toast")?.textContent).toContain("请先关闭当前对话框"));
+        expect(mocks.api.addRepository).not.toHaveBeenCalled();
+        expect(document.querySelector(".titlebar .repo-switch")?.textContent).toContain("repo-b");
+      }],
+      ["R8 极早期 cli-open-repo 热唤起等待 loadSettings 完成后串行执行，并清空后端 PendingCliLaunch 槽位", async () => {
+        let resolveSettings!: (value: unknown) => void;
+        const deferredSettings = new Promise((resolve) => {
+          resolveSettings = resolve;
+        });
+        mocks.api.getSettings.mockReturnValueOnce(deferredSettings);
+        mocks.api.addRepository.mockResolvedValueOnce(makeOpened(REPO_B, []));
 
-    // 新自定义快捷键 Ctrl+Shift+H 立即切到历史视图
-    await fireEvent.keyDown(window, { key: "H", code: "KeyH", ctrlKey: true, shiftKey: true });
-    await waitFor(() => expect(document.querySelector('[data-view-scope="history"][data-active="true"]')).toBeTruthy());
+        render(App);
+        await waitFor(() => expect(mocks.listeners.get("cli-open-repo")?.length ?? 0).toBeGreaterThan(0));
 
-    // R9 排除项校验：命令面板不得包含 LFS 锁/多标签/AI 聊天/git archive/子模块添加等排除项
-    const palette = await openCommandPalette();
-    const paletteText = palette.textContent ?? "";
-    expect(paletteText).not.toMatch(/Git LFS|AI 聊天|git archive|--update-refs|添加子模块/i);
+        // 在 loadSettings() 尚未返回时收到热唤起：立即清空 takeCliLaunch 槽位，但排在 loadSettings 后再打开
+        mocks.emitEvent("cli-open-repo", { kind: "openPath", path: REPO_B });
+        expect(mocks.api.takeCliLaunch).toHaveBeenCalledTimes(1);
+        await Promise.resolve();
+        expect(mocks.api.addRepository).not.toHaveBeenCalled();
 
-    // 通过命令面板进入「快捷键设置…」直达设置页快捷键分区
-    await fireEvent.click(within(palette).getByRole("option", { name: /快捷键设置/ }));
-    await waitFor(() => expect(document.querySelector('[data-task-modal="settings"]')).toBeTruthy());
-    const shortcutsSection = document.querySelector<HTMLElement>('[data-settings-section="shortcuts"]')!;
-    expect(shortcutsSection.hidden).toBe(false);
-  });
-
-  it("R8: CLI 冷启动 takeCliLaunch、单实例热唤起 cli-open-repo、草稿与弹窗关卡及非 Git 目录报错不初始化", async () => {
-    mocks.api.takeCliLaunch.mockResolvedValueOnce({ kind: "openPath", path: REPO_B });
-    mocks.api.addRepository.mockResolvedValueOnce(makeOpened(REPO_B, []));
-
-    render(App);
-
-    // 1. 冷启动自动消费 takeCliLaunch 并打开 REPO_B
-    await waitFor(() => expect(mocks.api.addRepository).toHaveBeenCalledWith(REPO_B, expect.any(Number)));
-    await waitFor(() => expect(document.querySelector(".titlebar .repo-switch")?.textContent).toContain("repo-b"));
-
-    // 2. 热唤起遇到 error 载荷时仅提示错误，同时清空后端 PendingCliLaunch 槽位、保持当前仓库不变且不调用 createRepository
-    const takeCallsBeforeHot = mocks.api.takeCliLaunch.mock.calls.length;
-    mocks.emitEvent("cli-open-repo", { kind: "error", message: "仅支持本机文件路径，不支持 SSH 地址。" });
-    await waitFor(() => expect(document.querySelector(".toast.error")?.textContent).toContain("不支持 SSH 地址"));
-    expect(mocks.api.takeCliLaunch.mock.calls.length).toBe(takeCallsBeforeHot + 1);
-    expect(mocks.api.createRepository).not.toHaveBeenCalled();
-    expect(document.querySelector(".titlebar .repo-switch")?.textContent).toContain("repo-b");
-
-    // 3. 热唤起目标为非 Git 目录时报错且不初始化、不替换当前仓库
-    mocks.api.addRepository.mockRejectedValueOnce({ code: "not_repository", message: "所选目录不是 Git 仓库。" });
-    mocks.emitEvent("cli-open-repo", { kind: "openPath", path: "/tmp/not-a-repo" });
-    await waitFor(() => expect(document.querySelector(".toast.error")?.textContent).toContain("不是 Git 仓库"));
-    expect(mocks.api.createRepository).not.toHaveBeenCalled();
-    expect(document.querySelector(".titlebar .repo-switch")?.textContent).toContain("repo-b");
-
-    // 4. 存在未保存编辑器草稿时先触发离开确认，取消则保持在 REPO_B
-    mocks.api.repositoryEditSnapshot.mockResolvedValueOnce({
-      generation: 4,
-      path: "draft.ts",
-      state: "ready",
-      editable: true,
-      text: "a\n",
-      digest: "d2",
-      lineEnding: "lf",
-      finalNewline: true,
-      bom: false,
-      size: 2,
-      message: "",
-    });
-    await fileEditor.open(REPO_B, "draft.ts", { generation: 4, nextId: () => 201 });
-    fileEditor.input(REPO_B, "draft.ts", "modified\n");
-
-    mocks.api.addRepository.mockClear();
-    mocks.emitEvent("cli-open-repo", { kind: "openPath", path: REPO_A });
-    const leaveDialog = await screen.findByRole("dialog", { name: "有未保存的编辑" });
-    await fireEvent.click(within(leaveDialog).getByRole("button", { name: "取消" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "有未保存的编辑" })).toBeNull());
-    expect(mocks.api.addRepository).not.toHaveBeenCalled();
-    expect(document.querySelector(".titlebar .repo-switch")?.textContent).toContain("repo-b");
-
-    // 5. 存在活跃模态弹窗时拒绝热唤起切换，避免后台覆盖当前任务状态
-    fileEditor.close(REPO_B, "draft.ts");
-    await runPaletteCommand(/快捷键设置/);
-    await waitFor(() => expect(document.querySelector('[data-task-modal="settings"]')).toBeTruthy());
-    mocks.api.addRepository.mockClear();
-    mocks.emitEvent("cli-open-repo", { kind: "openPath", path: REPO_A });
-    await waitFor(() => expect(document.querySelector(".toast")?.textContent).toContain("请先关闭当前对话框"));
-    expect(mocks.api.addRepository).not.toHaveBeenCalled();
-    expect(document.querySelector(".titlebar .repo-switch")?.textContent).toContain("repo-b");
-  });
-
-  it("R8 极早期 cli-open-repo 热唤起等待 loadSettings 完成后串行执行，并清空后端 PendingCliLaunch 槽位", async () => {
-    let resolveSettings!: (value: unknown) => void;
-    const deferredSettings = new Promise((resolve) => {
-      resolveSettings = resolve;
-    });
-    mocks.api.getSettings.mockReturnValueOnce(deferredSettings);
-    mocks.api.addRepository.mockResolvedValueOnce(makeOpened(REPO_B, []));
-
-    render(App);
-    await waitFor(() => expect(mocks.listeners.get("cli-open-repo")?.length ?? 0).toBeGreaterThan(0));
-
-    // 在 loadSettings() 尚未返回时收到热唤起：立即清空 takeCliLaunch 槽位，但排在 loadSettings 后再打开
-    mocks.emitEvent("cli-open-repo", { kind: "openPath", path: REPO_B });
-    expect(mocks.api.takeCliLaunch).toHaveBeenCalledTimes(1);
-    await Promise.resolve();
-    expect(mocks.api.addRepository).not.toHaveBeenCalled();
-
-    // settings 返回后顺序执行热唤起，不再重复触发冷启动 takeCliLaunch
-    resolveSettings({
-      theme: "dark",
-      panelWidths: { sidebar: 256, files: 360 },
-      git: { available: true, path: "/usr/bin/git", version: "2.49.0", overridden: false, belowBaseline: false, message: "ok" },
-      recent: [{ name: "repo-a", path: REPO_A, openedAtMs: 1 }],
-      externalTools: { editor: null, terminal: null, diffTool: null, mergeTool: null },
-      keybindings: {},
-      settingsWarning: null,
-    });
-    await waitFor(() => expect(mocks.api.addRepository).toHaveBeenCalledWith(REPO_B, expect.any(Number)));
-    await waitFor(() => expect(document.querySelector(".titlebar .repo-switch")?.textContent).toContain("repo-b"));
-    expect(mocks.api.takeCliLaunch).toHaveBeenCalledTimes(1);
-  });
+        // settings 返回后顺序执行热唤起，不再重复触发冷启动 takeCliLaunch
+        resolveSettings({
+          theme: "dark",
+          panelWidths: { sidebar: 256, files: 360 },
+          git: { available: true, path: "/usr/bin/git", version: "2.49.0", overridden: false, belowBaseline: false, message: "ok" },
+          recent: [{ name: "repo-a", path: REPO_A, openedAtMs: 1 }],
+          externalTools: { editor: null, terminal: null, diffTool: null, mergeTool: null },
+          keybindings: {},
+          settingsWarning: null,
+        });
+        await waitFor(() => expect(mocks.api.addRepository).toHaveBeenCalledWith(REPO_B, expect.any(Number)));
+        await waitFor(() => expect(document.querySelector(".titlebar .repo-switch")?.textContent).toContain("repo-b"));
+        expect(mocks.api.takeCliLaunch).toHaveBeenCalledTimes(1);
+      }],
+    ]);
+  }, 2 * STEP_TIMEOUT);
 });

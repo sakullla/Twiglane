@@ -4,7 +4,7 @@
  */
 import type { TerminalExitEvent, TerminalOutputEvent } from "./types";
 
-/** 后端事件名：与 src-tauri/src/terminal.rs 的常量一致。 */
+/** 后端事件名：与 src-tauri/crates/twiglane-terminal/src/lib.rs 的常量一致。 */
 export const TERMINAL_OUTPUT_EVENT = "terminal-output";
 export const TERMINAL_EXIT_EVENT = "terminal-exit";
 export const TERMINAL_CLOSE_REQUESTED_EVENT = "terminal-close-requested";
@@ -13,7 +13,7 @@ export const TERMINAL_CLOSE_REQUESTED_EVENT = "terminal-close-requested";
 export const MAX_TERMINALS_PER_REPO = 12;
 /** 一个标签页里最多并排的终端数；再多每格太窄，命令输出会频繁折行。 */
 export const MAX_PANES_PER_GROUP = 4;
-/** 字号范围与缺省值：与 src-tauri/src/state.rs 的 TERMINAL_FONT_* 一致。 */
+/** 字号范围与缺省值：与 src-tauri/crates/twiglane-core/src/state.rs 的 TERMINAL_FONT_* 一致。 */
 export const TERMINAL_FONT_MIN = 9;
 export const TERMINAL_FONT_MAX = 24;
 export const TERMINAL_FONT_DEFAULT = 13;

@@ -53,4 +53,4 @@ The optional `cliora://workspace?v=2&file=<absolute-path>&repository=<member-uui
 - Wrong schema, invalid JSON, stale revision, failed lock, unreadable source: preserve source and cached data, with a retry/refresh path.
 - Shared definitions contain no application-private runtime state; each application remains usable when the other is not installed.
 
-Twiglane mirrors the normative fixtures under `tests/fixtures/workspaces/`. `src-tauri/src/workspaces.rs` implements the file/host boundary; private membership projections and favorites live in state.json v2. `src/lib/workspaces.ts` and ProjectManager/RepoSwitcher consume the projection. The source file never carries commit drafts or reading positions.
+Twiglane mirrors the normative fixtures under `tests/fixtures/workspaces/`. `src-tauri/crates/twiglane-integrations/src/workspaces.rs` implements the file/host boundary; private membership projections and favorites live in state.json v2. `src/lib/workspaces.ts` and ProjectManager/RepoSwitcher consume the projection. The source file never carries commit drafts or reading positions.

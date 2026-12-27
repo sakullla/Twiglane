@@ -92,7 +92,7 @@ export interface CommitTypeGroup {
 }
 
 /**
- * 新建标签名称校验：镜像 src-tauri/src/git/tags.rs 的 validate_tag_name，
+ * 新建标签名称校验：镜像 src-tauri/crates/twiglane-git/src/tags.rs 的 validate_tag_name，
  * 补上 git check-ref-format refs/tags/<name> 的分段规则（/ 开头结尾、//、分段以 . 开头或以 .lock 结尾），
  * 并检查本地重名。
  * 通过时返回 null，否则返回给用户看的中文原因。

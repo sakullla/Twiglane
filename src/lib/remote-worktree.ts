@@ -157,7 +157,7 @@ export type RemoteWriteRequest = RemoteWriteAction & {
 };
 
 /**
- * 桥接 op 白名单：与 `src-tauri/src/remote_worktree.rs` 的 `BRIDGE_READ_OPS` /
+ * 桥接 op 白名单：与 `src-tauri/crates/twiglane-remote/src/remote_worktree.rs` 的 `BRIDGE_READ_OPS` /
  * `BRIDGE_WRITE_OPS` 逐项一致（有单测比对两处）。未列入的 op 由后端直接拒绝，
  * 前端不得据此回退到本机 Git。
  */

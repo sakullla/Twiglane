@@ -5968,7 +5968,7 @@
 
   /**
    * 多选批量暂存或取消暂存：沿用单文件 api 逐个串行，全程占着写锁。一个文件失败不影响其它文件。
-   * stale 表示这次什么都没写（见 src-tauri/src/git/mod.rs），而且常常是批量自己引发的：
+   * stale 表示这次什么都没写（见 src-tauri/crates/twiglane-git/src/lib.rs），而且常常是批量自己引发的：
    * git add 写 .git/index，监视器防抖后推高 generation。所以收下新 generation 重试当前文件，
    * 与后端 settle_read 同样最多 6 次；还不行才说明仓库在持续变化，停下来，其余算未处理。
    */

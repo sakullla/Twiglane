@@ -122,7 +122,7 @@ Git 由 Rust 以参数数组异步启动，不经过 shell。同一仓库的写�
 - **按键不漏到工作台。** 焦点在编辑器里时，文本输入和输入法组字不会触发背景的 Git 快捷键（暂存、提交、审阅标记、视图切换等）；确认对话框打开时保存快捷键不生效。
 - **Cliora 来源不变。** 进入编辑、保存、返回都不清除 Cliora 审查来源；普通保存不会变成提交或合入结果，返回 Cliora 时如工作区仍有未提交改动会如实说明，审阅数量与保存也不代表批准。
 
-验证分层：Rust 真实文件与 Git 夹具覆盖完整快照、各类只读原因、同长度外部修改的摘要冲突、BOM/CRLF/末尾换行与权限保留、写入失败不改原文件，以及保存后 HEAD 与暂存区不变（`src-tauri/src/git/files.rs`）；前端测试与浏览器 mock（`?edit=conflict`、`?edit=fail`、`?edit=mixed`）覆盖入口边界、草稿保留、冲突与失败恢复、离开确认和按键隔离，它们不代表真实文件写入或桌面平台行为。
+验证分层：Rust 真实文件与 Git 夹具覆盖完整快照、各类只读原因、同长度外部修改的摘要冲突、BOM/CRLF/末尾换行与权限保留、写入失败不改原文件，以及保存后 HEAD 与暂存区不变（`src-tauri/crates/twiglane-git/src/files.rs`）；前端测试与浏览器 mock（`?edit=conflict`、`?edit=fail`、`?edit=mixed`）覆盖入口边界、草稿保留、冲突与失败恢复、离开确认和按键隔离，它们不代表真实文件写入或桌面平台行为。
 
 本轮没有交付：外部 IDE 交接与相关设置、多文件查找替换、自动合并外部修改、批量文件操作（一次处理多个目标），以及 LSP、补全、诊断与格式化。
 
@@ -146,7 +146,7 @@ Markdown 文件在文件视图与差异里都能只读阅读，排版预览本�
 
 正常关闭窗口时，先处理未保存的文件编辑。仍有运行中的终端时，还会弹出终端确认并列出所属仓库。取消会保持应用、shell 与命令继续运行；确认后先等待 `terminate_terminals` 结束全部 shell 及其子进程，成功后才请求关闭窗口；失败时对话框和真实错误保留，不把未结束的进程说成已经关闭。没有活动终端时不增加这项确认。终端只执行使用者明确输入的命令：打开终端、运行普通构建或完成一次不修改版本的构建，都不会自动修改版本号、创建提交、推送或建标签，也不改变现有 CI/Release 流程。
 
-验证分层：Rust 真实 PTY 测试覆盖双向 I/O、非零退出、按仓库重放、跨仓库会话与整树终止（`src-tauri/src/terminal.rs`）；前端 Vitest 与浏览器 mock 覆盖展开/收起、事件序号隔离、切换仓库附着、退出与启动/写入失败、键盘隔离和关窗取消/确认/失败，它们不代表真实桌面 WebView 或所有平台的终端行为。
+验证分层：Rust 真实 PTY 测试覆盖双向 I/O、非零退出、按仓库重放、跨仓库会话与整树终止（`src-tauri/crates/twiglane-terminal/src/lib.rs`）；前端 Vitest 与浏览器 mock 覆盖展开/收起、事件序号隔离、切换仓库附着、退出与启动/写入失败、键盘隔离和关窗取消/确认/失败，它们不代表真实桌面 WebView 或所有平台的终端行为。
 
 ## 支持范围
 
@@ -225,8 +225,9 @@ Twiglane 已接入应用内更新：启动后静默检查一次新版本，也�
 npm run check
 npm run test
 npm run build
-cargo test --manifest-path src-tauri/Cargo.toml
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --workspace --manifest-path src-tauri/Cargo.toml
+cargo test --manifest-path remote-agent/v2/Cargo.toml
+cargo clippy --workspace --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 npm run tauri build
 node scripts/generate-fixture.mjs --size S --dest /tmp/twiglane-S
 node scripts/measure-delivery.mjs
@@ -249,8 +250,9 @@ npm run tauri dev
 npm run check
 npm run test
 npm run build
-cargo test --manifest-path src-tauri/Cargo.toml
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --workspace --manifest-path src-tauri/Cargo.toml
+cargo test --manifest-path remote-agent/v2/Cargo.toml
+cargo clippy --workspace --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
 
 只调界面样式时，可以不启动 Tauri，用内置的模拟数据在浏览器里预览（`scripts/ui-preview/`，不参与构建，也不代表真实 Git 行为）：

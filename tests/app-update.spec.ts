@@ -7,7 +7,7 @@ import { resetUpdateState, setUpdateOffer, updateState, watchUpdateAvailable } f
 /* ------------------------------------------------------------------ *
  * 应用内更新（R1/R2）：事件 → 共享 offer store → 设置弹窗「应用更新」分区。
  * 手法循 tests/app-shell.spec.ts 的 vi.mock("../src/lib/api") + vi.hoisted
- * 与 tests/modal.spec.ts 的直接 render(SettingsModal)；updater/process 插件
+ * 与直接 render(SettingsModal)；updater/process 插件
  * 以叶子模块为单位整体 mock，事件负载与下载回调由测试注入。
  * ------------------------------------------------------------------ */
 
@@ -80,7 +80,7 @@ function fakeUpdate(overrides: Partial<{ version: string; body: string; download
   };
 }
 
-/** 直接渲染设置弹窗的最小 props（tests/modal.spec.ts 先例）。 */
+/** 直接渲染设置弹窗的最小 props。 */
 function renderSettings(options: { section?: "update" | null } = {}) {
   const view = render(SettingsModal, {
     props: {

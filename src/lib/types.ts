@@ -2382,7 +2382,7 @@ export type CliLaunchRequest =
   | { kind: "error"; message: string };
 
 /* ------------------------------------------------------------------ *
- * 标签、配置、外部工具补强与 UI/UX 打磨：契约类型（与 src-tauri/src/model.rs 同形）
+ * 标签、配置、外部工具补强与 UI/UX 打磨：契约类型（与 src-tauri/crates/twiglane-core/src/model.rs 同形）
  * ------------------------------------------------------------------ */
 
 /** R5：标签签名验证状态。 */

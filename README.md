@@ -121,7 +121,7 @@ npm ci
 npm run tauri dev       # 开发运行
 npm run preview:ui      # 只预览界面（模拟数据，http://127.0.0.1:1430）
 npm run check && npm test
-cargo test --manifest-path src-tauri/Cargo.toml
+cargo test --workspace --manifest-path src-tauri/Cargo.toml
 npm run tauri build     # 打包
 ```
 

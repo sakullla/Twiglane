@@ -177,7 +177,7 @@ v2 产物是原生二进制，必须按目标 `system`/`architecture` 选择，�
 - 清单由 `scripts/remote-worktree/agent-v2-manifest.mjs` 生成：`--write <目录>` 为每个
   `<system>-<arch>/twiglane-agent-v2` 计算摘要并要求同名 `.sig` 签名；
   `--check <目录>` 只核对已有清单与文件是否一致（可用于 CI 与本地复核）。
-- 本机回归：`cargo test --manifest-path src-tauri/Cargo.toml remote_ssh` 用 `ssh` 替身在临时
+- 本机回归：`cargo test --manifest-path src-tauri/Cargo.toml -p twiglane-remote remote_ssh` 用 `ssh` 替身在临时
   HOME 下真实执行探测、上传、摘要核对和原子替换；`npm test` 覆盖设置界面与前端命令契约
   （`tests/remote-ssh-settings.spec.ts`、`tests/remote-host-sync.spec.ts`）。
 - 真实 SSH 双主机、弱网与已签名安装包的验收属于 T9/Delivery 的集成证据；当前仓库没有该环境，

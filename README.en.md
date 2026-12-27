@@ -102,7 +102,7 @@ npm ci
 npm run tauri dev
 npm run preview:ui      # mocked UI preview at http://127.0.0.1:1430
 npm run check && npm test
-cargo test --manifest-path src-tauri/Cargo.toml
+cargo test --workspace --manifest-path src-tauri/Cargo.toml
 npm run tauri build
 ```
 

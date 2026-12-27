@@ -46,7 +46,7 @@ jobs:
   rust:
     name: Rust tests and clippy
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -64,15 +64,33 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri -> target
+          workspaces: |
+            src-tauri -> target
+            remote-agent/v2 -> target
           cache-workspace-crates: true
           cache-bin: false
       - name: Test
         timeout-minutes: 15
-        run: /usr/bin/time -v timeout --signal=TERM --kill-after=15s 12m cargo test --locked --manifest-path src-tauri/Cargo.toml -- --test-threads=4
+        run: /usr/bin/time -v timeout --signal=TERM --kill-after=15s 12m cargo test --locked --workspace --manifest-path src-tauri/Cargo.toml -- --test-threads=4
+      - name: Test remote agent
+        timeout-minutes: 10
+        run: cargo test --locked --manifest-path remote-agent/v2/Cargo.toml -- --test-threads=4
+      - name: Test bundled legacy remote agent
+        timeout-minutes: 5
+        run: python3 tests/remote-agent/test_agent.py
+      - name: Setup Node for the test count
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+      - name: Check total test count
+        timeout-minutes: 5
+        run: npm ci --prefer-offline --no-audit --no-fund && node scripts/count-tests.mjs
       - name: Clippy
         timeout-minutes: 10
-        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --workspace --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path remote-agent/v2/Cargo.toml --all-targets -- -D warnings
 
   rust-macos:
     name: Rust macOS check and clippy
@@ -89,18 +107,22 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri -> target
+          workspaces: |
+            src-tauri -> target
+            remote-agent/v2 -> target
           cache-workspace-crates: true
           cache-bin: false
       - name: Check macOS target
-        run: cargo check --locked --manifest-path src-tauri/Cargo.toml --target aarch64-apple-darwin
+        run: cargo check --locked --workspace --manifest-path src-tauri/Cargo.toml --target aarch64-apple-darwin
       - name: Clippy macOS target
-        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --target aarch64-apple-darwin --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --manifest-path src-tauri/Cargo.toml --target aarch64-apple-darwin --all-targets -- -D warnings
+      - name: Clippy remote agent
+        run: cargo clippy --locked --manifest-path remote-agent/v2/Cargo.toml --target aarch64-apple-darwin --all-targets -- -D warnings
 
   rust-windows:
     name: Rust Windows tests and clippy
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -115,10 +137,16 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri -> target
+          workspaces: |
+            src-tauri -> target
+            remote-agent/v2 -> target
           cache-workspace-crates: true
           cache-bin: false
       - name: Test
-        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+        run: cargo test --locked --workspace --manifest-path src-tauri/Cargo.toml
+      - name: Test remote agent
+        run: cargo test --locked --manifest-path remote-agent/v2/Cargo.toml
       - name: Clippy
-        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - name: Clippy remote agent
+        run: cargo clippy --locked --manifest-path remote-agent/v2/Cargo.toml --all-targets -- -D warnings

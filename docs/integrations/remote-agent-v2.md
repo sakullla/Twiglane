@@ -2,9 +2,8 @@
 
 日期：2026-11-21
 
-v2 是远端执行面，不是第二套 Git 实现：二进制直接编译桌面端同一批 Rust 源文件
-（`src-tauri/src/model.rs`、`src-tauri/src/git/**`、`state.rs`、`shutdown.rs`、
-`atomic.rs`、`watch.rs`），所以仓库模型、命令构造、状态解析、行统计、暂存/提交的写入顺序、
+v2 是远端执行面，不是第二套 Git 实现：它以路径依赖使用与桌面端相同的包
+（`src-tauri/crates/` 下的 `twiglane-core`、`twiglane-git`、`twiglane-terminal`），所以仓库模型、命令构造、状态解析、行统计、暂存/提交的写入顺序、
 代次校验与错误分类与本地后端同源。桌面专属的部分（Tauri 入口、`lib.rs` 命令层、终端、更新、
 变更请求、Cliora 接入、项目工作区）不进入远端进程。
 
@@ -276,7 +275,7 @@ v1 的安装、版本握手和写入记录保持可读；v2 不读取也不 rein
    成功改为 `completed`，失败记 `failed` 与该阶段的真实错误码。
 6. 读一次新状态并与结果一起返回，客户端不需要再补一次 status。
 
-锁的取用与回收按当前实现如实描述（`src-tauri/src/git/gate.rs`）：
+锁的取用与回收按当前实现如实描述（`src-tauri/crates/twiglane-git/src/gate.rs`）：
 
 - 取锁用 `create_new` 创建 `twiglane-agent-v2.lock`，写入 `pid` 与毫秒时间戳并 fsync；拿不到就在
   10 秒内每 25 ms 重试一次，仍拿不到返回 `write_locked`，不改动仓库。进程正常结束时 `Drop` 删除锁文件。
@@ -372,16 +371,16 @@ v2 不复制 Git 语义，而是编译同一批桌面源文件，所以「同效
 | 在途远程命令的取消 | `git::schedule`（`cancel_remote`）+ `git::runner` | `cancel_stops_an_in_flight_fetch_and_leaves_the_result_unknown` |
 | 文件树、正文分页、路径/全文搜索、内容版本 | `git::files` | `file_tree_content_and_search_reuse_the_local_dtos`、`file_writes_stay_inside_the_worktree` |
 | 文件保存与目录写入（创建/复制/移动/删除） | `git::files` + 写锁与回执 | `saving_a_file_requires_the_expected_content_version`、`folder_writes_create_copy_move_and_delete_leave_receipts` |
-| 资源预览与 Markdown 来源/资源 | `git::preview`、`git::document` | 同一批用例里经共享实现返回 `FilePreview`；桌面侧由 `cargo test --manifest-path src-tauri/Cargo.toml git::` 覆盖 |
+| 资源预览与 Markdown 来源/资源 | `git::preview`、`git::document` | 同一批用例里经共享实现返回 `FilePreview`；桌面侧由 `cargo test --manifest-path src-tauri/Cargo.toml -p twiglane-git` 覆盖 |
 | 变化事件（合并、序号、降级） | `remote-agent/v2/src/events.rs`（notify） | `change_events_carry_repo_and_merge_bursts`、`watch_unavailable_degrades_to_explicit_refresh_only` |
 | 变化事件游标的越界边界 | `remote-agent/v2/src/events.rs`（饱和算术） | `an_out_of_range_event_cursor_is_answered_without_panicking`（`after:u64::MAX` 回可控结果且进程仍可服务） |
-| 远端 PTY 会话 | `src-tauri/src/terminal.rs`（与桌面同一份 PTY/重放/背压） | `remote_pty_supports_create_attach_input_resize_restart_and_close`、`a_reconnected_agent_reports_previous_pty_sessions_as_unknown` |
-| 终端会话的仓库归属（含 `terminalClose`） | `src-tauri/src/terminal.rs`（`repo_of`）+ 协议分派 | `terminal_close_cannot_reach_a_session_from_another_repository`（跨仓库关闭被拒、会话仍可附着与输入） |
+| 远端 PTY 会话 | `src-tauri/crates/twiglane-terminal/src/lib.rs`（与桌面同一份 PTY/重放/背压） | `remote_pty_supports_create_attach_input_resize_restart_and_close`、`a_reconnected_agent_reports_previous_pty_sessions_as_unknown` |
+| 终端会话的仓库归属（含 `terminalClose`） | `src-tauri/crates/twiglane-terminal/src/lib.rs`（`repo_of`）+ 协议分派 | `terminal_close_cannot_reach_a_session_from_another_repository`（跨仓库关闭被拒、会话仍可附着与输入） |
 | 执行字段边界 | 协议分派 | `every_op_rejects_execution_fields`、`an_oversized_request_is_rejected_without_execution` |
 
 每条断言都读取真实 Git（`rev-parse`、`rev-list`、文件内容、`status`），而不是只看 DTO 字段，
 因此「远端返回本地同名 DTO」与「远端真的执行了这次 Git」是分别被验证的两件事。同一批共享源文件
-也由桌面端的 `cargo test --manifest-path src-tauri/Cargo.toml git::` 覆盖，两边跑的是同一份实现。
+也由桌面端的 `cargo test --manifest-path src-tauri/Cargo.toml -p twiglane-git` 覆盖，两边跑的是同一份实现。
 
 跨两端的共享行为清单在 `tests/fixtures/remote-parity/scenarios.json`：每个场景有稳定的 `id`、
 步骤和 `expect`（文件内容、次数、错误码这类稳定值）。远端侧由

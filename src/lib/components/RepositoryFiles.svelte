@@ -38,6 +38,8 @@
     onOpenCommit?: (oid: string) => void;
     /** 从文件进入它的 staged / unstaged 改动：切换视图由外壳负责。 */
     onOpenDiff?: (path: string, side: DiffSide) => void;
+    /** 外壳提供的阅读入口（例如专注阅读），并入文件「更多」菜单。 */
+    readingEntries?: () => import("./ContextMenu.svelte").ContextMenuEntry[];
     /** 在系统文件管理器中定位：经 App 的 reveal_path 后端（守仓库边界、无 shell）。 */
     onReveal?: (path: string, directory: boolean) => void;
     remote?: boolean;
@@ -103,6 +105,7 @@
     onFileHistory,
     onOpenCommit,
     onOpenDiff,
+    readingEntries,
     onReveal,
     remote = false,
     onOpenDefault,
@@ -615,6 +618,7 @@
     {onGeneration}
     onFileHistory={onFileHistory}
     onOpenDiff={onOpenDiff}
+    {readingEntries}
     onRevealPath={(path) => { rememberFile(path); return store.locate(path, null); }}
     includeIgnored={store.includeIgnored}
     searchPanelOpen={searchMode !== "none"}

@@ -1022,10 +1022,13 @@ async function main() {
         }
         if (wants("files-markdown-toc")) {
           if (full) await shot("files-markdown", "markdown", "Markdown 默认排版预览");
-          const toggle = '.files-view button[aria-label="文档目录"]';
           try {
-            await waitFor(cdp, sessionId, `Boolean(document.querySelector(${JSON.stringify(toggle)}))`, "文档目录开关");
-            await evaluate(cdp, sessionId, click(toggle));
+            const more = '.files-view button[aria-label="更多文件操作"]';
+            const item = '.context-menu [aria-label="文档目录"]';
+            await waitFor(cdp, sessionId, `Boolean(document.querySelector(${JSON.stringify(more)}))`, "文件更多菜单");
+            await evaluate(cdp, sessionId, click(more));
+            await waitFor(cdp, sessionId, `Boolean(document.querySelector(${JSON.stringify(item)}))`, "文档目录入口");
+            await evaluate(cdp, sessionId, click(item));
             await waitFor(cdp, sessionId, "Boolean(document.querySelector('.files-view .md-outline button'))", "文档目录");
             await shot("files-markdown-toc", "markdown", "Markdown 正文与展开的标题目录");
           } catch (error) {

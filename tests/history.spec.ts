@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { diffTool, useDiffTool } from "./helpers/diff-tools";
 import { createRawSnippet, tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { codePrefs, resetCodePrefs, setDiffLayout } from "../src/lib/code-prefs.svelte";
@@ -2480,6 +2481,8 @@ describe("提交详情的上一个、下一个文件（R20）", () => {
   it("从单文件进入全部文件后，折叠不被定位逻辑抢回，下一个文件仍能定位并展开", async () => {
     const scrollIntoView = vi.fn();
     Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scrollIntoView });
+    // 「更多」菜单获得焦点时也会调用 scrollIntoView，这里只数文件块的定位。
+    const locates = () => (scrollIntoView.mock.contexts as HTMLElement[]).filter((node) => node.dataset.path);
     const flush = async () => {
       await tick();
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -2491,17 +2494,17 @@ describe("提交详情的上一个、下一个文件（R20）", () => {
       await waitFor(() => expect(selectedFile()).toBe("a.ts"));
       await fireEvent.click(screen.getByRole("button", { name: /全部文件/ }));
       await waitFor(() => expect(expanded()).toBe(3));
-      await waitFor(() => expect(scrollIntoView).toHaveBeenCalledTimes(1));
-      const located = () => (scrollIntoView.mock.contexts.at(-1) as HTMLElement | undefined)?.dataset.path;
+      await waitFor(() => expect(locates()).toHaveLength(1));
+      const located = () => locates().at(-1)?.dataset.path;
       expect(located(), "进入时定位到当前文件").toBe("a.ts");
 
       // 全部收起：焦点文件也收得起来。
-      await fireEvent.click(screen.getByRole("button", { name: "全部收起" }));
+      await useDiffTool("全部收起");
       await flush();
       expect(expanded()).toBe(0);
-      expect(scrollIntoView).toHaveBeenCalledTimes(1);
+      expect(locates()).toHaveLength(1);
 
-      await fireEvent.click(screen.getByRole("button", { name: "展开全部" }));
+      await useDiffTool("展开全部");
       await flush();
       expect(expanded()).toBe(3);
 
@@ -2514,17 +2517,17 @@ describe("提交详情的上一个、下一个文件（R20）", () => {
       await flush();
       expect(expanded()).toBe(1);
       expect(host.scrollTop).toBe(1063);
-      expect(scrollIntoView).toHaveBeenCalledTimes(1);
+      expect(locates()).toHaveLength(1);
 
       // 换目标才再定位：下一个文件展开并滚到 b.ts，再下一个展开已收起的 c.ts。
       const next = within(document.querySelector<HTMLElement>(".commit-facts")!).getByRole("button", { name: "下一个文件" });
       await fireEvent.click(next);
       await flush();
-      expect(scrollIntoView).toHaveBeenCalledTimes(2);
+      expect(locates()).toHaveLength(2);
       expect(located()).toBe("b.ts");
       await fireEvent.click(next);
       await flush();
-      expect(scrollIntoView).toHaveBeenCalledTimes(3);
+      expect(locates()).toHaveLength(3);
       expect(located()).toBe("c.ts");
       expect(screen.getByRole("button", { name: "收起 c.ts" }).getAttribute("aria-expanded")).toBe("true");
       expect(screen.getByRole("button", { name: "展开 a.ts" })).toBeTruthy();
@@ -3111,8 +3114,8 @@ describe("提交里的文档阅读与引用收起（R5）", () => {
     commitFileDiff.mockResolvedValue({ ...diff, path: mdPath, document: mdSides });
     const onReadDocument = vi.fn();
     render(HistoryPanel, { props: { ...panelProps(), onReadDocument } });
-    const entry = await screen.findByRole("button", { name: "阅读文档" });
-    await fireEvent.click(entry);
+    await waitFor(() => expect(document.querySelector(".diff-more-btn")).toBeTruthy());
+    const entry = await useDiffTool("阅读文档");
     expect(onReadDocument).toHaveBeenCalledWith(mdSides, "new", entry);
   });
 
@@ -3139,7 +3142,7 @@ describe("提交里的文档阅读与引用收起（R5）", () => {
     expect(onReadDocument).toHaveBeenCalledWith(mdSides, "new", entry);
   });
 
-  it("仅 1–3 个引用时不渲染收起引用按钮，>=4 个引用时才提供折叠/展开且跨提交保持用户选择", async () => {
+  it("列表折叠为 +N 时详情铺开全部引用；列表已写全时详情不重复；收起选择跨提交保持", async () => {
     // 合并 main + origin/main 后共 4 个引用胶囊：满足 >=4 折叠阈值。
     const fourRefs = [
       { name: "main", kind: "branch" as const, current: true },
@@ -3163,13 +3166,9 @@ describe("提交里的文档阅读与引用收起（R5）", () => {
     commitFileDiff.mockResolvedValue({ ...diff, path: "notes.txt" });
     render(HistoryPanel, { props: panelProps() });
 
-    // >=4 个引用默认收起，显示「引用 4」，点击可展开。
-    const expandBtn = await screen.findByRole("button", { name: /展开提交引用/ });
-    expect(expandBtn.textContent).toContain("引用 4");
-    expect(document.querySelectorAll(".commit-byline .ref-pill").length).toBe(0);
-
-    await fireEvent.click(expandBtn);
-    expect(screen.getByRole("button", { name: "收起提交引用" })).toBeTruthy();
+    // 列表把其中一个折叠成 +N：详情默认直接写全，不用先展开。
+    await screen.findByRole("button", { name: "收起提交引用" });
+    expect(document.querySelector('[role="option"][aria-selected="true"] [data-ref-more]')).toBeTruthy();
     expect(document.querySelectorAll(".commit-byline .ref-pill").length).toBe(4);
 
     await fireEvent.click(screen.getByRole("button", { name: "收起提交引用" }));
@@ -3182,11 +3181,12 @@ describe("提交里的文档阅读与引用收起（R5）", () => {
     expect(screen.getByRole("button", { name: /展开提交引用/ }).textContent).toContain("引用 4");
     expect(document.querySelectorAll(".commit-byline .ref-pill").length).toBe(0);
 
-    // 切到仅 3 个引用的提交：不渲染收起按钮且 3 个引用直接完整展示。
+    // 切到列表已写全 3 个引用的提交：详情不重复，也没有收起按钮。
     await fireEvent.click(screen.getByRole("option", { name: /commit-2/ }));
     await waitFor(() => expect(screen.getByRole("heading", { name: "commit-2" })).toBeTruthy());
     expect(screen.queryByRole("button", { name: /提交引用/ })).toBeNull();
-    expect(document.querySelectorAll(".commit-byline .ref-pill").length).toBe(3);
+    expect(document.querySelectorAll(".commit-byline .ref-pill").length).toBe(0);
+    expect(screen.getByRole("option", { name: /commit-2/ }).querySelectorAll(".ref-pill").length).toBe(3);
 
     // 回到 >=4 引用的提交：仍保持收起状态并可展开。
     await fireEvent.click(screen.getByRole("option", { name: /commit-0/ }));
@@ -3195,7 +3195,7 @@ describe("提交里的文档阅读与引用收起（R5）", () => {
     expect(document.querySelectorAll(".commit-byline .ref-pill").length).toBe(4);
   });
 
-  it("收起引用后切到 1–3 引用提交，引用仍然可见，回到 >=4 引用提交仍可再展开", async () => {
+  it("收起引用后隐藏列表：1–3 个引用仍直接可见，回到多引用提交仍可再展开", async () => {
     const many = [
       { name: "main", kind: "branch" as const, current: true },
       { name: "release", kind: "branch" as const, current: false },
@@ -3214,13 +3214,12 @@ describe("提交里的文档阅读与引用收起（R5）", () => {
       selectedParent: "parent", files: [{ path: "notes.txt", originalPath: null, status: "modified", additions: 1, deletions: 0 }],
     }));
     commitFileDiff.mockResolvedValue({ ...diff, path: "notes.txt" });
-    render(HistoryPanel, { props: panelProps() });
-    // 默认 4 个引用收起，先展开再手动收起以记录用户偏好。
-    await fireEvent.click(await screen.findByRole("button", { name: /展开提交引用/ }));
-    await fireEvent.click(screen.getByRole("button", { name: "收起提交引用" }));
+    render(HistoryPanel, { props: { ...panelProps(), listHidden: true } });
+    // 手动收起以记录用户偏好。
+    await fireEvent.click(await screen.findByRole("button", { name: "收起提交引用" }));
     expect(document.querySelectorAll(".commit-byline .ref-pill").length).toBe(0);
 
-    // <=3 引用提交上收起状态不生效：2 个标签照常显示，且不渲染多余开关。
+    // 列表隐藏时由详情给出引用；<=3 引用提交上收起状态不生效：2 个标签照常显示，且不渲染多余开关。
     await fireEvent.click(screen.getByRole("option", { name: /commit-1/ }));
     await waitFor(() => expect(screen.getByRole("heading", { name: "commit-1" })).toBeTruthy());
     const pills = document.querySelectorAll<HTMLElement>(".commit-byline .ref-pill");
@@ -3234,6 +3233,54 @@ describe("提交里的文档阅读与引用收起（R5）", () => {
     expect(document.querySelectorAll(".commit-byline .ref-pill").length).toBe(0);
     await fireEvent.click(screen.getByRole("button", { name: /展开提交引用/ }));
     expect(document.querySelectorAll(".commit-byline .ref-pill").length).toBe(4);
+  });
+});
+
+describe("历史详情：列表读不全引用时由详情补全", () => {
+  const longName = "feature/2026-very-long-branch-name-for-release";
+  function setupRefs(labels: HistoryCommit["labels"], extra: Record<string, unknown> = {}) {
+    const row = commit(0, { labels });
+    historyPage.mockResolvedValue({ generation: 3, query: "", offset: 0, pageSize: 100, hasMore: false, state: "ok", commits: [row] });
+    commitDetail.mockResolvedValue({
+      generation: 3, commit: row, body: "", root: false, merge: false, selectedParent: "parent",
+      files: [{ path: "notes.txt", originalPath: null, status: "modified", additions: 1, deletions: 0 }],
+    });
+    commitFileDiff.mockResolvedValue({ ...diff, path: "notes.txt" });
+    return render(HistoryPanel, { props: { ...panelProps(), ...extra } });
+  }
+  const detailRefs = () => [...document.querySelectorAll(".commit-head .ref-pill")].map((pill) => pill.textContent?.trim());
+  const ready = () => waitFor(() => expect(screen.getByRole("heading", { name: "commit-0" })).toBeTruthy());
+
+  it("列表写全时详情不重复；隐藏列表后详情补上", async () => {
+    const view = setupRefs([{ name: "release", kind: "branch", current: false }]);
+    await ready();
+    expect(detailRefs()).toEqual([]);
+    await view.rerender({ ...panelProps(), listHidden: true });
+    expect(detailRefs()).toEqual(["release"]);
+  });
+
+  it("放大详情后列表不可见，详情给出引用", async () => {
+    setupRefs([{ name: "release", kind: "branch", current: false }]);
+    await ready();
+    expect(detailRefs()).toEqual([]);
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-history-focus-detail]")!);
+    await waitFor(() => expect(detailRefs()).toEqual(["release"]));
+  });
+
+  it("首个引用名过长、在列表里被中间省略时，详情写出全名", async () => {
+    setupRefs([{ name: longName, kind: "branch", current: false }]);
+    await ready();
+    await waitFor(() => expect(detailRefs()).toEqual([longName]));
+  });
+
+  it("引用超过 8 个时先收成计数，仍可一步展开读全", async () => {
+    setupRefs(Array.from({ length: 10 }, (_, index) => ({ name: `v${index}.0`, kind: "tag" as const, current: false })));
+    await ready();
+    expect(detailRefs()).toEqual([]);
+    const expand = screen.getByRole("button", { name: /展开提交引用/ });
+    expect(expand.textContent).toContain("引用 10");
+    await fireEvent.click(expand);
+    expect(detailRefs()).toHaveLength(10);
   });
 });
 
@@ -3695,38 +3742,34 @@ describe("历史全部文件：布局持久化、自动换行与统一复制反�
     });
     await waitFor(() => expect(container.querySelector(".history-multi .diff [data-line]")).toBeTruthy());
 
-    const splitBtn = within(head).getByRole("button", { name: "并排" });
-    const unifiedBtn = within(head).getByRole("button", { name: "统一" });
-    expect(splitBtn.getAttribute("aria-pressed")).toBe("true");
-    expect(unifiedBtn.getAttribute("aria-pressed")).toBe("false");
+    expect((await diffTool("并排视图", head))?.on).toBe(true);
+    expect((await diffTool("统一视图", head))?.on).toBe(false);
     expect(container.querySelector(".history-multi .side-cell")).toBeTruthy();
 
     // 切换为统一布局：写入 codePrefs 与 localStorage
-    await fireEvent.click(unifiedBtn);
+    await useDiffTool("统一视图", head);
     expect(codePrefs.diffLayout).toBe("unified");
     expect(JSON.parse(localStorage.getItem("twiglane.codePrefs") ?? "{}").diffLayout).toBe("unified");
-    expect(unifiedBtn.getAttribute("aria-pressed")).toBe("true");
+    expect((await diffTool("统一视图", head))?.on).toBe(true);
     await waitFor(() => expect(container.querySelector(".history-multi .diff-line.add")).toBeTruthy());
 
     // 外部修改 codePrefs.diffLayout：无需重新挂载即可实时同步
     setDiffLayout("split");
-    await waitFor(() => expect(splitBtn.getAttribute("aria-pressed")).toBe("true"));
+    await tick();
+    expect((await diffTool("并排视图", head))?.on).toBe(true);
 
     // 自动换行按钮同步 codePrefs.diffWrap 与内部 .diff-wrap 类
-    const wrapBtn = within(head).getByRole("button", { name: "自动换行" });
-    expect(wrapBtn.getAttribute("aria-pressed")).toBe("false");
-    expect(wrapBtn.getAttribute("title")).toBe("自动换行");
+    expect((await diffTool("自动换行", head))?.on).toBe(false);
     expect(container.querySelector(".history-multi .diff-scroll.diff-wrap")).toBeNull();
 
-    await fireEvent.click(wrapBtn);
+    await useDiffTool("自动换行", head);
     expect(codePrefs.diffWrap).toBe(true);
-    expect(wrapBtn.getAttribute("aria-pressed")).toBe("true");
-    expect(wrapBtn.getAttribute("title")).toBe("关闭自动换行");
+    expect((await diffTool("自动换行", head))?.on).toBe(true);
     await waitFor(() => expect(container.querySelector(".history-multi .diff-scroll.diff-wrap")).toBeTruthy());
 
-    await fireEvent.click(wrapBtn);
+    await useDiffTool("自动换行", head);
     expect(codePrefs.diffWrap).toBe(false);
-    expect(wrapBtn.getAttribute("aria-pressed")).toBe("false");
+    expect((await diffTool("自动换行", head))?.on).toBe(false);
     await waitFor(() => expect(container.querySelector(".history-multi .diff-scroll.diff-wrap")).toBeNull());
   });
 
@@ -4328,8 +4371,7 @@ describe("R1 / R14 / R19 引用胶囊、标签操作、外部对比与紧凑头�
     checkoutCommit.mockResolvedValue({ ...opened.snapshot, generation: 4 });
     const { row, props } = setup({ onRevealTag, onCreateBranchFrom });
     await waitFor(() => expect(screen.getByRole("heading", { name: "commit-0" })).toBeTruthy());
-    // 4 个引用默认收起，展开后标签胶囊是可聚焦的按钮。
-    await fireEvent.click(screen.getByRole("button", { name: /展开提交引用/ }));
+    // 列表折叠了部分引用，详情直接铺开；标签胶囊是可聚焦的按钮。
     const tagPill = document.querySelector<HTMLButtonElement>('.commit-byline [data-ref-pill="v1.0"]')!;
     expect(tagPill.tagName).toBe("BUTTON");
     await fireEvent.click(tagPill);
@@ -4362,7 +4404,6 @@ describe("R1 / R14 / R19 引用胶囊、标签操作、外部对比与紧凑头�
     const onCreateBranchFrom = vi.fn();
     setup({ onCreateBranchFrom });
     await waitFor(() => expect(screen.getByRole("heading", { name: "commit-0" })).toBeTruthy());
-    await fireEvent.click(screen.getByRole("button", { name: /展开提交引用/ }));
     await fireEvent.contextMenu(document.querySelector<HTMLButtonElement>('.commit-byline [data-ref-pill="v1.0"]')!, { clientX: 20, clientY: 20 });
     let menu = screen.getByRole("menu", { name: "标签 v1.0 的操作" });
     expect(within(menu).getByRole("menuitem", { name: "检出此标签…" })).toBeTruthy();
@@ -4381,7 +4422,6 @@ describe("R1 / R14 / R19 引用胶囊、标签操作、外部对比与紧凑头�
     createBranchFrom.mockResolvedValue({ generation: 4, branches: [], snapshot: { ...opened.snapshot, generation: 4 } });
     const { row } = setup();
     await waitFor(() => expect(screen.getByRole("heading", { name: "commit-0" })).toBeTruthy());
-    await fireEvent.click(screen.getByRole("button", { name: /展开提交引用/ }));
     await fireEvent.click(document.querySelector<HTMLButtonElement>('.commit-byline [data-ref-pill="v1.1"]')!);
     const menu = screen.getByRole("menu", { name: "标签 v1.1 的操作" });
     expect(within(menu).queryByRole("menuitem", { name: /新建工作区/ })).toBeNull();

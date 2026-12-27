@@ -96,7 +96,6 @@
 .btn-danger-soft[aria-disabled="true"], .btn-danger-soft:disabled { background: var(--hover); border-color: var(--control-fill-edge); color: var(--fg-subtle); }
 .btn-ghost[aria-disabled="true"], .btn-ghost:disabled { background: transparent; border-color: transparent; opacity: var(--opacity-disabled); }
 .btn-primary[aria-disabled="true"] kbd, .btn-primary:disabled kbd { background: var(--surface-2); border-color: var(--border-strong); color: var(--fg-muted); }
-.composer-head .composer-amend-btn:disabled { opacity: 1; background: var(--surface-3); border-color: var(--border-strong); color: var(--fg-subtle); }
 .icon-btn {
   display: inline-grid;
   place-items: center;
@@ -649,7 +648,7 @@
   margin: -3px;
   scroll-padding-block: 4px;
 }
-.composer-scroll > *, .composer-head, .composer-actions { flex: none; }
+.composer-scroll > *, .composer-actions { flex: none; }
 .composer-scroll:focus-visible { outline-offset: -2px; }
 /* 最小窗口把间距收紧，多留一行给文件列表（R4）。 */
 @media (max-height: 680px) {
@@ -665,30 +664,6 @@
 .composer-resizer:hover::after, .composer.resizing .composer-resizer::after { background: var(--accent); }
 .composer-resizer:focus-visible::after { height: 2px; background: var(--focus); }
 .composer.resizing, .composer.resizing * { cursor: row-resize; user-select: none; }
-.composer-head { display: flex; align-items: center; gap: var(--space-6); min-width: 0; min-height: var(--control-h-24); }
-.composer-head > .menu-anchor { flex: none; }
-.composer-scope {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-4);
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  height: var(--control-h-22);
-  padding: 0 var(--space-8);
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--field-border);
-  background: var(--surface);
-  color: var(--fg-muted);
-  font-size: var(--text-xs);
-  font-weight: var(--weight-medium);
-  white-space: nowrap;
-  transition: border-color var(--duration-fast) var(--ease), color var(--duration-fast) var(--ease);
-}
-.composer-scope > .icon { flex: none; }
-.composer-scope > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.composer-scope:hover { border-color: var(--control-border-hover); color: var(--fg); }
-.composer-scope.empty-scope { color: var(--warning-text); }
 .composer-box {
   display: flex;
   flex-direction: column;
@@ -701,7 +676,7 @@
 }
 .composer-box:hover { border-color: var(--control-border); }
 .composer-box:focus-within { border-color: var(--focus); box-shadow: var(--focus-ring); }
-/* 摘要字数在范围标签那一行，紧挨「更多」按钮左侧。 */
+/* 摘要字数在说明框内，紧挨「正文」按钮左侧。 */
 .composer-count { flex: none; padding: 0 var(--space-2); color: var(--fg-subtle); font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .composer-count.near { color: var(--warning-text); }
 .composer-count.over { color: var(--danger-text); font-weight: var(--weight-semibold); }
@@ -724,8 +699,7 @@
 .composer-meta > .icon { flex: none; }
 .composer-meta > span { min-width: 0; }
 /* 提交失败的行内原因（R5）：与 data-commit-blocker 同一行、同一块，只是换成危险语义。 */
-/* 暂存区为空是「还没做」而不是「做错了」：图标取警告语义，与右上角范围标签的 .empty-scope 同一档，
-   文字仍用弱化色，避免整行变成报警条。 */
+/* 暂存区为空是「还没做」而不是「做错了」：图标取警告语义，文字仍用弱化色，避免整行变成报警条。 */
 .composer-meta.warn > .icon { color: var(--warning-text); }
 .composer-meta .composer-error { color: var(--danger-text); }
 .composer-meta:has(.composer-error) > .icon { color: var(--danger-text); }
@@ -763,25 +737,19 @@
 .composer-commit-label { overflow: hidden; text-overflow: ellipsis; }
 .composer-commit .kbd-combo { margin-left: auto; font-size: var(--text-xs); }
 .composer-push { flex: none; padding: 0 var(--space-12); }
+.composer-actions > .menu-anchor { flex: none; }
+.composer-actions .composer-more { width: var(--control-h-28); height: 100%; }
 /* 先收起提示、缩小间距，只有在确实放不下两组标签时才分行。 */
-@container composer (max-width: 300px) {
-  .composer-head { gap: var(--space-4); }
-  .composer-scope { padding: 0 var(--space-6); }
+/* 窄栏先让出键帽，按钮文字保持完整；快捷键仍在提示里。 */
+@container composer (max-width: 330px) {
   .composer-commit .kbd-combo { display: none; }
-  /* 窄栏里范围标签、字数和「更多」挤在一行：字数只留数字，完整说明在 title 与 aria-label 里。 */
-  .composer-count-label { display: none; }
+}
+@container composer (max-width: 300px) {
   .composer-meta { flex-wrap: wrap; }
   .composer-meta > span { flex: 1 1 0; min-width: 96px; white-space: normal; }
   .composer-commit, .composer-push { padding-inline: var(--space-6); gap: var(--space-4); }
 }
-@container composer (max-width: 256px) {
-  .composer-head { gap: var(--space-2); }
-  .composer-head .composer-scope { padding-inline: var(--space-4); }
-  .composer-head .composer-amend-btn { padding-inline: var(--space-4); }
-  .composer-scope > .icon, .composer-amend-btn > .icon { display: none; }
-}
 @container composer (max-width: 208px) {
-  .composer-head { flex-wrap: wrap; }
   .composer-actions { flex-direction: column; }
   .composer-commit, .composer-push { flex: none; width: 100%; }
   .composer-scroll { min-height: 42px; }
@@ -798,7 +766,7 @@
 .diff { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--surface); overflow: hidden; flex: 1; container-type: inline-size; container-name: diff; }
 /* 窄容器只藏说明文字：.diff-ws-note-btn 是「完整文件/已隐藏 N 处」的一键恢复入口，
    过滤生效时它必须外显，不能跟着纯文本提示一起被收掉。 */
-@container diff (max-width: 640px) { .diff-hist-label, .diff-summary, .diff-ws-note:not(.diff-ws-note-btn) { display: none; } }
+@container diff (max-width: 640px) { .diff-summary, .diff-ws-note:not(.diff-ws-note-btn) { display: none; } }
 @container diff (max-width: 480px) { .diff-side, .diff-stats { display: none; } .diff-line { grid-template-columns: 36px 36px minmax(0, 1fr) auto; } }
 .diff:focus { outline: none; }
 .file-nav { display: inline-flex; align-items: center; gap: var(--space-4); flex: none; }
@@ -835,9 +803,6 @@
 .multi-stack .diff-file { overflow: hidden; }
 .multi-stack-count { overflow: hidden; text-overflow: ellipsis; }
 .multi-stack > .diff-toolbar > .context { min-width: min(100%, 164px); }
-@container diff (max-width: 780px) {
-  .multi-stack > .diff-toolbar:has(.multi-batch) .diff-hist-label { display: none; }
-}
 @container diff (max-width: 540px) {
   .multi-stack > .diff-toolbar .segmented span { display: none; }
   .multi-stack > .diff-toolbar .diff-toolbar-group { gap: var(--space-2); }
@@ -3174,6 +3139,7 @@ button.merge-message-preview:hover:not(:disabled) > .icon { color: var(--accent-
 .tree-note.danger { color: var(--danger-text); }
 .tree-tag, .file-tag { flex: none; padding: 0 5px; border-radius: var(--radius-xs); background: var(--surface-3); color: var(--fg-subtle); font-size: var(--text-xs); line-height: 16px; }
 .file-tag { background: var(--warning-soft); color: var(--warning-text); }
+.file-tag.partial { padding: 0; background: transparent; }
 .tree-tag.danger { background: var(--danger-soft); color: var(--danger-text); }
 @container file-tree (max-width: 220px) {
   .tree-tag, .tree-note { display: none; }
@@ -3606,9 +3572,6 @@ button.merge-message-preview:hover:not(:disabled) > .icon { color: var(--accent-
 .task-files .file-tools { padding-bottom: var(--space-6); }
 .task-files .file-group { color: var(--fg-muted); }
 .task-files .file-row:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-@container diff (max-width: 880px) {
-  .task-batch-actions .diff-hist-label { display: none; }
-}
 
 /* ---------- 项目 / 来源下拉框（SelectMenu）----------
    与仓库、分支弹层同一套外壳；选项是「徽章 + 名称 + 第二行说明 + 勾」，底部放管理动作。
@@ -3677,7 +3640,7 @@ button.merge-message-preview:hover:not(:disabled) > .icon { color: var(--accent-
    命中行用左沿细条 + 极淡底色标出，不盖住增删配色；当前一处加强。命中文字由 CSS Highlight 标出。 */
 .diff-findbar { gap: var(--space-4); }
 .diff-find-case { width: auto; padding: 0 var(--space-6); font-size: var(--text-xs); font-weight: var(--weight-semibold); }
-.diff-find-case[aria-pressed="true"], .diff-find-btn[aria-pressed="true"], .diff-wrap-btn[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); }
+.diff-find-case[aria-pressed="true"], .diff-find-btn[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); }
 .diff-find-note { flex: none; margin: 0; padding: var(--space-4) var(--space-12); border-bottom: 1px solid var(--border); background: var(--surface-2); color: var(--fg-muted); font-size: var(--text-xs); }
 .diff-line.find-hit .ln:first-child, .side-row.find-hit::before { box-shadow: inset 3px 0 0 color-mix(in srgb, var(--warning-text) 55%, transparent); }
 .side-row.find-hit::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; pointer-events: none; }

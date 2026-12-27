@@ -208,14 +208,16 @@ export function workbenchScenarios(clickText) {
 
     scene("窄窗选择行与专注阅读逐层退出", async (d) => {
       await enter(d);
-      await present(d, ".diff-pick-btn", "可选行差异");
+      await present(d, active + " .diff-more-btn", "可选行差异");
       await d.until(`${node(".workspace")}?.dataset.objects === 'hidden' && ${node(active + " .diff")}?.clientWidth > 500`, "默认收起 Git 侧栏");
       await reachable(d, ".wb-sidebar-toggle", "[data-sync-action=fetch]", ".composer-commit", tools);
       await d.until(`!${node("[data-reading-toggle]")}`, "状态栏平时没有专注入口");
       await d.click(tools);
       await menuItem(d, "专注阅读");
       await present(d, ".workspace[data-reading-focus=changes]", "放大改动");
-      await d.click(".diff-pick-btn");
+      await d.click(active + " .diff-more-btn");
+      await present(d, ".popover [role=option]", "差异更多菜单");
+      await d.click('.popover [data-tool="pick-lines"]');
       await present(d, "[data-line-pick]", "可选择的增删行");
       await d.click("[data-line-pick]");
       await present(d, "[data-line-pick][aria-pressed=true]", "单行已选中");
@@ -232,6 +234,44 @@ export function workbenchScenarios(clickText) {
       await reachable(d, "[data-reading-toggle]");
       await d.click("[data-reading-toggle]");
       await d.until(`!${node(".workspace[data-reading-focus]")} && !!${node(tools + ":focus")}`, "退出后焦点回到入口");
+    }),
+
+    scene("提交与差异收起的入口键盘可达，选项与原因仍直接可见", async (d) => {
+      await enter(d);
+      const menu = ".composer-more-menu";
+      await d.evaluate(`${node(".composer-more")}.focus()`);
+      await d.press("Enter");
+      await present(d, menu + " [data-commit-options-toggle]", "键盘打开提交更多");
+      await d.until(`${node(menu)}.contains(document.activeElement)`, "焦点进入菜单");
+      await d.until(`(() => { const r = ${node(menu)}.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight && r.right <= innerWidth; })()`, "菜单在 900×600 内完整显示");
+      await d.evaluate(`${node(menu + " [data-commit-options-toggle]")}.focus()`);
+      await d.press("Enter");
+      await d.click("[data-commit-opt-signoff]");
+      await d.click("[data-commit-opt-noverify]");
+      await d.press("Escape");
+      await d.until(`!${node("[data-commit-options-panel]")}`, "选项面板已收起");
+      await reachable(d, "[data-commit-active-options]", "[data-commit-noverify-warning] button", ".composer-commit", ".composer-more");
+      await present(d, "[data-commit-blocker]", "不能提交的原因直接可见");
+      await d.evaluate(`${node(active + " .diff-more-btn")}.focus()`);
+      await d.press("Enter");
+      await present(d, '.popover [data-tool="pick-lines"]', "键盘打开差异更多");
+      await d.press("Escape");
+      await d.until(`!!${node(active + " .diff-more-btn:focus")}`, "焦点回到差异更多");
+    }),
+
+    scene("放大与隐藏列表时历史详情给出完整引用", async (d) => {
+      await enter(d);
+      await view(d, "history");
+      const row = active + " .history-row[role=option]";
+      await d.until(`!!${node(row + " [data-ref-pill]")}`, "列表行带引用");
+      await d.click(row);
+      await present(d, active + " .commit-head", "提交详情");
+      const names = `[...document.querySelectorAll('${active} .commit-head [data-ref-pill]')].map(el => el.dataset.refPill)`;
+      const total = `Number(${node(row + " [data-ref-more]")}?.textContent.replace("+", "") || 0) + document.querySelectorAll('${row}[aria-selected=true] [data-ref-pill]').length`;
+      const expected = await d.evaluate(total);
+      await d.click(active + " [data-history-focus-detail]");
+      await d.until(`${names}.length >= ${expected} && ${names}.length > 0`, "放大后详情写出全部引用");
+      await d.until(`[...document.querySelectorAll('${active} .commit-head [data-ref-pill]')].every(el => { const r = el.getBoundingClientRect(); return r.width && r.right <= innerWidth && r.bottom <= innerHeight; })`, "引用没有被裁出窗口");
     }),
 
     scene("长列表滚动、翻页与筛选后保持差异定位", async (d) => {

@@ -377,6 +377,12 @@ describe("文件导航命令", () => {
       "review.toggle",
       "diff.hunk.prev",
       "diff.hunk.next",
+      "diff.layout.unified",
+      "diff.layout.split",
+      "diff.wrap",
+      "diff.pickLines",
+      "diff.edit",
+      "diff.readDocument",
       "view.find",
       "files.quickOpen",
       "files.search",
@@ -392,6 +398,23 @@ describe("文件导航命令", () => {
     expect(commandById("file.back")!.shortcut).toBe(`${MODIFIER_LABEL} ⇧ ←`);
     expect(commandById("file.forward")!.shortcut).toBe(`${MODIFIER_LABEL} ⇧ →`);
     expect(shortcutCommand({ key: "h", code: "KeyH", altKey: true })).toBe("history.jumpHead");
+  });
+
+  it("差异更多菜单的操作按当前差异上报的状态给出可用性与原因", () => {
+    const tools = { unified: { reason: null, on: true }, split: { reason: null, on: false }, wrap: { reason: null }, pick: { reason: "二进制文件不能按行暂存" } };
+    const current = state({ diffTools: tools });
+    const check = (id: string, value = current) => {
+      const command = commandById(id)!;
+      return commandAvailable(command, value) ? "" : commandReason(command, value);
+    };
+    expect(check("diff.layout.unified")).toBe("已经是统一视图");
+    expect(check("diff.layout.split")).toBe("");
+    expect(check("diff.wrap")).toBe("");
+    expect(check("diff.pickLines")).toBe("二进制文件不能按行暂存");
+    expect(check("diff.edit")).toBe("当前差异没有可编辑的工作区文件");
+    expect(check("diff.readDocument")).toBe("当前差异不是可阅读的文档");
+    expect(check("diff.wrap", state({ diffTools: null }))).toBe("当前没有可换行的文本差异");
+    expect(check("diff.wrap", state({ hasRepo: false, diffTools: tools }))).toBe("先打开一个仓库");
   });
 
   it("history.jumpHead 在有提交时可用，无仓库与空仓库（unborn HEAD）置灰并说明原因", () => {

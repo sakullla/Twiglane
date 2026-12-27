@@ -75,6 +75,8 @@
     onFileHistory?: (path: string) => void;
     /** 进入这个文件的 staged / unstaged 改动（由外壳切换视图）。 */
     onOpenDiff?: (path: string, side: DiffSide) => void;
+    /** 外壳提供的阅读入口（例如专注阅读），并入「更多」菜单。 */
+    readingEntries?: () => ContextMenuEntry[];
     /** 文件切换条：上一个/下一个、后退/前进与最近打开。 */
     nav?: FileNavState | null;
     /** 文档内相对链接：在工作区里同步文件树并选中目标（历史/暂存区阅读不使用）。 */
@@ -132,6 +134,7 @@
     onGeneration,
     onFileHistory,
     onOpenDiff,
+    readingEntries,
     nav = null,
     onRevealPath,
     includeIgnored = false,
@@ -1447,7 +1450,22 @@
     if (content?.kind === "text") {
       navGroup.push({ id: "goto", label: "跳到行…", icon: "arrow-right", shortcut: formatShortcutLabel("Mod+G"), run: () => void openGoto() });
     }
+    if (isMarkdown && !showImage && !editing && documentMode === "preview" && headingCount > 0) {
+      navGroup.push({ id: "outline", label: "文档目录", icon: "list", checked: outlineOpen, title: `${headingCount} 个标题`, run: () => (outlineOpen = !outlineOpen) });
+    }
+    if (content?.kind === "text" && !showImage && !editing && !(isMarkdown && documentMode === "preview")) {
+      navGroup.push({
+        id: "wrap", label: "自动换行", icon: "wrap-text", checked: wrap,
+        disabledReason: !canWrap && !wrap ? `超过 ${WRAP_LIMIT} 行时不自动换行` : undefined,
+        run: () => (wrap = !wrap),
+      });
+    }
+    navGroup.push(...(readingEntries?.() ?? []));
     const gitGroup: ContextMenuEntry[] = [];
+    if (onOpenDiff && primarySide) {
+      const side = primarySide;
+      gitGroup.push({ id: "changes", label: side === "unstaged" ? "查看未暂存的改动" : "查看已暂存的改动", icon: "file-diff", run: () => onOpenDiff?.(target, side) });
+    }
     if (onOpenDiff && hasUnstaged && hasStaged) {
       gitGroup.push({ id: "staged", label: "查看已暂存的改动", icon: "file-diff", run: () => onOpenDiff?.(target, "staged") });
     }
@@ -1607,16 +1625,6 @@
         {#if mark}
           <span class={`st ${mark.tone}`} title={mark.label} aria-label={`Git 状态：${mark.label}`}>{mark.letter}</span>
         {/if}
-        <button
-          type="button"
-          class="icon-btn sm file-copy-btn"
-          data-copied={copied ? "true" : undefined}
-          aria-label={copied ? "已复制文件路径" : "复制文件路径"}
-          title={copied ? "已复制路径" : `复制相对路径：${path}`}
-          onclick={() => void copyPath()}
-        >
-          <Icon name={copied ? "check" : "copy"} size={13} />
-        </button>
       </div>
       <div class="file-actions">
         {#if isMarkdown && !showImage}
@@ -1701,7 +1709,7 @@
             >预览</button>
           </div>
         {/if}
-        {#if content?.kind === "text" && !editing && !showImage}
+        {#if blameOn && content?.kind === "text" && !editing && !showImage}
           <button
             type="button"
             class="btn btn-ghost btn-sm file-blame-toggle"
@@ -1718,16 +1726,8 @@
             title={`回到来源差异视图（${editReturn.label}）`}
             onclick={() => editReturn?.run()}
           ><Icon name="arrow-left" size={13} /><span>{editReturn.label}</span></button>
-        {:else if onOpenDiff && primarySide}
-          <button
-            type="button"
-            class="btn btn-ghost btn-sm file-diff-btn"
-            aria-label={primarySide === "unstaged" ? "查看未暂存的改动" : "查看已暂存的改动"}
-            title={primarySide === "unstaged" ? "回到改动视图，定位到这个文件未暂存的一侧" : "回到改动视图，定位到这个文件已暂存的一侧"}
-            onclick={() => onOpenDiff?.(path, primarySide!)}
-          ><Icon name="file-diff" size={13} /><span>查看改动</span></button>
         {/if}
-        {#if isMarkdown && !showImage && !editing && documentMode === "preview" && headingCount > 0}
+        {#if isMarkdown && !showImage && !editing && documentMode === "preview" && outlineOpen}
           <span class="file-actions-sep" aria-hidden="true"></span>
           <button
             type="button"
@@ -1748,17 +1748,6 @@
             title={`在文件内搜索（${formatShortcutLabel("Mod+F")}）；只查当前文件，不是全仓库搜索`}
             onclick={() => (searchOpen ? closeSearch() : openSearch())}
           ><Icon name="search" size={14} /></button>
-          {#if !(isMarkdown && documentMode === "preview")}
-            <button
-              type="button"
-              class="icon-btn sm"
-              aria-pressed={wrap}
-              aria-label="自动换行"
-              title={canWrap ? (wrap ? "关闭自动换行" : "自动换行") : `超过 ${WRAP_LIMIT} 行时不自动换行，避免整份文件排进 DOM`}
-              disabled={!canWrap && !wrap}
-              onclick={() => (wrap = !wrap)}
-            ><Icon name="rows" size={14} /></button>
-          {/if}
         {/if}
         <button
           type="button"
@@ -1766,7 +1755,7 @@
           aria-label="更多文件操作"
           aria-haspopup="menu"
           aria-expanded={menu !== null}
-          title="更多：跳到行、文件历史、复制路径"
+          title="更多：换行、追溯、查看改动、文件历史、复制路径"
           bind:this={moreButton}
           onclick={toggleMore}
         ><Icon name="more" size={15} /></button>

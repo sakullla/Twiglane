@@ -1,4 +1,6 @@
 import { fireEvent, render, screen } from "@testing-library/svelte";
+import { openComposerMenu, useComposerItem } from "./helpers/composer";
+import { diffTool, useDiffTool } from "./helpers/diff-tools";
 import { createRawSnippet, tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTextDiff } from "../src/lib/diff";
@@ -104,12 +106,12 @@ describe("提交区", () => {
     renderDraft({ value: "\n\n只有正文" });
     expect(screen.getByRole("button", { name: "提交到本地" }).getAttribute("aria-disabled")).toBe("true");
     expect(tipText(screen.getByRole("button", { name: "提交到本地" }))).toBe("填写提交说明后即可提交");
-    expect(document.querySelector("[data-commit-blocker]")).toBeNull();
+    expect(document.querySelector("[data-commit-blocker]")?.textContent).toBe("填写提交说明后即可提交");
   });
 
   it("第一行超过建议长度时给出计数提示，超过 72 个字符转为警示", () => {
     renderDraft({ value: "x".repeat(60) });
-    expect(document.querySelector(".composer-count")?.textContent).toBe("摘要 60/72");
+    expect(document.querySelector(".composer-count")?.textContent).toBe("60/72");
     expect(document.querySelector(".composer-count")?.className).toContain("near");
     document.body.innerHTML = "";
     renderDraft({ value: `${"x".repeat(80)}\n\n正文不计入` });
@@ -126,7 +128,7 @@ describe("提交区", () => {
 
     await fireEvent.click(document.querySelector("[data-body-toggle]")!);
     expect(body()?.style.height, "展开正文后使用已保存高度").toBe("240px");
-    await fireEvent.pointerDown(document.querySelector(".composer-scope")!);
+    await fireEvent.pointerDown(document.querySelector(".composer-more")!);
     expect(body()?.style.height, "点提交区内的按钮不改变布局，否则按钮会在按下时移位").toBe("240px");
     await fireEvent.pointerDown(outside);
     expect(body(), "点到提交区外才收起空正文").toBeNull();
@@ -208,8 +210,7 @@ describe("提交区", () => {
   it("提交选项按 Esc 回到开关，勾选的风险提示仍然可见", async () => {
     const onOptionsChange = vi.fn();
     renderDraft({ options: { ...DEFAULT_COMMIT_OPTIONS, noVerify: true }, onOptionsChange });
-    const button = document.querySelector<HTMLButtonElement>("[data-commit-options-toggle]")!;
-    await fireEvent.click(button);
+    const button = await useComposerItem("data-commit-options-toggle");
     const signoff = document.querySelector("[data-commit-opt-signoff]")!;
     expect(document.activeElement).toBe(signoff);
     await fireEvent.keyDown(signoff, { key: "Escape" });
@@ -261,7 +262,7 @@ describe("提交区", () => {
     expect(body()?.style.height, "松手不收回").toBe(`${MESSAGE_HEIGHT_COMPACT + 120}px`);
     expect(localStorage.getItem("twiglane.commitMessageHeight")).toBe(String(MESSAGE_HEIGHT_COMPACT + 120));
 
-    await fireEvent.pointerDown(document.querySelector(".composer-scope")!);
+    await fireEvent.pointerDown(document.querySelector(".composer-more")!);
     expect(body()?.style.height, "点提交区内部仍不收起").toBe(`${MESSAGE_HEIGHT_COMPACT + 120}px`);
     await fireEvent.pointerDown(outside);
     expect(body(), "离开提交区才收起空正文").toBeNull();
@@ -502,38 +503,41 @@ describe("提交区", () => {
     expect(document.querySelector(".composer-meta .composer-inline-action")).toBeNull();
   });
 
-  it("暂存区为空时状态行取警告语义，与范围标签同一档，不与提交失败混为一谈", () => {
+  it("暂存区为空时原因行取警告语义，只缺说明时是普通提示", () => {
     renderDraft({ paths: [], value: "" });
     expect(document.querySelector(".composer-meta")?.className).toContain("warn");
-    expect(document.querySelector(".composer-scope")?.className).toContain("empty-scope");
     document.body.innerHTML = "";
-    // 有暂存文件、只是没写说明：不是警告，也不常驻一条空状态行占高度。
+    // 有暂存文件、只是没写说明：说明原因，但不是警告。
     renderDraft({ value: "" });
-    expect(document.querySelector(".composer-meta")).toBeNull();
-    // 开始写说明后字数出现在范围标签那一行，仍然不额外插入状态行，按钮不会被顶下去。
+    expect(document.querySelector(".composer-meta")?.className).not.toContain("warn");
+    expect(document.querySelector("[data-commit-blocker]")?.textContent).toBe("填写提交说明后即可提交");
+    // 可以提交后没有状态行；字数写在说明框内。
     document.body.innerHTML = "";
     renderDraft({ value: "修复登录跳转" });
     expect(document.querySelector(".composer-meta")).toBeNull();
-    expect(document.querySelector(".composer-head .composer-count")?.textContent).toBe("摘要 6/72");
+    expect(document.querySelector(".composer-summary-wrap .composer-count")?.textContent).toBe("6/72");
   });
 
   it("字数提示和暂存提示同时成立时都在，互不顶掉", () => {
     renderDraft({ paths: [], value: "x".repeat(41) });
     expect(document.querySelector("[data-commit-blocker]")?.textContent?.trim()).toBe("先暂存要提交的文件");
-    expect(document.querySelector(".composer-count")?.textContent).toBe("摘要 41/72");
+    expect(document.querySelector(".composer-count")?.textContent).toBe("41/72");
     document.body.innerHTML = "";
     renderDraft({ value: "x".repeat(41) });
     expect(document.querySelector(".composer-inline-action")).toBeNull();
-    expect(document.querySelector(".composer-count")?.textContent).toBe("摘要 41/72");
+    expect(document.querySelector(".composer-count")?.textContent).toBe("41/72");
   });
 
   it("可提交时范围与提交按钮可用，目标分支由提交入口说明", async () => {
-    const { onCommit } = renderDraft({ value: "重做提交区" });
+    const onScope = vi.fn();
+    const { onCommit } = renderDraft({ value: "重做提交区", onScope });
     // 分支胶囊已移除：顶栏常驻当前分支，提交按钮的说明里同样点名目标分支。
     expect(document.querySelector(".composer-branch")).toBeNull();
     const commit = screen.getByRole("button", { name: "提交到本地" });
     expect(tipText(commit)).toContain("feature/ui");
-    expect(screen.getByRole("button", { name: "本次提交范围：2 个已暂存文件" }).textContent).toContain("2 个文件");
+    expect(document.querySelector("[data-commit-state]"), "全部默认时没有状态行").toBeNull();
+    await useComposerItem("data-commit-scope");
+    expect(onScope).toHaveBeenCalledTimes(1);
     await fireEvent.click(commit);
     expect(onCommit).toHaveBeenCalledTimes(1);
   });
@@ -727,15 +731,19 @@ describe("提交区", () => {
     await fireEvent.keyDown(trigger, { key: "ArrowDown" });
     await tick();
 
-    const first = screen.getByRole("menuitem", { name: "撤销上一次提交" });
+    const first = screen.getByRole("menuitem", { name: "本次提交范围…" });
+    const undo = screen.getByRole("menuitem", { name: "撤销上一次提交" });
     const third = screen.getByRole("menuitem", { name: "放弃全部未暂存修改" });
     expect(document.activeElement).toBe(first);
 
-    await fireEvent.keyDown(first, { key: "ArrowDown" });
+    undo.focus();
+    await fireEvent.keyDown(undo, { key: "ArrowDown" });
     expect(document.activeElement, "跳过中间禁用的菜单项").toBe(third);
     await fireEvent.keyDown(third, { key: "Home" });
     expect(document.activeElement).toBe(first);
-    await fireEvent.keyDown(first, { key: "End" });
+    await fireEvent.keyDown(first, { key: "ArrowDown" });
+    expect(document.activeElement?.getAttribute("role"), "可勾选项也能用方向键到达").toBe("menuitemcheckbox");
+    await fireEvent.keyDown(document.activeElement!, { key: "End" });
     expect(document.activeElement).toBe(third);
 
     await fireEvent.keyDown(window, { key: "Escape" });
@@ -752,8 +760,7 @@ describe("提交区", () => {
     const onLoadRecentMessages = vi.fn(async () => recent);
     const { onInput, rerender } = renderDraft({ value: "", onLoadRecentMessages });
 
-    const historyBtn = screen.getByRole("button", { name: "最近提交说明" });
-    await fireEvent.click(historyBtn);
+    await useComposerItem("data-commit-history");
     expect(onLoadRecentMessages).toHaveBeenCalledTimes(1);
     const firstItem = await screen.findByRole("button", { name: /feat: 支持分组折叠/ });
     expect(firstItem.textContent).toContain("1234567");
@@ -767,7 +774,7 @@ describe("提交区", () => {
     // 已有非空不同草稿：弹出统一的确认对话框（ConfirmDialog），取消零修改，支持替换或追加
     await rerender({ value: "已有草稿", paths: ["a.ts", "b.ts"], onLoadRecentMessages });
     onInput.mockClear();
-    await fireEvent.click(historyBtn);
+    await useComposerItem("data-commit-history");
     await fireEvent.click(await screen.findByRole("button", { name: /fix: 修复筛选状态/ }));
     expect(onInput, "非空草稿不直接覆盖").not.toHaveBeenCalled();
     expect(screen.getByRole("dialog", { name: "替换当前提交说明草稿？" })).toBeTruthy();
@@ -780,7 +787,7 @@ describe("提交区", () => {
     await fireEvent.click(screen.getByRole("button", { name: "追加到末尾" }));
     expect(onInput).toHaveBeenLastCalledWith("已有草稿\n\nfix: 修复筛选状态");
 
-    await fireEvent.click(historyBtn);
+    await useComposerItem("data-commit-history");
     await fireEvent.click(await screen.findByRole("button", { name: /feat: 支持分组折叠/ }));
     await fireEvent.click(screen.getByRole("button", { name: "替换当前草稿" }));
     expect(onInput).toHaveBeenLastCalledWith("feat: 支持分组折叠\n\n保留真实计数与快捷操作");
@@ -794,9 +801,7 @@ describe("提交区", () => {
     ];
     const { onInput, rerender } = renderDraft({ value: "", recentMessages: recent });
 
-    const historyBtn = screen.getByRole("button", { name: "最近提交说明" });
-    historyBtn.focus();
-    await fireEvent.keyDown(historyBtn, { key: "ArrowDown" });
+    const historyBtn = await useComposerItem("data-commit-history");
     await tick();
 
     const items = [...document.querySelectorAll<HTMLButtonElement>(".composer-history-item")];
@@ -816,9 +821,9 @@ describe("提交区", () => {
     expect(onInput).toHaveBeenLastCalledWith("feat: 第一条提交");
     expect(screen.queryByRole("dialog", { name: "最近提交说明" })).toBeNull();
 
-    // 非空草稿时 Esc 先关闭覆盖确认，再按 Esc 关闭弹层并把焦点归还给历史按钮
+    // 非空草稿时 Esc 先关闭覆盖确认，再按 Esc 关闭弹层并把焦点归还给「更多」按钮
     await rerender({ value: "当前已有草稿", paths: ["a.ts", "b.ts"], recentMessages: recent });
-    await fireEvent.click(historyBtn);
+    await useComposerItem("data-commit-history");
     await tick();
     const reopenedItems = [...document.querySelectorAll<HTMLButtonElement>(".composer-history-item")];
     expect(document.activeElement).toBe(reopenedItems[0]);
@@ -852,8 +857,10 @@ describe("提交区", () => {
     // 静止且为空时不渲染前缀条，不增加提交区高度
     expect(screen.queryByRole("group", { name: "快捷规范前缀" })).toBeNull();
 
-    // 聚焦展开后展示快捷前缀条，高频前缀排在前列
+    // 聚焦不自动铺开；从「更多」打开后展示前缀条，高频前缀排在前列
     await fireEvent.focus(message());
+    expect(screen.queryByRole("group", { name: "快捷规范前缀" })).toBeNull();
+    await useComposerItem("data-prefix-toggle");
     const prefixBar = screen.getByRole("group", { name: "快捷规范前缀" });
     const chips = [...prefixBar.querySelectorAll("button")].map((btn) => btn.textContent);
     expect(chips).toEqual(["perf:", "fix:", "feat:", "refactor:", "docs:"]);
@@ -872,7 +879,7 @@ describe("提交区", () => {
         target: host,
         props: { branch: "main", scope: "s", paths: ["a.ts"], value: "", disabled: false, onInput, onBlur: () => {}, onCommit: () => {}, onScope: () => {} },
       });
-      await fireEvent.focus(message());
+      await useComposerItem("data-prefix-toggle");
       const chip = screen.getByRole("button", { name: "插入前缀 fix:" });
       // 按下前缀时拦下默认行为，说明框保留焦点
       expect(await fireEvent.mouseDown(chip)).toBe(false);
@@ -905,7 +912,7 @@ describe("提交区", () => {
         Object.defineProperty(window, "innerWidth", { configurable: true, value: w });
         Object.defineProperty(window, "innerHeight", { configurable: true, value: h });
         renderDraft({ value: "", recentMessages });
-        const btn = screen.getByRole("button", { name: "最近提交说明" });
+        const btn = screen.getByRole("button", { name: "更多提交操作" });
         vi.spyOn(btn, "getBoundingClientRect").mockReturnValue({
           left: 210,
           right: 240,
@@ -917,7 +924,7 @@ describe("提交区", () => {
           y: h - 140,
           toJSON: () => ({}),
         });
-        await fireEvent.click(btn);
+        await useComposerItem("data-commit-history");
         const dialog = screen.getByRole("dialog", { name: "最近提交说明" }) as HTMLElement;
         expect(dialog.style.left, `${w}x${h}`).toBe("8px");
         expect(dialog.style.right, `${w}x${h}`).toBe("auto");
@@ -939,7 +946,7 @@ describe("提交区", () => {
     const fastLoader = vi.fn(async () => [{ oid: "bbbbbbb", summary: "fix: 新仓库提交" }]);
 
     const { rerender } = renderDraft({ branch: "repo-a", value: "", onLoadRecentMessages: slowLoader });
-    await fireEvent.click(screen.getByRole("button", { name: "最近提交说明" }));
+    await useComposerItem("data-commit-history");
     expect(slowLoader).toHaveBeenCalledTimes(1);
 
     // 在旧请求返回前切换分支与加载器
@@ -949,10 +956,64 @@ describe("提交区", () => {
     expect(screen.queryByText("feat: 旧仓库提交")).toBeNull();
 
     // 重新打开弹层应展示新仓库的提交
-    await fireEvent.click(screen.getByRole("button", { name: "最近提交说明" }));
-    await fireEvent.click(screen.getByRole("button", { name: "最近提交说明" }));
+    await fireEvent.click(screen.getByRole("button", { name: "关闭最近提交说明" }));
+    await useComposerItem("data-commit-history");
     expect(await screen.findByText("fix: 新仓库提交")).toBeTruthy();
     expect(screen.queryByText("feat: 旧仓库提交")).toBeNull();
+  });
+});
+
+describe("提交区收起入口后，风险与状态仍直接可见", () => {
+  const visible = () => document.querySelector(".composer")!;
+
+  it("部分暂存、非默认选项、跳过钩子、提交受阻与提交失败同时成立时各自可见，互不顶掉", async () => {
+    const onScope = vi.fn();
+    renderDraft({
+      value: "",
+      partialScope: true,
+      onScope,
+      onOptionsChange: vi.fn(),
+      options: { signoff: true, gpgSign: "no-sign", allowEmpty: true, noVerify: true },
+      error: "提交钩子拒绝了这次提交",
+      pushError: "推送失败：远程不可达",
+      detached: true,
+    });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(visible().querySelector("[data-commit-partial-scope]")?.textContent).toContain("含部分暂存");
+    expect(visible().querySelector("[data-commit-active-options]")?.textContent).toContain("附加署名、本次不签名、允许空提交");
+    expect(visible().querySelector("[data-commit-noverify-warning]")?.textContent).toContain("本次跳过提交钩子");
+    expect(visible().querySelector("[data-commit-blocker]")?.textContent).toBe("填写提交说明后即可提交");
+    expect(visible().querySelector("[data-commit-error]")?.textContent).toContain("提交钩子拒绝");
+    expect(visible().querySelector("[data-push-error]")?.textContent).toContain("远程不可达");
+    expect(visible().querySelector("[data-commit-detached]")).toBeTruthy();
+    // 状态、原因与钩子警示固定在滚动区外，不会被长失败原因挤出视野。
+    for (const name of ["data-commit-state", "data-commit-blocker", "data-commit-noverify-warning"]) {
+      expect(visible().querySelector(`[${name}]`)?.closest(".composer-scroll"), name).toBeNull();
+    }
+    await fireEvent.click(visible().querySelector("[data-commit-partial-scope]")!);
+    expect(onScope).toHaveBeenCalledTimes(1);
+    await fireEvent.click(visible().querySelector("[data-commit-active-options]")!);
+    expect(document.querySelector("[data-commit-options-panel]")).toBeTruthy();
+  });
+
+  it("连接断开时说明具体原因，部分暂存、选项和失败原因仍在；冲突时说明先解决冲突", async () => {
+    const offline = "SSH 连接已断开，重新连接后再提交";
+    const { rerender } = renderDraft({
+      value: "feat: 离线草稿",
+      disabled: true,
+      disabledReason: offline,
+      partialScope: true,
+      onOptionsChange: vi.fn(),
+      options: { ...DEFAULT_COMMIT_OPTIONS, signoff: true },
+      error: "提交失败：连接中断",
+    });
+    expect(visible().querySelector("[data-commit-blocker]")?.textContent).toBe(offline);
+    expect(tipText(screen.getByRole("button", { name: "提交到本地" }))).toBe(offline);
+    expect(visible().querySelector("[data-commit-partial-scope]")).toBeTruthy();
+    expect(visible().querySelector("[data-commit-active-options]")?.textContent).toContain("附加署名");
+    expect(visible().querySelector("[data-commit-error]")?.textContent).toContain("连接中断");
+    await rerender({ disabled: false, disabledReason: null, hasConflicts: true });
+    expect(visible().querySelector("[data-commit-blocker]")?.textContent).toContain("先解决文件冲突");
   });
 });
 
@@ -970,7 +1031,7 @@ describe("并排差异", () => {
         onLoadMore: () => {},
       },
     });
-    await fireEvent.click(screen.getByRole("button", { name: /并排/ }));
+    await useDiffTool("并排视图");
     // .empty 是全局空状态（flex + 大内边距），占位格用了它就会被撑高、相邻行文字叠在一起。
     expect(document.querySelector(".side-cell.empty")).toBeNull();
     const rows = [...document.querySelectorAll(".side-row")].map((row) =>
@@ -1010,20 +1071,20 @@ describe("并排差异", () => {
       const pane = document.querySelector<HTMLElement>(".diff")!;
       let width = 0;
       Object.defineProperty(pane, "clientWidth", { configurable: true, get: () => width });
-      await fireEvent.click(screen.getByRole("button", { name: /并排/ }));
-      expect(screen.getByRole("button", { name: /并排/ }).getAttribute("aria-pressed")).toBe("true");
+      await useDiffTool("并排视图");
+      expect((await diffTool("并排视图"))?.on).toBe(true);
       expect(document.querySelector(".side-row")).not.toBeNull();
       width = 80;
       for (const callback of callbacks) callback([], callback as unknown as ResizeObserver);
       await tick();
       expect(document.querySelector(".side-row")).toBeNull();
-      expect(screen.getByRole("button", { name: /并排/ }).getAttribute("aria-pressed")).toBe("true");
+      expect((await diffTool("并排视图"))?.on).toBe(true);
       expect(pane.getAttribute("title")).toContain("窗口太窄，暂时使用统一视图");
       width = 800;
       for (const callback of callbacks) callback([], callback as unknown as ResizeObserver);
       await tick();
       expect(document.querySelector(".side-row")).not.toBeNull();
-      expect(screen.getByRole("button", { name: /并排/ }).getAttribute("aria-pressed")).toBe("true");
+      expect((await diffTool("并排视图"))?.on).toBe(true);
     } finally {
       vi.unstubAllGlobals();
     }
@@ -1071,7 +1132,7 @@ describe("R4 提交选项与写作辅助", () => {
     expect(screen.getByRole("button", { name: "提交到本地" }).getAttribute("aria-disabled")).toBe("true");
 
     // 展开选项栏，勾选 --allow-empty 与 --no-verify，调整签名策略。
-    await fireEvent.click(document.querySelector("[data-commit-options-toggle]")!);
+    await useComposerItem("data-commit-options-toggle");
     expect(document.querySelector("[data-commit-options-panel]")).toBeTruthy();
 
     await fireEvent.click(document.querySelector("[data-commit-opt-allow-empty]")!);
@@ -1107,7 +1168,7 @@ describe("R4 提交选项与写作辅助", () => {
       onOptionsChange,
     });
     // 折叠选项栏后，--no-verify 风险横幅仍持续可见。
-    await fireEvent.click(document.querySelector("[data-commit-options-toggle]")!);
+    await fireEvent.click(screen.getByRole("button", { name: "关闭提交选项" }));
     expect(document.querySelector("[data-commit-options-panel]")).toBeNull();
     expect(document.querySelector("[data-commit-noverify-warning]")).toBeTruthy();
 
@@ -1147,6 +1208,7 @@ describe("R4 提交选项与写作辅助", () => {
   it("支持共同作者面板、关联修复辅助、三面板严格互斥、主标签去裸参数、未配置模板隐藏重载以及身份/签名失败时直达 Git 配置", async () => {
     // 未传 onReloadTemplate（未配置 commit.template）时彻底隐藏「载入模板」。
     renderDraft({ value: "feat: no template" });
+    await openComposerMenu();
     expect(document.querySelector("[data-reload-template]")).toBeNull();
     document.body.innerHTML = "";
 
@@ -1166,18 +1228,17 @@ describe("R4 提交选项与写作辅助", () => {
 
     // 非阻断模板警告可见且可点击重新载入。
     expect(document.querySelector("[data-template-warning]")?.textContent).toContain("commit.template");
-    await fireEvent.focus(message());
-    await fireEvent.click(document.querySelector("[data-reload-template]")!);
+    await useComposerItem("data-reload-template");
     expect(onReloadTemplate).toHaveBeenCalledTimes(1);
 
     // 选项、共同作者、关联修复三面板严格互斥，且选项主标签不含裸 CLI flag。
-    await fireEvent.click(document.querySelector("[data-commit-options-toggle]")!);
+    await useComposerItem("data-commit-options-toggle");
     const optionsPanel = document.querySelector("[data-commit-options-panel]")!;
     expect(optionsPanel).toBeTruthy();
     expect(optionsPanel.textContent).not.toMatch(/--signoff|--allow-empty|--no-verify|-S|--no-gpg-sign/);
 
     // 打开共同作者自动关闭提交选项。
-    await fireEvent.click(document.querySelector("[data-coauthor-toggle]")!);
+    await useComposerItem("data-coauthor-toggle");
     expect(document.querySelector("[data-coauthor-panel]")).toBeTruthy();
     expect(document.querySelector("[data-commit-options-panel]")).toBeNull();
     expect(document.querySelector("[data-fixup-panel]")).toBeNull();
@@ -1185,19 +1246,19 @@ describe("R4 提交选项与写作辅助", () => {
     expect(onInput).toHaveBeenLastCalledWith("feat: demo\n\nCo-authored-by: Alice <alice@example.com>");
 
     // 重新打开共同作者后再打开关联修复：共同作者自动关闭；再打开选项：关联修复自动关闭。
-    await fireEvent.click(document.querySelector("[data-coauthor-toggle]")!);
+    await useComposerItem("data-coauthor-toggle");
     expect(document.querySelector("[data-coauthor-panel]")).toBeTruthy();
-    await fireEvent.click(document.querySelector("[data-fixup-toggle]")!);
+    await useComposerItem("data-fixup-toggle");
     expect(document.querySelector("[data-fixup-panel]")).toBeTruthy();
     expect(document.querySelector("[data-coauthor-panel]")).toBeNull();
     expect(document.querySelector("[data-commit-options-panel]")).toBeNull();
 
-    await fireEvent.click(document.querySelector("[data-commit-options-toggle]")!);
+    await useComposerItem("data-commit-options-toggle");
     expect(document.querySelector("[data-commit-options-panel]")).toBeTruthy();
     expect(document.querySelector("[data-fixup-panel]")).toBeNull();
 
     // 关联修复子面板支持切换类型并写入首行。
-    await fireEvent.click(document.querySelector("[data-fixup-toggle]")!);
+    await useComposerItem("data-fixup-toggle");
     expect(document.querySelector("[data-fixup-panel]")).toBeTruthy();
     expect(document.querySelector("[data-commit-options-panel]")).toBeNull();
     await fireEvent.click(screen.getByRole("button", { name: "合并修正" }));

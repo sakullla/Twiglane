@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { diffTool, useDiffTool } from "./helpers/diff-tools";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRawSnippet, tick } from "svelte";
 import { openSubmenu, pickMenuItem, rootMenu } from "./helpers/menu";
@@ -183,9 +184,8 @@ describe("DiffView 持久化布局、自动换行、动态字号与 Patch 复制
     const stage = vi.fn();
     const discard = vi.fn();
     render(DiffView, { props: diffProps({ onStageLines: stage, onDiscardHunk: discard, onStageHunk: stage }) });
-    const pick = screen.getByRole("button", { name: "选择行" });
     expect(screen.getByRole("button", { name: "放弃此块" })).toBeTruthy();
-    await fireEvent.click(pick);
+    const more = await useDiffTool("选择行");
     const actions = screen.getByRole("group", { name: "选中行操作" });
     expect(actions.closest(".diff-toolbar")).toBeNull();
     expect(document.querySelector(".diff-toolbar .diff-path")?.textContent).toContain("app.ts");
@@ -194,7 +194,7 @@ describe("DiffView 持久化布局、自动换行、动态字号与 Patch 复制
     const leave = within(actions).getByRole("button", { name: "退出选行" });
     leave.focus();
     await fireEvent.click(leave);
-    expect(document.activeElement).toBe(pick);
+    expect(document.activeElement).toBe(more);
     expect(screen.getByRole("button", { name: "暂存此块" })).toBeTruthy();
     expect(stage).not.toHaveBeenCalled();
     expect(discard).not.toHaveBeenCalled();
@@ -202,8 +202,7 @@ describe("DiffView 持久化布局、自动换行、动态字号与 Patch 复制
 
   it("布局切换持久化到 codePrefs，窄宽自动回退统一不改写已保存的并排偏好", async () => {
     const { container } = render(DiffView, { props: diffProps() });
-    const splitBtn = screen.getByRole("button", { name: "并排" });
-    await fireEvent.click(splitBtn);
+    await useDiffTool("并排视图");
     expect(codePrefs.diffLayout).toBe("split");
     expect(JSON.parse(localStorage.getItem("twiglane.codePrefs") ?? "{}").diffLayout).toBe("split");
 
@@ -228,9 +227,8 @@ describe("DiffView 持久化布局、自动换行、动态字号与 Patch 复制
       }),
     });
 
-    const wrapBtn = container.querySelector<HTMLButtonElement>("[data-diff-wrap]")!;
-    expect(wrapBtn.getAttribute("aria-pressed")).toBe("false");
-    await fireEvent.click(wrapBtn);
+    expect((await diffTool("自动换行"))?.on).toBe(false);
+    await useDiffTool("自动换行");
     expect(codePrefs.diffWrap).toBe(true);
     expect(container.querySelector(".diff-scroll.diff-wrap")).toBeTruthy();
     // 原位意见行在换行模式下流式紧跟在锚点行后（无绝对定位 top）。
@@ -613,9 +611,9 @@ describe("MultiFileDiff 键盘可达、大小写查找、冲突展示、布局�
     expect(input.value).toBe("");
 
     // 4. 布局与自动换行开关同步持久化到 codePrefs。
-    await fireEvent.click(screen.getByRole("button", { name: "并排" }));
+    await useDiffTool("并排视图");
     expect(codePrefs.diffLayout).toBe("split");
-    await fireEvent.click(container.querySelector<HTMLButtonElement>("[data-diff-wrap]")!);
+    await useDiffTool("自动换行");
     expect(codePrefs.diffWrap).toBe(true);
   });
 

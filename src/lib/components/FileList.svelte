@@ -674,27 +674,10 @@
     return `${action}${skipNote}`;
   });
 
-  let stageBarSummary = $derived.by(() => {
-    if (stageScope.scopeTotal === 0) {
-      return stageScope.conflictedCount > 0 ? `仅含 ${stageScope.conflictedCount} 个冲突` : "0/0";
-    }
-    const base = `${filtering ? "筛选内" : ""}已暂存 ${stageScope.stagedPaths.length}/${stageScope.scopeTotal}`;
-    return stageScope.partialCount > 0 ? `${base}（含部分暂存 ${stageScope.partialCount}）` : base;
-  });
-
-  let stageSummaryTitle = $derived.by(() => {
-    if (stageScope.scopeTotal === 0) {
-      return stageScope.conflictedCount > 0
-        ? `当前${filtering ? "筛选" : "工作区"}仅有 ${stageScope.conflictedCount} 个冲突文件，冲突文件不参与暂存`
-        : "当前筛选没有可暂存的文件";
-    }
-    const parts = [`${filtering ? "当前筛选" : "全部"}非冲突文件 ${stageScope.scopeTotal} 个，已完全暂存 ${stageScope.fullyStagedCount} 个`];
-    if (stageScope.partialCount > 0) parts.push(`部分暂存 ${stageScope.partialCount} 个`);
-    parts.push(`${filtering ? "筛选内可见" : "仍有"}未暂存改动 ${stageScope.unstagedPaths.length} 个`);
-    if (filtering) parts.push(`本次提交共 ${groups.staged.length} 个文件，不受筛选影响`);
-    if (stageScope.conflictedCount > 0) parts.push(`另有 ${stageScope.conflictedCount} 个冲突文件不参与全选`);
-    return parts.join("；");
-  });
+  /** 同一文件两侧都有改动。排队中的路径按乐观状态归到一侧，不标「部分」。 */
+  function isPartial(row: FileRow): boolean {
+    return !row.unmerged && row.staged !== "none" && row.unstaged !== "none" && optimisticSide(row.path) === undefined;
+  }
 
   function toggleStageAll() {
     if (stageScope.scopeTotal === 0 || !canStage()) return;
@@ -1593,7 +1576,7 @@
     {/each}
   </div>
 {/if}
-<!-- 第二层精简控制区：全选暂存、计数摘要、激活状态筛选与目录树展开/折叠收口到单行，多选时原位切换为批量操作条。 -->
+<!-- 第二层精简控制区：全选暂存、激活状态筛选与目录树展开/折叠收口到单行，多选时原位切换为批量操作条。 -->
 {#if total > 0 || statusFilter !== "all"}
   <div
     class="file-stage-bar"
@@ -1647,10 +1630,6 @@
       </span>
     {/if}
     <span class="spacer"></span>
-    {#if total > 0}
-      <span class="file-stage-keys" data-stage-keys title="焦点在改动列表时，按空格暂存或取消暂存当前文件"><Kbd keys="Space" /></span>
-      <span class="file-stage-summary" title={stageSummaryTitle}>{stageBarSummary}</span>
-    {/if}
     {#if hasAnyDirs}
       <div class="file-tree-controls" role="group" aria-label="目录展开控制" data-tree-controls>
         <button
@@ -2091,6 +2070,9 @@
             {#if row.rebuilt}
               <span class="file-tag rebuilt" title="起点里有这个路径，工作区里现在是重建后的未跟踪文件；行数只统计重建后的内容，不是纯新增">工作区重建</span>
             {/if}
+            {#if isPartial(row)}
+              <span class="file-tag partial" data-partial-stage title={row.side === "staged" ? "只暂存了一部分，未暂存的改动不会进入这次提交" : "这个文件的另一部分改动已暂存"}>部分</span>
+            {/if}
             <LineCounts stat={row.side === "staged" ? row.stagedLines : row.unstagedLines} hideBinary />
             {#if row.unmerged}
               <button
@@ -2146,13 +2128,13 @@
     type="button"
     class="staged-jump-bar"
     data-staged-jump
-    aria-label={`跳转到已暂存（${stagedOffscreenCount} 个文件）`}
-    title={`下方有 ${stagedOffscreenCount} 个已暂存文件，点击滚动到已暂存分组`}
+    aria-label="跳转到已暂存"
+    title="下方还有已暂存文件，点击滚动到已暂存分组"
     onclick={jumpToStagedSection}
   >
     <span class="staged-jump-lead">
       <Icon name="check-circle" size={12} />
-      <span>已暂存 {stagedOffscreenCount}</span>
+      <span>已暂存</span>
     </span>
     <span class="staged-jump-action">
       <span>跳转</span>
@@ -2381,17 +2363,6 @@
     white-space: nowrap;
   }
 
-  .file-stage-summary {
-    color: var(--fg-subtle);
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    min-width: 0;
-  }
-
-  /* 按键提示按需让位：窄栏里先收起它，而不是挤压暂存统计。 */
-  .file-stage-keys,
   .file-batch-keys {
     display: inline-flex;
     align-items: center;
@@ -2400,18 +2371,6 @@
     overflow: hidden;
     color: var(--fg-subtle);
     white-space: nowrap;
-  }
-
-  .file-stage-keys {
-    flex: none;
-    margin-right: var(--space-8);
-  }
-
-  /* 置于 .file-stage-keys 基础规则之后，确保窄栏容器查询（同特异度）稳定覆盖 display: inline-flex。 */
-  @container file-stage-bar (max-width: 260px) {
-    .file-stage-keys {
-      display: none;
-    }
   }
 
   /* 已入队、尚未写入的勾选：稍淡一些，表明结果还在路上。 */

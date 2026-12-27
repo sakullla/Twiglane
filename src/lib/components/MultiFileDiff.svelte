@@ -12,9 +12,9 @@
   import FileBatchActions from "./FileBatchActions.svelte";
   import { findSeed, selectedText } from "../find-seed";
   import { appendDiffPage, blockIndexAt, blockTops, blockWindow, rowMark, selectionKey, splitPath, type FileNavState } from "../ui";
-  import type { HunkNavReport } from "../diff";
+  import type { DiffTools, HunkNavReport } from "../diff";
   import { isTextEntry } from "../shortcuts";
-  import { copyPathEntries, joinMenuGroups, repoAbsolutePath } from "../menu-helpers";
+  import { copyPathEntries, diffDisplayEntries, joinMenuGroups, repoAbsolutePath } from "../menu-helpers";
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import DiffView from "./DiffView.svelte";
   import FileNav from "./FileNav.svelte";
@@ -117,6 +117,8 @@
       block: boolean;
     } | null;
     inlinePanel?: Snippet;
+    /** 外壳提供的阅读入口（例如专注阅读），并入「更多」菜单。 */
+    readingEntries?: () => ContextMenuEntry[];
     /** 意见行是否已放进对应文件的差异（见 DiffView.onInlinePlaced）。 */
     onInlinePlaced?: (placed: boolean | null) => void;
     /** 逐行追溯：块标题菜单与差异右键都走这里；不传时不显示入口。 */
@@ -205,6 +207,7 @@
     onInlinePlaced,
     onBlame,
     onHunkNav,
+    readingEntries,
     onCopyPath,
     onCopyText,
     onResolve,
@@ -797,6 +800,11 @@
     const inside = scrollTop - tops[last];
     return !offsets.some((offset) => offset - 6 > inside + 2);
   });
+  let diffTools = $derived<DiffTools>({
+    unified: { reason: null, on: mode === "unified", run: () => setMode("unified") },
+    split: { reason: null, on: mode === "split", run: () => setMode("split") },
+    wrap: { reason: null, on: codePrefs.diffWrap, run: toggleDiffWrap },
+  });
   let hunkReport = $derived<HunkNavReport | null>(
     rows.length === 0
       ? null
@@ -804,6 +812,7 @@
           prevReason: scrollTop <= 1 ? "已经是第一处改动" : null,
           nextReason: atBottom ? "已经是最后一处改动" : null,
           jump: jumpHunk,
+          tools: diffTools,
         },
   );
   $effect(() => {
@@ -1014,6 +1023,27 @@
     });
   });
 
+  let moreMenu = $state<ContextMenuRequest | null>(null);
+  let moreButton = $state<HTMLButtonElement | null>(null);
+  let moreClosedAt = -Infinity;
+  function openMore() {
+    if (moreMenu || performance.now() - moreClosedAt < 250) return;
+    const rect = moreButton?.getBoundingClientRect();
+    moreMenu = {
+      x: rect ? rect.right - 232 : 0,
+      y: rect ? rect.bottom + 4 : 0,
+      label: "更多差异工具",
+      entries: joinMenuGroups(
+        diffDisplayEntries(diffTools),
+        [
+          { id: "full-file", label: "完整文件", icon: "file", checked: fullFile, title: "把整份文件都显示出来，改动仍高亮", run: () => onFullFile(!fullFile) },
+          { id: "fold-all", label: allCollapsed ? "全部展开" : "全部收起", icon: "list", run: () => (collapsed = allCollapsed ? new Set() : new Set(keys)) },
+        ],
+        readingEntries?.() ?? [],
+      ),
+    };
+  }
+
   /** 块标题的阅读入口：只对带文档来源的差异（Markdown）执行，来源原样交给阅读窗口。 */
   function readDocument(diff: DiffResponse, trigger: HTMLElement | null): void {
     const sources = diff.document;
@@ -1070,38 +1100,18 @@
           </button>
         </div>
       {/if}
-      <button
-        type="button"
-        class="btn btn-ghost btn-sm multi-fold-toggle"
-        aria-label={allCollapsed ? "全部展开" : "全部收起"}
-        title={allCollapsed ? "展开全部文件" : "收起全部文件，只看文件列表"}
-        onclick={() => (collapsed = allCollapsed ? new Set() : new Set(keys))}
-      >
-        <Icon name={allCollapsed ? "rows" : "list"} size={13} /><span class="diff-hist-label">{allCollapsed ? "全部展开" : "全部收起"}</span>
-      </button>
-      <button type="button" class="btn btn-ghost btn-sm diff-full-toggle" aria-label="完整文件" aria-pressed={fullFile} title={fullFile ? "只显示改动附近的内容" : "把整份文件都显示出来（改动仍高亮）"} onclick={() => onFullFile(!fullFile)}>
-        <Icon name="rows" size={13} /><span class="diff-hist-label">{fullFile ? "完整文件" : "只看改动"}</span>
-      </button>
-      <div class="segmented" role="group" aria-label="差异布局">
-        <button type="button" aria-pressed={mode === "unified"} aria-label="统一" title="统一视图" onclick={() => setMode("unified")}><Icon name="rows" size={12} /><span>统一</span></button>
-        <button type="button" aria-pressed={mode === "split"} aria-label="并排" title="并排视图" onclick={() => setMode("split")}><Icon name="split" size={12} /><span>并排</span></button>
-      </div>
-      <button
-        type="button"
-        class="icon-btn sm diff-wrap-btn"
-        data-diff-wrap
-        aria-pressed={codePrefs.diffWrap}
-        aria-label="自动换行"
-        title={codePrefs.diffWrap ? "关闭自动换行" : "自动换行"}
-        onclick={toggleDiffWrap}
-      >
-        <Icon name="wrap-text" size={14} />
-      </button>
+      {#if fullFile}
+        <button type="button" class="diff-ws-note diff-ws-note-btn" data-diff-full title="当前显示整份文件，改动仍高亮；点击恢复只看改动部分" onclick={() => onFullFile(false)}>完整文件</button>
+      {/if}
       {#if findable}
         <button type="button" class="icon-btn sm diff-find-btn" aria-label="在差异中查找" aria-pressed={findOpen} title={withKeys("在当前文件的差异里查找", "view.find")} onclick={() => (findOpen ? closeFind() : openFind())}>
           <Icon name="search" size={14} />
         </button>
       {/if}
+      <button type="button" class="icon-btn sm diff-more-btn" aria-label="更多差异工具" aria-haspopup="menu" aria-expanded={moreMenu !== null}
+        title="布局、换行、完整文件与展开收起" bind:this={moreButton} onclick={openMore}>
+        <Icon name="more" size={15} />
+      </button>
       {#if onClear}
         <button type="button" class="icon-btn sm" aria-label="退出多选" title="退出多选，回到当前文件（Esc）" onclick={onClear}>
           <Icon name="x" size={14} />
@@ -1317,6 +1327,9 @@
       </div>
     {/if}
   </div>
+  {#if moreMenu}
+    <ContextMenu request={moreMenu} returnFocus={moreButton} onClose={() => { moreMenu = null; moreClosedAt = performance.now(); }} />
+  {/if}
   {#if fileMenu}
     <ContextMenu request={fileMenu} onClose={() => (fileMenu = null)} />
   {/if}
@@ -1362,9 +1375,7 @@
     color: var(--fg);
   }
 
-  .multi-file-toggle:focus-visible,
-  .multi-fold-toggle:focus-visible,
-  .diff-full-toggle:focus-visible {
+  .multi-file-toggle:focus-visible {
     outline: 2px solid var(--focus);
     outline-offset: -2px;
   }

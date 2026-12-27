@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { openComposerMenu, useComposerItem } from "./helpers/composer";
 import { tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { validateAutolinkRule } from "../src/lib/autolinks";
@@ -1261,15 +1262,13 @@ describe("T7 实验性工作台总装、无损切换、多仓标签、统一侧�
     await fireEvent.click(await screen.findByRole("button", { name: /twiglane-ux/ }));
     await waitFor(() => expect(document.querySelector(".file-list")).toBeTruthy());
 
-    const amendBtn = document.querySelector<HTMLButtonElement>("[data-commit-amend]")!;
-    expect(amendBtn).toBeTruthy();
-    expect(amendBtn.disabled).toBe(false);
-    await fireEvent.click(amendBtn);
+    await useComposerItem("data-commit-amend");
 
     await waitFor(() =>
       expect(mocks.amendCommit).toHaveBeenCalledWith(repoPath, HEAD_OID, null, false, null, false, 5, expect.any(Number)),
     );
     expect(await screen.findByLabelText("修订后的提交说明")).toBeTruthy();
+    expect(document.body.textContent).toContain("将改写上一次提交");
 
     // 2. 存在未解决冲突时，提交区「修订」入口禁用并说明原因
     cleanup();
@@ -1279,6 +1278,7 @@ describe("T7 实验性工作台总装、无损切换、多仓标签、统一侧�
     await fireEvent.click(await screen.findByRole("button", { name: /twiglane-ux/ }));
     await waitFor(() => expect(document.querySelector(".file-list")).toBeTruthy());
 
+    await openComposerMenu();
     const blockedAmendBtn = document.querySelector<HTMLButtonElement>("[data-commit-amend]")!;
     expect(blockedAmendBtn.disabled).toBe(true);
     expect(blockedAmendBtn.title).toContain("合并或冲突处理进行中");
@@ -1333,6 +1333,7 @@ describe("T7 实验性工作台总装、无损切换、多仓标签、统一侧�
     await waitFor(() => expect(mocks.deleteStash).toHaveBeenCalledTimes(2));
     expect(mocks.deleteStash).toHaveBeenNthCalledWith(1, repoPath, STASH_OID, true, 5, expect.any(Number));
     expect(mocks.deleteStash).toHaveBeenNthCalledWith(2, repoPath, STASH_OID, true, 6, expect.any(Number));
+    await openComposerMenu();
     expect(document.querySelector<HTMLButtonElement>("[data-commit-amend]")?.disabled).toBe(true);
 
     // 模拟删除后的侧栏局部刷新：branchState 瞬时失败，但 tagState / stashCount 必须拿到合并后的新 generation=7
@@ -1841,18 +1842,7 @@ describe("T7 实验性工作台总装、无损切换、多仓标签、统一侧�
     expect(styleMatch).toBeTruthy();
     const fileListCss = styleMatch![1].replace(/\/\*[\s\S]*?\*\//g, "");
 
-    const baseKeysIdx = fileListCss.indexOf(".file-stage-keys,");
-    const containerRuleMatch = /@container\s+file-stage-bar\s*\(\s*max-width:\s*260px\s*\)\s*\{\s*\.file-stage-keys\s*\{[^}]*display:\s*none\b/.exec(
-      fileListCss,
-    );
-    expect(baseKeysIdx).toBeGreaterThan(-1);
-    expect(containerRuleMatch).toBeTruthy();
-    expect(containerRuleMatch!.index).toBeGreaterThan(baseKeysIdx);
-    const lastStageKeysBaseIdx = fileListCss.lastIndexOf(".file-stage-keys {");
-    expect(containerRuleMatch!.index).toBeLessThanOrEqual(lastStageKeysBaseIdx);
-    // 确认 @container 规则之后不再出现覆写 display 的 .file-stage-keys 规则
-    const afterContainer = fileListCss.slice(containerRuleMatch!.index + containerRuleMatch![0].length);
-    expect(afterContainer).not.toMatch(/\.file-stage-keys[^{]*\{[^}]*display\s*:/);
+    expect(fileListCss, "Space 常驻提示已移除").not.toContain("file-stage-keys");
 
     const toggleBlock = /\.file-stage-toggle\s*\{([^}]*)\}/.exec(fileListCss)?.[1] ?? "";
     expect(toggleBlock).toMatch(/\bflex:\s*none\b/);

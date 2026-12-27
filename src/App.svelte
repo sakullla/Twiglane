@@ -26,7 +26,7 @@
   import { findSeed, focusFindTarget, seedInput, selectedText } from "./lib/find-seed";
   import { createDocumentSession } from "./lib/document-session.svelte";
   import { shortOid } from "./lib/history";
-  import { FULL_FILE_CONTEXT, finishDiffAttempt, reuseDiffContent, type HunkNavReport } from "./lib/diff";
+  import { FULL_FILE_CONTEXT, diffToolsKey, finishDiffAttempt, reuseDiffContent, type DiffToolId, type HunkNavReport } from "./lib/diff";
   import { DraftBuffer } from "./lib/draft";
   import {
     beginClioraReview,
@@ -2028,6 +2028,14 @@
           ? taskNav
           : historyNav,
   );
+  const DIFF_TOOL_COMMANDS = {
+    "diff.layout.unified": "unified",
+    "diff.layout.split": "split",
+    "diff.wrap": "wrap",
+    "diff.pickLines": "pick",
+    "diff.edit": "edit",
+    "diff.readDocument": "read",
+  } as const satisfies Record<string, DiffToolId>;
   /** 两份差异都可能挂着：只采用当前视图那一份，多选时单文件差异已经卸掉。 */
   let changesHunk = $state<HunkNavReport | null>(null);
   let multiHunk = $state<HunkNavReport | null>(null);
@@ -2046,7 +2054,7 @@
   /** 回调身份必须稳定：内联函数每次渲染都是新的，差异视图会在上报和清空之间打转。 */
   function assignHunk(current: HunkNavReport | null, nav: HunkNavReport | null): HunkNavReport | null {
     if (nav === null) return current === null ? current : null;
-    if (current && current.jump === nav.jump && current.prevReason === nav.prevReason && current.nextReason === nav.nextReason) return current;
+    if (current && current.jump === nav.jump && current.prevReason === nav.prevReason && current.nextReason === nav.nextReason && diffToolsKey(current.tools) === diffToolsKey(nav.tools)) return current;
     return nav;
   }
   function reportChangesHunk(nav: HunkNavReport | null) {
@@ -2307,6 +2315,7 @@
       : null,
     fileStage: { path: activeFileStage.path, side: activeFileStage.side, reason: null, otherSide: activeFileStage.otherSide },
     hunkNav: activeHunk ? { prevReason: activeHunk.prevReason, nextReason: activeHunk.nextReason } : null,
+    diffTools: activeHunk?.tools ?? null,
     // 文件树定位以改动视图的选中文件为目标：没有选中就没有可定位的文件。
     currentFilePath: selected?.path ?? null,
     blame: blameCommandState,
@@ -3082,6 +3091,14 @@
         return;
       case "diff.hunk.next":
         activeHunk?.jump(1);
+        return;
+      case "diff.layout.unified":
+      case "diff.layout.split":
+      case "diff.wrap":
+      case "diff.pickLines":
+      case "diff.edit":
+      case "diff.readDocument":
+        activeHunk?.tools?.[DIFF_TOOL_COMMANDS[id]]?.run();
         return;
       case "view.find":
         focusFinder();
@@ -11326,7 +11343,9 @@
                     onBlur={() => void flushDraft(drafts.path)}
                     onCommit={commitLocal}
                     onCommitPush={commitAndPush}
+                    disabledReason={commandState.remoteWriteBlocker}
                     onScope={() => runCommand("task.scope")}
+                    partialScope={opened.snapshot.files.some((file) => !file.unmerged && file.staged !== "none" && file.unstaged !== "none")}
                     onLoadRecentMessages={loadRecentCommitMessages}
                     options={commitOptions}
                     onOptionsChange={(next) => (commitOptions = next)}
@@ -11339,8 +11358,6 @@
                       : undefined}
                     {recentAuthors}
                     onOpenGitConfig={() => openSettings("gitConfig")}
-                    onAmend={() => void recovery?.amendLatest()}
-                    {amendDisabledReason}
                   >
                     {#snippet overflow(closeMore: () => void)}
                       <div class="menu-label" role="presentation">撤销与恢复</div>
@@ -11348,6 +11365,7 @@
                         <RecoveryActions
                           opened={opened}
                           variant="menu"
+                          amendBlockedReason={amendDisabledReason}
                           onSettled={closeMore}
                           disabled={writeLocked}
                           {nextId}
@@ -11403,6 +11421,7 @@
                   contextDisabledReason={diffContextDisabledReason}
                   findable
                   onHunkNav={reportMultiHunk}
+                  readingEntries={readingFocusEntries}
                   showBatchActions={filesHidden}
                   stageCount={batch.stage.length}
                   unstageCount={batch.unstage.length}
@@ -11457,6 +11476,7 @@
                   fileCount={opened.snapshot.files.length}
                   onRetry={() => void loadSelectedDiff()}
                   onHunkNav={reportChangesHunk}
+                  readingEntries={readingFocusEntries}
                   conflicted={selected ? (filesByPath.get(selected.path)?.unmerged ?? false) : false}
                   onResolve={() => {
                     if (selected) openConflict(selected.path);
@@ -11529,6 +11549,7 @@
               onFileHistory={openFileHistory}
               onOpenCommit={openCommitSearch}
               onOpenDiff={(path, side) => openFileDiff(path, side)}
+              readingEntries={readingFocusEntries}
               remote={remoteKey !== null}
               onReveal={(path, directory) => void revealInFolder(path, directory)}
               onOpenDefault={(path) => void openWithDefault(path)}
@@ -11647,6 +11668,7 @@
                   onMerge={() => runCommand("task.merge")}
                   onFileNav={(nav) => (historyNav = nav)}
                   onHunkNav={reportHistoryHunk}
+                  listHidden={filesHidden}
                   onActivity={reportHistoryActivity}
                   fullFile={diffFullFile}
                   onFullFile={setFullFile}

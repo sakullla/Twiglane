@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { diffTool, openDiffTools, useDiffTool } from "./helpers/diff-tools";
 import { tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import CommitDraft from "../src/lib/components/CommitDraft.svelte";
@@ -1205,9 +1206,9 @@ describe("差异与提交", () => {
         onLoadMore: () => {},
       },
     });
-    expect(screen.getByRole("button", { name: "并排" }).getAttribute("aria-pressed")).toBe("false");
-    await fireEvent.click(screen.getByRole("button", { name: "并排" }));
-    expect(screen.getByRole("button", { name: "并排" }).getAttribute("aria-pressed")).toBe("true");
+    expect((await diffTool("并排视图"))?.on).toBe(false);
+    await useDiffTool("并排视图");
+    expect((await diffTool("并排视图"))?.on).toBe(true);
     expect(screen.getByText(codeLine("kept"))).toBeTruthy();
     expect(screen.getByRole("button", { name: "暂存此块" }).hasAttribute("disabled")).toBe(false);
     expect(screen.getByRole("button", { name: "已截断" }).hasAttribute("disabled")).toBe(true);
@@ -1241,7 +1242,7 @@ describe("差异与提交", () => {
     expect(screen.queryByText(codeLine("kept"))).toBeNull();
   });
 
-  it("空暂存时提交不可用，范围改成计数入口而不是说明段落", async () => {
+  it("空暂存时提交不可用，范围入口在更多菜单，不留说明段落", async () => {
     const onScope = vi.fn();
     render(CommitDraft, {
       props: {
@@ -1263,8 +1264,9 @@ describe("差异与提交", () => {
     expect(document.querySelector("[data-commit-blocker]")?.textContent?.trim()).toBe("先暂存要提交的文件");
     // 提交区不再有说明性段落，只剩一行以内的元信息
     expect(document.querySelector(".composer p")).toBeNull();
-    const scopeButton = screen.getByRole("button", { name: "本次提交范围：0 个已暂存文件" });
-    await fireEvent.click(scopeButton);
+    // 范围入口在「更多」里，提交区不再重复已暂存数量。
+    await fireEvent.click(screen.getByRole("button", { name: "更多提交操作" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "本次提交范围…" }));
     expect(onScope).toHaveBeenCalledTimes(1);
   });
 });
@@ -1286,7 +1288,7 @@ describe("差异工具条分段与空/失败状态（T3）", () => {
     onNext: () => {},
   });
 
-  it("工具条按「位置与身份 → 显示方式 → 低频工具」排列，低频项不占主行", async () => {
+  it("工具条只留位置与身份、查找和更多，显示方式与低频项都在更多里", async () => {
     render(DiffView, {
       props: {
         ...base(),
@@ -1299,16 +1301,14 @@ describe("差异工具条分段与空/失败状态（T3）", () => {
     });
     const toolbar = document.querySelector(".diff-toolbar") as HTMLElement;
     const groups = [...toolbar.children] as HTMLElement[];
-    expect(groups).toHaveLength(3);
+    expect(groups).toHaveLength(2);
     expect(groups[0].className).toContain("context");
     // 第一段：上一个/下一个文件 + 路径与侧别，位置信息在前。
     expect(groups[0].querySelector(".file-nav")).toBeTruthy();
     expect(groups[0].querySelector(".diff-path")).toBeTruthy();
-    // 第二段：显示方式（统一/并排）。
-    expect(within(groups[1]).getByRole("group", { name: "差异布局" })).toBeTruthy();
-    // 第三段：低频文件工具收在最右的溢出菜单，不在主行内联。
-    expect(within(groups[1]).queryByRole("button", { name: "此文件历史" })).toBeNull();
-    await fireEvent.click(within(groups[2]).getByRole("button", { name: /更多差异工具/ }));
+    // 第二段：查找和「更多」。布局、换行和文件工具不在主行内联。
+    expect(within(groups[1]).getAllByRole("button").map((item) => item.getAttribute("aria-label"))).toEqual(["在差异中查找", "更多差异工具"]);
+    await fireEvent.click(within(groups[1]).getByRole("button", { name: /更多差异工具/ }));
     const dialog = screen.getByRole("dialog", { name: "差异工具" });
     expect(within(dialog).getByRole("option", { name: /此文件历史/ })).toBeTruthy();
     expect(within(dialog).getByRole("option", { name: /只看改动|完整文件/ })).toBeTruthy();
@@ -1319,11 +1319,10 @@ describe("差异工具条分段与空/失败状态（T3）", () => {
   it("没有历史、完整文件这些动作时不画空段，溢出只剩复制路径", async () => {
     render(DiffView, { props: { ...base(), selection, diff: null } });
     const groups = [...(document.querySelector(".diff-toolbar") as HTMLElement).children] as HTMLElement[];
-    expect(groups).toHaveLength(3);
+    expect(groups).toHaveLength(2);
     expect(groups[0].className).toContain("context");
-    expect(groups[1].querySelector(".segmented")).toBeTruthy();
     expect(document.querySelectorAll(".diff-toolbar-group:empty")).toHaveLength(0);
-    await fireEvent.click(within(groups[2]).getByRole("button", { name: /更多差异工具/ }));
+    await fireEvent.click(within(groups[1]).getByRole("button", { name: /更多差异工具/ }));
     const options = within(screen.getByRole("dialog", { name: "差异工具" })).getAllByRole("option");
     expect(options).toHaveLength(1);
     expect(options[0].textContent).toContain("复制文件路径");
@@ -1546,7 +1545,7 @@ describe("差异空白显示与纯空白过滤（T3）", () => {
 
   it("并排视图同样标出空白，过滤对两栏一起生效", async () => {
     render(DiffView, { props: base() });
-    await fireEvent.click(button("并排"));
+    await useDiffTool("并排视图");
     await openTool("显示空白字符");
     expect(document.querySelector(".side-cell .ws-space")).toBeTruthy();
 
@@ -1593,7 +1592,7 @@ describe("差异横向滚动", () => {
     expect(document.querySelector(".code-ruler")?.getAttribute("aria-hidden")).toBe("true");
     expect(document.querySelector(".code-ruler")?.textContent).toBe("");
     expect(document.querySelector(".split-hbars")).toBeNull();
-    await fireEvent.click(screen.getByRole("button", { name: /并排/ }));
+    await useDiffTool("并排视图");
     // 并排时滚动容器只管纵向，横向交给两栏各自的滚动条。
     expect(document.querySelector(".code-ruler")).toBeNull();
     expect(scroller.classList.contains("split-x")).toBe(true);
@@ -1607,7 +1606,7 @@ describe("差异横向滚动", () => {
 
   it("并排两栏各自横向滚动：每栏的滚动条只平移本栏的代码，横向滑动滚指针所在的栏", async () => {
     renderDiff();
-    await fireEvent.click(screen.getByRole("button", { name: /并排/ }));
+    await useDiffTool("并排视图");
     const scroller = document.querySelector(".diff-scroll") as HTMLElement;
     const [left, right] = [...document.querySelectorAll<HTMLElement>(".split-hbar")];
     right.scrollLeft = 240;
@@ -1687,7 +1686,7 @@ describe("差异横向滚动", () => {
       await nextFrame();
       const floor = `${longLine.length * 10}px`;
       expect(scroller.style.getPropertyValue("--code-floor")).toBe(floor);
-      await fireEvent.click(screen.getByRole("button", { name: /并排/ }));
+      await useDiffTool("并排视图");
       await nextFrame();
       expect(scroller.style.getPropertyValue("--code-floor")).toBe(floor);
       await view.rerender({ diff: createTextDiff("a.ts", "short\n", "other\n", 1) });
@@ -1813,12 +1812,12 @@ describe("差异横向滚动", () => {
       const before = scroller.style.getPropertyValue("--code-floor");
       const code = [...document.querySelectorAll<HTMLElement>(".code-in")].find((node) => node.textContent === longLine);
       code?.append("这段文字不属于这一行".repeat(50));
-      await fireEvent.click(screen.getByRole("button", { name: /并排/ }));
-      await fireEvent.click(screen.getByRole("button", { name: /统一/ }));
+      await useDiffTool("并排视图");
+      await useDiffTool("统一视图");
       await nextFrame();
       expect(scroller.style.getPropertyValue("--code-floor")).toBe(before);
       const cancel = vi.spyOn(globalThis, "cancelAnimationFrame");
-      await fireEvent.click(screen.getByRole("button", { name: /并排/ }));
+      await useDiffTool("并排视图");
       view.unmount();
       expect(cancel).toHaveBeenCalled();
       cancel.mockRestore();
@@ -2876,10 +2875,9 @@ describe("行选暂存（R6）", () => {
         onStageLines,
       },
     });
-    const toggle = screen.getByRole("button", { name: "选择行" });
-    expect(toggle.getAttribute("aria-pressed")).toBe("false");
-    await fireEvent.click(toggle);
-    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    expect((await diffTool("选择行"))?.on).toBe(false);
+    const toggle = await useDiffTool("选择行");
+    expect((await diffTool("选择行"))?.on).toBe(true);
     // 上下文行、块标题没有可选控件：只有新增/删除行能选。
     expect(screen.queryByRole("button", { name: /第 1 行/ })).toBeNull();
     expect(screen.queryByRole("button", { name: /第 3 行/ })).toBeNull();
@@ -2918,7 +2916,7 @@ describe("行选暂存（R6）", () => {
     // 焦点留在工具栏按钮上时按 Esc，同样退出选行模式并清空已选行。
     toggle.focus();
     await fireEvent.keyDown(toggle, { key: "Escape" });
-    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect((await diffTool("选择行"))?.on).toBe(false);
     expect(document.querySelector("[data-line-count]")).toBeNull();
   });
 
@@ -2935,7 +2933,7 @@ describe("行选暂存（R6）", () => {
         onStageLines: () => {},
       },
     });
-    await fireEvent.click(screen.getByRole("button", { name: "选择行" }));
+    await useDiffTool("选择行");
     const row = document.querySelector<HTMLElement>(".diff-line.add")!;
     expect(row.classList.contains("pickable")).toBe(true);
     await fireEvent.click(row);
@@ -2960,8 +2958,8 @@ describe("行选暂存（R6）", () => {
         onStageLines,
       },
     });
-    await fireEvent.click(screen.getByRole("button", { name: "并排" }));
-    await fireEvent.click(screen.getByRole("button", { name: "选择行" }));
+    await useDiffTool("并排视图");
+    await useDiffTool("选择行");
     expect(document.querySelectorAll(".side-row").length).toBeGreaterThan(0);
     await fireEvent.click(screen.getByRole("button", { name: "选择删除第 2 行" }));
     await fireEvent.click(screen.getByRole("button", { name: "暂存选中行" }));
@@ -2981,8 +2979,8 @@ describe("行选暂存（R6）", () => {
         onStageLines: () => {},
       },
     });
-    await fireEvent.click(screen.getByRole("button", { name: "并排" }));
-    await fireEvent.click(screen.getByRole("button", { name: "选择行" }));
+    await useDiffTool("并排视图");
+    await useDiffTool("选择行");
     await fireEvent.click(document.querySelector<HTMLElement>(".side-cell.del")!);
     await fireEvent.click(document.querySelector<HTMLElement>(".side-cell.add")!);
     expect(document.querySelectorAll(".side-cell.picked")).toHaveLength(2);
@@ -3000,15 +2998,15 @@ describe("行选暂存（R6）", () => {
       onStageLines: () => {},
     };
     const view = render(DiffView, { props: { ...base, diff: pickableDiff(), fullFile: true } });
-    const toggle = () => screen.getByRole("button", { name: "选择行" }) as HTMLButtonElement;
-    expect(toggle().disabled).toBe(true);
-    expect(toggle().title).toContain("完整文件");
+    const pick = () => diffTool("选择行");
+    expect((await pick())?.disabled).toBe(true);
+    expect((await pick())?.text).toContain("完整文件");
 
     await view.rerender({ ...base, diff: pickableDiff({ binary: true }), fullFile: false });
-    expect(toggle().title).toContain("二进制");
+    expect((await pick())?.text).toContain("二进制");
 
     await view.rerender({ ...base, diff: pickableDiff({ truncated: true, complete: false }), fullFile: false });
-    expect(toggle().title).toContain("截断");
+    expect((await pick())?.text).toContain("截断");
 
     const whole: DiffLine[] = [
       { kind: "meta", text: "new file mode 100644", oldNo: null, newNo: null, hunkIndex: null },
@@ -3016,10 +3014,10 @@ describe("行选暂存（R6）", () => {
       { kind: "add", text: "+only", oldNo: null, newNo: 1, hunkIndex: 0 },
     ];
     await view.rerender({ ...base, diff: pickableDiff({ lines: whole }), fullFile: false });
-    expect(toggle().title).toContain("文件本身");
+    expect((await pick())?.text).toContain("文件本身");
 
     await view.rerender({ ...base, diff: pickableDiff(), fullFile: false, readOnly: true });
-    expect(screen.queryByRole("button", { name: "选择行" })).toBeNull();
+    expect(await diffTool("选择行")).toBeNull();
   });
 
   it("空白过滤打开时清空行选，隐藏的块不会被写进暂存", async () => {
@@ -3035,7 +3033,7 @@ describe("行选暂存（R6）", () => {
         onStageLines: () => {},
       },
     });
-    await fireEvent.click(screen.getByRole("button", { name: "选择行" }));
+    await useDiffTool("选择行");
     await fireEvent.click(screen.getByRole("button", { name: "选择新增第 2 行" }));
     expect(document.querySelector("[data-line-count]")?.textContent).toContain("1");
 
@@ -3045,7 +3043,7 @@ describe("行选暂存（R6）", () => {
     await tick();
     // 可见行集合变了：选择与选行模式一起失效，看不见的行不会被写入。
     expect(document.querySelector("[data-line-count]")).toBeNull();
-    expect(screen.getByRole("button", { name: "选择行" }).getAttribute("aria-pressed")).toBe("false");
+    expect(document.querySelector("[data-line-pick]")).toBeNull();
   });
 });
 describe("改动视图的按行暂存（R6）", () => {
@@ -3053,9 +3051,9 @@ describe("改动视图的按行暂存（R6）", () => {
     mocks.stageLines.mockResolvedValue({ ...snapshot, generation: 5 });
     renderApp();
     await openRepo();
-    const toggle = await screen.findByRole("button", { name: "选择行" });
-    expect(toggle.hasAttribute("disabled")).toBe(false);
-    await fireEvent.click(toggle);
+    await waitFor(() => expect(document.querySelector("[data-diff-row]")).toBeTruthy());
+    expect((await diffTool("选择行"))?.disabled).toBe(false);
+    await useDiffTool("选择行");
     const picks = [...document.querySelectorAll<HTMLButtonElement>("[data-line-pick]")];
     expect(picks.length).toBeGreaterThan(0);
     await fireEvent.click(picks[0]);
@@ -3084,7 +3082,7 @@ describe("改动视图的按行暂存（R6）", () => {
     await openRepo();
     const composer = () => document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!;
     await fireEvent.input(composer(), { target: { value: "保留的说明" } });
-    await fireEvent.click(await screen.findByRole("button", { name: "选择行" }));
+    await useDiffTool("选择行");
     await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-line-pick]")!);
     await fireEvent.click(screen.getByRole("button", { name: "暂存选中行" }));
     expect((await screen.findAllByText(/差异已变化/)).length).toBeGreaterThan(0);
@@ -3103,7 +3101,7 @@ describe("改动视图的按行暂存（R6）", () => {
     );
     renderApp();
     await openRepo();
-    await fireEvent.click(await screen.findByRole("button", { name: "选择行" }));
+    await useDiffTool("选择行");
     await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-line-pick]")!);
     await fireEvent.click(screen.getByRole("button", { name: "暂存选中行" }));
     await waitFor(() => expect(mocks.stageLines).toHaveBeenCalledTimes(1));
@@ -3183,44 +3181,23 @@ describe("差异工具条随面板宽度收敛（R2）", () => {
     };
   }
 
-  it("低频工具任何宽度都在溢出菜单；900 宽布局仍直接可见，560 再收布局", async () => {
+  it("各种宽度的工具条相同：只留切换、路径、查找与更多，布局和选行在更多里", async () => {
     resetDiffPrefs();
-    const width = stubToolbarWidth(1200);
-    try {
-      render(DiffView, { props: baseProps() });
-      await tick();
-      // 宽窗口主行也只留核心动作与布局切换：语言、显示偏好、历史与完整文件始终在溢出里。
-      expect(screen.queryByRole("button", { name: "显示空白字符" })).toBeNull();
-      expect(screen.queryByRole("button", { name: "此文件历史" })).toBeNull();
-      expect(screen.getByRole("button", { name: /更多差异工具/ })).toBeTruthy();
-      expect((document.querySelector(".diff-toolbar") as HTMLElement).children).toHaveLength(3);
-
-      cleanup();
-      width.set(900);
-      render(DiffView, { props: baseProps() });
-      await tick();
-      expect(screen.queryByRole("button", { name: "显示空白字符" })).toBeNull();
-      expect(screen.getByRole("group", { name: "差异布局" })).toBeTruthy();
-      expect(screen.queryByRole("button", { name: "此文件历史" })).toBeNull();
-      expect(screen.getByRole("button", { name: /更多差异工具/ })).toBeTruthy();
-
-      cleanup();
-      width.set(560);
-      render(DiffView, { props: baseProps() });
-      await tick();
-      // 最小窗口：只留文件/改动块导航、当前路径与溢出入口；长路径靠完整提示辨认。
-      expect(screen.queryByRole("group", { name: "差异布局" })).toBeNull();
-      expect(screen.queryByRole("button", { name: "显示空白字符" })).toBeNull();
-      expect(screen.getByRole("button", { name: "上一个文件" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "上一处改动" })).toBeTruthy();
-      expect(document.querySelector(".diff-path")?.getAttribute("title")).toBe("demo.txt（未暂存）");
-      await fireEvent.click(screen.getByRole("button", { name: /更多差异工具/ }));
-      const dialog = screen.getByRole("dialog", { name: "差异工具" });
-      expect(within(dialog).getByRole("option", { name: /显示空白字符/ })).toBeTruthy();
-      expect(within(dialog).getByRole("option", { name: /此文件历史/ })).toBeTruthy();
-      expect(dialog.querySelector(".diff-tool-language .lang-chip")).toBeTruthy();
-    } finally {
-      width.restore();
+    for (const size of [1200, 900, 560]) {
+      const width = stubToolbarWidth(size);
+      try {
+        render(DiffView, { props: { ...baseProps(), onStageLines: () => {}, onEdit: () => {} } });
+        await tick();
+        const labels = [...document.querySelectorAll(".diff-toolbar button")].map((item) => item.getAttribute("aria-label"));
+        expect(labels, `${size}`).toEqual(["上一个文件", "下一个文件", "上一处改动", "下一处改动", "在差异中查找", "更多差异工具"]);
+        const dialog = await openDiffTools();
+        for (const name of [/^统一视图/, /^并排视图/, /^自动换行/, /^选择行/, /^编辑工作区文件/, /^显示空白字符/, /^此文件历史/]) {
+          expect(within(dialog).getByRole("option", { name }), `${size} ${name}`).toBeTruthy();
+        }
+      } finally {
+        cleanup();
+        width.restore();
+      }
     }
   });
 
@@ -3284,34 +3261,18 @@ describe("差异工具条随面板宽度收敛（R2）", () => {
     }
   });
 
-  it("窄工具条把「清除」收进溢出，未选中时说明原因，选中后显示行数", async () => {
+  it("窄工具条的选行操作条仍完整：清除与全选直接可用", async () => {
     const width = stubToolbarWidth(560);
     try {
       render(DiffView, { props: { ...baseProps(), onStageLines: () => {} } });
       await tick();
-      await fireEvent.click(screen.getByRole("button", { name: "选择行" }));
-      // 写入入口留在原位，只有「清除」进了溢出。
-      expect(screen.queryByRole("button", { name: "清除选中的行" })).toBeNull();
+      await useDiffTool("选择行");
+      const clear = () => screen.getByRole("button", { name: "清除选中的行" });
+      expect(clear().hasAttribute("disabled")).toBe(true);
       expect(screen.getByRole("button", { name: "暂存选中行" }).hasAttribute("disabled")).toBe(true);
-
-      const trigger = screen.getByRole("button", { name: /更多差异工具/ });
-      await fireEvent.click(trigger);
-      const dialog = () => screen.getByRole("dialog", { name: "差异工具" });
-      let clear = within(dialog()).getByRole("option", { name: /清除选中的行/ });
-      expect(clear.getAttribute("aria-disabled")).toBe("true");
-      expect(clear.textContent).toContain("还没有选中任何行");
-      // 禁用条目不执行，也不把弹层关掉让用户以为已经清空。
-      await fireEvent.click(clear);
-      expect(dialog()).toBeTruthy();
-      await fireEvent.keyDown(dialog(), { key: "Escape" });
-
       await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-line-pick]")!);
       expect(document.querySelector("[data-line-count]")?.textContent).toBe("1 行");
-      await fireEvent.click(trigger);
-      clear = within(dialog()).getByRole("option", { name: /清除选中的行/ });
-      expect(clear.getAttribute("aria-disabled")).toBeNull();
-      expect(clear.textContent).toContain("已选 1 行");
-      await fireEvent.click(clear);
+      await fireEvent.click(clear());
       expect(document.querySelector("[data-line-count]")?.textContent).toBe("0 行");
     } finally {
       width.restore();
@@ -3341,46 +3302,7 @@ describe("差异工具条随面板宽度收敛（R2）", () => {
     }
   });
 
-  it("文件名被挤到截断时继续收缩工具，而不是让文件名消失", async () => {
-    resetDiffPrefs();
-    const width = stubToolbarWidth(1200);
-    const observers = stubObservers();
-    // happy-dom 没有排版：文字自然宽度 120，实际只分到 40，即文件名被省略。
-    const rangeRect = vi.spyOn(Range.prototype, "getBoundingClientRect").mockReturnValue({ width: 120 } as DOMRect);
-    const original = HTMLElement.prototype.getBoundingClientRect;
-    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
-      if (this.matches(".diff-path strong")) return { width: 40 } as DOMRect;
-      return original.call(this);
-    });
-    try {
-      render(DiffView, { props: baseProps() });
-      await tick();
-      await tick();
-      await tick();
-      // 宽度本该是完整档，但文件名放不下：布局与显示偏好都收进溢出。
-      await waitFor(() => expect(screen.queryByRole("group", { name: "差异布局" })).toBeNull());
-      expect(screen.queryByRole("button", { name: "显示空白字符" })).toBeNull();
-      expect(screen.getByRole("button", { name: /更多差异工具/ })).toBeTruthy();
-
-      // 文件名放得下之后，宽度变化会从完整档重新量；布局回到直接可见，
-      // 显示偏好作为低频工具仍在溢出菜单里，不回主行。
-      rangeRect.mockReturnValue({ width: 40 } as DOMRect);
-      width.set(1260);
-      observers.flush();
-      await tick();
-      await waitFor(() => expect(screen.getByRole("group", { name: "差异布局" })).toBeTruthy());
-      expect(screen.queryByRole("button", { name: "显示空白字符" })).toBeNull();
-      await fireEvent.click(screen.getByRole("button", { name: /更多差异工具/ }));
-      expect(within(screen.getByRole("dialog", { name: "差异工具" })).getByRole("option", { name: /显示空白字符/ })).toBeTruthy();
-    } finally {
-      rect.mockRestore();
-      rangeRect.mockRestore();
-      observers.restore();
-      width.restore();
-    }
-  });
-
-  it("窗口缩放只改显示档位，显示偏好与差异布局不被重置", async () => {
+  it("窗口缩放不重置显示偏好与差异布局", async () => {
     resetDiffPrefs();
     const width = stubToolbarWidth(560);
     const observers = stubObservers();
@@ -3396,8 +3318,7 @@ describe("差异工具条随面板宽度收敛（R2）", () => {
       width.set(900);
       observers.flush();
       await tick();
-      expect(screen.getByRole("button", { name: "并排" }).getAttribute("aria-pressed")).toBe("true");
-      // 900 属于中间档：布局回到直接可见；显示偏好与文件工具仍在溢出里，
+      expect((await diffTool("并排视图"))?.on).toBe(true);
       // 溢出入口不画圆点，只在可访问名里说明有开关在生效。
       expect(screen.queryByRole("button", { name: "显示空白字符" })).toBeNull();
       expect(trigger().getAttribute("data-active")).toBeNull();
@@ -3468,9 +3389,8 @@ describe("差异里的文档阅读入口（R5）", () => {
   it("Markdown 差异给出版本明确的阅读入口，普通文本差异不出现", async () => {
     const onReadDocument = vi.fn();
     const view = render(DiffView, { props: viewProps({ onReadDocument }) });
-    const button = await screen.findByRole("button", { name: "阅读文档" });
-    expect(button.getAttribute("title")).toContain("改动后");
-    await fireEvent.click(button);
+    expect((await diffTool("阅读文档"))?.text).toContain("改动后");
+    const button = await useDiffTool("阅读文档");
     expect(onReadDocument).toHaveBeenCalledTimes(1);
     expect(onReadDocument.mock.calls[0][0]).toEqual(documentSides);
     expect(onReadDocument.mock.calls[0][1]).toBe("new");
@@ -3478,13 +3398,12 @@ describe("差异里的文档阅读入口（R5）", () => {
 
     // 同一个组件换成没有文档来源的差异：入口整体消失，不留一个点了没反应的按钮。
     await view.rerender(viewProps({ onReadDocument, diff: { ...diffFor("docs/readme.md", false), document: undefined } }));
-    expect(screen.queryByRole("button", { name: "阅读文档" })).toBeNull();
+    expect(await diffTool("阅读文档")).toBeNull();
 
     // 删除侧只剩改动前：默认落在真实存在的那一侧，不伪造改动后正文。
     await view.rerender(viewProps({ onReadDocument, diff: markdownDiff({ document: { ...documentSides, new: null } }) }));
-    const onlyOld = await screen.findByRole("button", { name: "阅读文档" });
-    expect(onlyOld.getAttribute("title")).toContain("改动前");
-    await fireEvent.click(onlyOld);
+    expect((await diffTool("阅读文档"))?.text).toContain("改动前的版本");
+    await useDiffTool("阅读文档");
     expect(onReadDocument.mock.calls.at(-1)?.[1]).toBe("old");
   });
 
@@ -3654,7 +3573,7 @@ describe("差异逐行选择交互：Shift 连选与 Esc 退出", () => {
       },
     });
 
-    await fireEvent.click(screen.getByRole("button", { name: "选择行" }));
+    await useDiffTool("选择行");
     const picks = () => [...document.querySelectorAll<HTMLButtonElement>("[data-line-pick]")];
     expect(picks()).toHaveLength(5);
 
@@ -3678,7 +3597,7 @@ describe("差异逐行选择交互：Shift 连选与 Esc 退出", () => {
     // 聚焦差异滚动容器后按 Esc 直接退出选行模式并清掉已选状态。
     const scroller = screen.getByRole("textbox", { name: "差异文本" });
     await fireEvent.keyDown(scroller, { key: "Escape" });
-    expect(screen.getByRole("button", { name: "选择行" }).getAttribute("aria-pressed")).toBe("false");
+    expect((await diffTool("选择行"))?.on).toBe(false);
     expect(document.querySelector("[data-line-count]")).toBeNull();
   });
 
@@ -3741,7 +3660,7 @@ describe("差异逐行选择交互：Shift 连选与 Esc 退出", () => {
     const lnNodes = [...document.querySelectorAll<HTMLElement>(".diff-line .ln.ln-pickable")];
     expect(lnNodes.length).toBeGreaterThanOrEqual(4);
     await fireEvent.click(lnNodes[0]);
-    expect(screen.getByRole("button", { name: "选择行" }).getAttribute("aria-pressed")).toBe("true");
+    expect((await diffTool("选择行"))?.on).toBe(true);
     expect(document.querySelector("[data-line-count]")?.textContent).toBe("1 行");
     await fireEvent.click(lnNodes[lnNodes.length - 1], { shiftKey: true });
     expect(document.querySelector("[data-line-count]")?.textContent).toBe("3 行");
@@ -3950,7 +3869,7 @@ describe("改动列表复选框直连暂存与顶部三态全选（R2）", () =>
     expect(document.querySelector('.file-row[aria-selected="true"]')?.getAttribute("aria-label")).toBe("src/a.ts");
     const stageAll = () => document.querySelector<HTMLButtonElement>("[data-stage-all]")!;
     expect(stageAll().getAttribute("aria-checked")).toBe("false");
-    expect(document.querySelector(".file-stage-summary")?.textContent).toContain("已暂存 0/3");
+    expect(document.querySelector('.file-group[data-section-side="staged"]')).toBeNull();
 
     // 单击首行左侧复选框：仅暂存 src/a.ts，不进入多选，提交区待提交计数更新为 1
     const firstCheck = screen.getByRole("checkbox", { name: "暂存 src/a.ts" });
@@ -3966,7 +3885,8 @@ describe("改动列表复选框直连暂存与顶部三态全选（R2）", () =>
     expect(stagedCheck.classList.contains("checked")).toBe(true);
     expect(document.querySelector(".composer")?.textContent).toContain("1 个已暂存文件");
     expect(stageAll().getAttribute("aria-checked")).toBe("mixed");
-    expect(document.querySelector(".file-stage-summary")?.textContent).toContain("已暂存 1/3");
+    // 已暂存数量只在分组标题出现。
+    expect(document.querySelector('.file-group[data-section-side="staged"] .count')?.textContent).toBe("1");
 
     // 再次单击该已暂存行复选框：取消暂存 src/a.ts，顶部恢复未勾态
     await fireEvent.click(stagedCheck);
@@ -4036,7 +3956,7 @@ describe("改动列表复选框直连暂存与顶部三态全选（R2）", () =>
       change("partial.ts", "modified", "modified"),
     ]));
     expect(stageAllBtn().getAttribute("aria-checked")).toBe("mixed");
-    expect(document.querySelector(".file-stage-summary")?.textContent).toContain("已暂存 1/1（含部分暂存 1）");
+    expect([...document.querySelectorAll("[data-partial-stage]")].map((item) => item.textContent), "两侧的行都标出部分").toEqual(["部分", "部分"]);
     expect(screen.getByRole("checkbox", { name: "暂存 partial.ts" }).getAttribute("aria-checked")).toBe("false");
     expect(screen.getByRole("checkbox", { name: "取消暂存 partial.ts" }).getAttribute("aria-checked")).toBe("true");
     await fireEvent.click(stageAllBtn());
@@ -4142,7 +4062,7 @@ describe("改动列表复选框直连暂存与顶部三态全选（R2）", () =>
     expect(stageAllBtn().disabled).toBe(true);
     expect(stageAllBtn().getAttribute("aria-checked")).toBe("false");
     expect(stageAllBtn().title).toContain("冲突");
-    expect(document.querySelector(".file-stage-summary")?.textContent).toContain("仅含 1 个冲突");
+    expect(document.querySelector('.file-group[data-section-side="conflicted"] .count')?.textContent).toBe("1");
   });
 
   it("搜索或状态筛选激活时，顶部全选仅作用于当前可见非冲突文件并标明操作数", async () => {
@@ -4170,7 +4090,6 @@ describe("改动列表复选框直连暂存与顶部三态全选（R2）", () =>
     const view = render(FileList, { props: props("src/") });
     const stageAllBtn = () => document.querySelector<HTMLButtonElement>("[data-stage-all]")!;
     expect(stageAllBtn().textContent).toContain("筛选内全选");
-    expect(document.querySelector(".file-stage-summary")?.textContent).toContain("筛选内已暂存 1/3");
     expect(stageAllBtn().getAttribute("aria-checked")).toBe("mixed");
     expect(stageAllBtn().title).toContain("当前筛选可见的 2 个未暂存文件");
     await fireEvent.click(stageAllBtn());
@@ -4181,7 +4100,6 @@ describe("改动列表复选框直连暂存与顶部三态全选（R2）", () =>
     await fireEvent.click(screen.getByRole("menuitemradio", { name: "新增与未跟踪" }));
     expect(stageAllBtn().getAttribute("aria-checked")).toBe("false");
     expect(stageAllBtn().title).toContain("当前筛选可见的 1 个未暂存文件");
-    expect(document.querySelector(".file-stage-summary")?.getAttribute("title")).toContain("本次提交共 1 个文件，不受筛选影响");
     await fireEvent.click(stageAllBtn());
     expect(onStageAll).toHaveBeenLastCalledWith(["src/new.ts"]);
 

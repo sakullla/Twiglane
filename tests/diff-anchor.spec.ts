@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
+import { useDiffTool } from "./helpers/diff-tools";
 import { afterEach, describe, expect, it } from "vitest";
 import DiffView from "../src/lib/components/DiffView.svelte";
 import { nearestAnchorPosition } from "../src/lib/diff-anchor";
@@ -50,7 +51,7 @@ describe("差异阅读锚点", () => {
 
   it("搜索当前行跟随补丁行号，布局和相同快照刷新保留选区，换补丁后移除", async () => {
     const view = render(DiffView, { props });
-    await fireEvent.click(screen.getByRole("button", { name: "选择行" }));
+    await useDiffTool("选择行");
     await fireEvent.click(screen.getByRole("button", { name: "选择新增第 2 行" }));
     await view.rerender({ diff: { ...patch(), generation: 2 }, layout: "split" });
     expect(screen.getByRole("button", { name: "取消选择新增第 2 行" })).toBeTruthy();

@@ -19,7 +19,7 @@
     type ExternalToolContext,
   } from "../external-tools";
   import { codePrefs, diffRowHeight, setDiffLayout, toggleDiffWrap } from "../code-prefs.svelte";
-  import { CONTEXT_EXPAND_STEP, HUNK_FIRST, HUNK_LAST, HUNK_NONE, analyzeDiffSpecials, buildExpandedDiffLines, changeRunIndexes, filterDiffHunks, formatFilePatch, formatHunkPatch, hunkCaption, hunkJump, hunkRowIndexes, lineSelectionScope, splitColumnsFit, toSideRows, visibleDiffLines, type ContextExpandSpec, type DisplayDiffLine, type HunkNavReport, type ViewLine, type WhitespaceFilter } from "../diff";
+  import { CONTEXT_EXPAND_STEP, HUNK_FIRST, HUNK_LAST, HUNK_NONE, analyzeDiffSpecials, buildExpandedDiffLines, changeRunIndexes, filterDiffHunks, formatFilePatch, formatHunkPatch, hunkCaption, hunkJump, hunkRowIndexes, lineSelectionScope, splitColumnsFit, toSideRows, visibleDiffLines, diffToolsKey, type ContextExpandSpec, type DiffTools, type DisplayDiffLine, type HunkNavReport, type ViewLine, type WhitespaceFilter } from "../diff";
   import { clearDiffFilterRules, DEFAULT_CONTEXT_LINES, DEFAULT_WHITESPACE_MODE, DIFF_CONTEXT_CHOICES, diffPrefs, hasActiveDiffFilters, hasCustomDiffFilters, setContextLines, showAllDiffChanges, setWhitespaceMode, toggleHideWhitespaceOnly, toggleIgnoreBlankLines, toggleIgnoreCase, toggleIgnoreEol, toggleShowWhitespace } from "../diff-prefs.svelte";
   import { normalizeError } from "../errors";
   import type { IconName } from "../icons";
@@ -222,6 +222,8 @@
     onOpenSubmodule?: (path: string) => void;
     /** R2/R7：旧版 SSH 远端组件缺少 `diff_options` 特性时，禁用非默认上下文行数档位并展示升级提示。 */
     contextDisabledReason?: string | null;
+    /** 外壳提供的阅读入口（例如专注阅读），并入「更多」菜单。 */
+    readingEntries?: () => ContextMenuEntry[];
     /** R2：用户在「更多差异工具」中切换上下文行数档位时的可选通知回调。 */
     onContextLines?: (lines: DiffContextLines) => void;
   }
@@ -298,6 +300,7 @@
     onOpenSubmodule,
     contextDisabledReason = null,
     onContextLines,
+    readingEntries,
   }: Props = $props();
   const highlightOwner = Symbol("diff-find");
   let menu = $state<ContextMenuRequest | null>(null);
@@ -1147,7 +1150,7 @@
       if (document.activeElement?.closest("[data-line-pick]")) {
         scroller?.focus({ preventScroll: true });
       } else if (document.activeElement?.closest(".diff-pick-actions")) {
-        root.querySelector<HTMLButtonElement>(".diff-pick-btn")?.focus({ preventScroll: true });
+        root.querySelector<HTMLButtonElement>(".diff-more-btn")?.focus({ preventScroll: true });
       }
     }
     pickMode = next;
@@ -1233,39 +1236,16 @@
   });
 
   /* ------------------------------------------------------------------ *
-   * 工具条随差异面板宽度收敛（R2）。
-   * 当前文件、文件/改动块导航与主写入动作始终留在原位；空间不足时，低频文件工具与
-   * 查看偏好收进同一个溢出入口。溢出项和直接入口读同一份状态，因此生效值、禁用原因
-   * 与执行结果只有一套事实来源；宽度未知（首帧或测试环境）时按完整工具条渲染。
+   * 工具条常驻切换文件、路径、增删行数、改动导航、查找和「更多」。
+   * 布局、换行、选行、编辑与阅读文档都在「更多」里，命令面板读同一份状态；
+   * 生效中的非默认状态（完整文件、已隐藏、比对规则、选行）另有常驻提示。
    * ------------------------------------------------------------------ */
-  type ToolTier = "full" | "compact" | "narrow";
-  /** 面板宽到这里为止时全部工具直接可见；再窄就依次收敛一档。 */
-  const FULL_MIN = 1160;
-  const COMPACT_MIN = 720;
-  let toolbar = $state<HTMLDivElement | null>(null);
-  let toolbarWidth = $state(0);
-  /** 实际渲染后仍溢出时追加收敛的档数：0 按宽度，1 至少 compact，2 至少 narrow。 */
-  let escalated = $state(0);
   /** 溢出菜单的二级页：各类「忽略」比对规则收在这里，一级菜单只留一个入口。 */
   let moreView = $state<"root" | "rules">("root");
   let moreOpen = $state(false);
   let moreQuery = $state("");
   let moreActive = $state(0);
   let moreAnchor = $state<HTMLButtonElement | null>(null);
-  let baseTier = $derived<ToolTier>(
-    toolbarWidth <= 0 ? "full" : toolbarWidth >= FULL_MIN ? "full" : toolbarWidth >= COMPACT_MIN ? "compact" : "narrow",
-  );
-  let tier = $derived<ToolTier>(
-    escalated === 0 ? baseTier : escalated === 1 ? (baseTier === "full" ? "compact" : "narrow") : "narrow",
-  );
-  let showLayoutInline = $derived(tier !== "narrow");
-  let compactLayoutButton = $derived(
-    !showLayoutInline && toolbarWidth >= 470 && !layout &&
-    currentDiff && !currentDiff.binary && !currentDiff.preview && currentDiff.lines.length > 0,
-  );
-  /* 语言、显示偏好、文件历史与完整文件是低频动作：任何宽度都收进「更多差异工具」，
-     主行只留文件路径、增删统计、上下文动作与布局切换；生效状态仍在溢出按钮的
-     计数与「已隐藏 N 处」「完整文件」提示里，不会跟着藏起来。 */
   let showOverflow = $derived(Boolean(selection));
   /* Markdown 差异才有文档来源：前后版本的正文都在对应版本里读，不从这份 diff 拼。 */
   let documentSides = $derived(onReadDocument ? currentDiff?.document ?? null : null);
@@ -1289,7 +1269,7 @@
     return null;
   }
 
-  /* 语言与上下文行数收进溢出菜单顶部的常驻行；「阅读文档」是上下文主动作，只在最窄档进菜单。 */
+  /* 语言与上下文行数收进溢出菜单顶部的常驻行。 */
   const toolsQuery = $derived(moreQuery.trim().toLowerCase());
   const showLanguageInMenu = $derived(
     Boolean(currentDiff && !currentDiff.binary && selection && moreView === "root" &&
@@ -1299,7 +1279,24 @@
     Boolean(currentDiff && !currentDiff.binary && !currentDiff.preview && !conflicted && selection &&
       moreView === "root" && (!toolsQuery || "上下文行数 context".includes(toolsQuery))),
   );
-  let inlineReadDocument = $derived(tier !== "narrow" && Boolean(documentSides && selection));
+  let hasTextDiff = $derived(
+    Boolean(selection && currentDiff && !currentDiff.binary && !currentDiff.preview && !currentDiff.submodule && !conflicted && currentDiff.lines.length > 0),
+  );
+  /** 「更多」菜单与命令面板共用的动作：当前差异不支持的项不出现。 */
+  let diffTools = $derived.by<DiffTools>(() => {
+    const tools: DiffTools = {};
+    if (hasTextDiff) {
+      tools.unified = { reason: null, on: preferred === "unified", run: () => chooseLayout("unified") };
+      tools.split = { reason: null, on: preferred === "split", run: () => chooseLayout("split") };
+      tools.wrap = { reason: null, on: wrapRequested, run: toggleDiffWrap };
+    }
+    if (showPickTools) {
+      tools.pick = { reason: pickMode || canPickLines ? null : pickBlocker, on: pickMode, run: () => setPickMode(!pickMode) };
+    }
+    if (onEdit && selection) tools.edit = { reason: null, run: () => onEdit?.(editLineHint()) };
+    if (documentSides && selection) tools.read = { reason: null, run: () => readDocument(moreAnchor) };
+    return tools;
+  });
 
   interface DiffTool {
     id: string;
@@ -1386,25 +1383,53 @@
 
   let overflowTools = $derived.by<DiffTool[]>(() => {
     const tools: DiffTool[] = [];
-    if (tier === "narrow") {
-      tools.push(
-        {
-          id: "layout-unified",
-          label: "统一视图",
-          icon: "rows",
-          selected: preferred === "unified",
-          state: preferred === "unified" ? "当前" : undefined,
-          run: () => chooseLayout("unified"),
-        },
-        {
-          id: "layout-split",
-          label: "并排视图",
-          icon: "split",
-          selected: preferred === "split",
-          state: preferred === "split" ? "当前" : undefined,
-          run: () => chooseLayout("split"),
-        },
-      );
+    const { unified, split: splitTool, wrap: wrapTool, pick, edit, read } = diffTools;
+    if (unified) {
+      tools.push({ id: "layout-unified", label: "统一视图", icon: "rows", selected: unified.on, state: unified.on ? "当前" : undefined, run: unified.run });
+    }
+    if (splitTool) {
+      tools.push({
+        id: "layout-split", label: "并排视图", icon: "split", selected: splitTool.on, state: splitTool.on ? "当前" : undefined,
+        note: cramped ? "窗口太窄，暂时使用统一视图" : undefined, run: splitTool.run,
+      });
+    }
+    if (wrapTool) {
+      tools.push({
+        id: "word-wrap",
+        label: "自动换行",
+        icon: "wrap-text",
+        selected: wrapRequested,
+        pressed: wrapRequested,
+        state: wrapFallback ? "超出上限" : wrapRequested ? "已开启" : undefined,
+        note: wrapFallback ? `当前可见 ${total} 行，超过 ${DIFF_WRAP_LIMIT} 行已自动回退为不换行` : undefined,
+        run: wrapTool.run,
+      });
+    }
+    if (pick) {
+      tools.push({
+        id: "pick-lines", label: "选择行", icon: "list-checks", selected: pick.on, state: pick.on ? "已开启" : undefined,
+        reason: pick.reason ?? undefined, note: "选中新增或删除行后单独暂存或放弃", run: pick.run,
+      });
+    }
+    if (edit) {
+      tools.push({ id: "edit-file", label: "编辑工作区文件", icon: "pencil", note: "保存只写入工作区，不暂存、不提交", run: edit.run });
+    }
+    if (read && documentSides) {
+      tools.push({
+        id: "read-document",
+        label: "阅读文档",
+        icon: "eye",
+        note: documentSides.new && documentSides.old ? "改动前 / 改动后两个版本" : documentSides.new ? "改动后的版本" : "改动前的版本",
+        run: read.run,
+      });
+    }
+    for (const entry of readingEntries?.() ?? []) {
+      if (!("id" in entry) || !entry.run) continue;
+      const run = entry.run;
+      tools.push({
+        id: entry.id, label: entry.label, icon: entry.icon ?? "maximize", selected: entry.checked,
+        state: entry.checked ? "已开启" : entry.shortcut, note: entry.title, reason: entry.disabledReason, run: () => run(),
+      });
     }
     if (canFilterWhitespace) {
       tools.push(
@@ -1430,20 +1455,6 @@
           run: () => { moreView = "rules"; moreActive = 0; },
         },
       );
-    }
-    if (currentDiff && !currentDiff.binary && !currentDiff.preview && currentDiff.lines.length > 0) {
-      tools.push({
-        id: "word-wrap",
-        label: "自动换行",
-        icon: "wrap-text",
-        selected: wrapRequested,
-        pressed: wrapRequested,
-        state: wrapFallback ? "超出上限" : wrapRequested ? "已开启" : undefined,
-        note: wrapFallback
-          ? `当前可见 ${total} 行，超过 ${DIFF_WRAP_LIMIT} 行已自动回退为不换行`
-          : "长行在视口内自动折行（上限 2000 行）",
-        run: toggleDiffWrap,
-      });
     }
     if (onFullFile && selection) {
       tools.push({
@@ -1505,38 +1516,6 @@
         run: () => void copy(selection.path, "文件路径", true),
       });
     }
-    if (documentSides && selection && !inlineReadDocument) {
-      tools.push({
-        id: "read-document",
-        label: "阅读文档",
-        icon: "eye",
-        note: documentSides.new && documentSides.old ? "改动前 / 改动后两个版本" : documentSides.new ? "改动后的版本" : "改动前的版本",
-        run: () => readDocument(moreAnchor),
-      });
-    }
-    const allPickable = lines.filter((line): line is DisplayDiffLine & { hunkIndex: number; kind: "add" | "del" } => canPick(line));
-    const allPicked = allPickable.length > 0 && picked.length === allPickable.length;
-    if (tier === "narrow" && pickMode) {
-      tools.push(
-        {
-          id: "select-all-picks",
-          label: "全选可选行",
-          icon: "check",
-          reason: allPicked ? "已经选中全部可选行" : allPickable.length === 0 ? "没有可选中的行" : undefined,
-          run: () => {
-            picked = allPickable.map((line) => ({ hunkIndex: line.hunkIndex, kind: line.kind, oldNo: line.oldNo, newNo: line.newNo }));
-          },
-        },
-        {
-          id: "clear-picks",
-          label: "清除选中的行",
-          icon: "x",
-          state: picked.length > 0 ? `已选 ${picked.length} 行` : undefined,
-          reason: picked.length === 0 ? "还没有选中任何行" : undefined,
-          run: () => (picked = []),
-        },
-      );
-    }
     return tools;
   });
   let visibleTools = $derived.by(() => {
@@ -1555,79 +1534,6 @@
   let moreLabel = $derived(
     pressedToolCount > 0 ? `更多差异工具（${pressedToolCount} 项已开启）` : "更多差异工具",
   );
-  /**
-   * 工具条内容变化（含选中行数、过滤状态）后重新量一次；宽度没变时 ResizeObserver 不会回调。
-   * 「阅读文档」只在 Markdown 差异上有：从文本差异切到同宽度的 Markdown 差异会多一个按钮，
-   * 不重测就不会收敛，`.diff-toolbar` 的 flex-wrap 会多折一行而不是收进溢出菜单（R2）。
-   */
-  let toolbarSignature = $derived(
-    [
-      tier,
-      pickMode,
-      picked.length,
-      canFilterWhitespace,
-      Boolean(onFullFile),
-      Boolean(onFileHistory),
-      Boolean(onBlame),
-      refreshVisible,
-      fullFile,
-      inlineReadDocument,
-      Boolean(documentSides),
-      onEdit ? "edit" : "",
-      currentDiff ? `${currentDiff.additions ?? ""}:${currentDiff.deletions ?? ""}` : "",
-    ].join("|"),
-  );
-  /** 换文件后文件名长度变了：从完整档重新量，短名字不必继续收着工具。 */
-  let measuredPath = "";
-
-  /**
-   * 工具条是否太挤：整条换了行，或者文件名本身已经被截断。上下文段的基础宽度是 0，
-   * 工具多时它会被压到只剩复制按钮和徽标——文件名看不见，工具条就没有主语了。
-   * 这时把低频工具再收一档，而不是让文件名消失。
-   */
-  function toolbarCrowded(node: HTMLElement): boolean {
-    if (node.scrollWidth > node.clientWidth + 1) return true;
-    const groups = node.children;
-    if (groups.length > 1) {
-      const top = (groups[0] as HTMLElement).offsetTop;
-      for (const group of groups) if ((group as HTMLElement).offsetTop > top + 8) return true;
-    }
-    const name = node.querySelector<HTMLElement>(".diff-path strong");
-    if (!name || typeof document === "undefined" || typeof document.createRange !== "function") return false;
-    // scrollWidth 会取整：差零点几像素也会画出省略号，所以按文字实际排版宽度比。
-    const range = document.createRange();
-    range.selectNodeContents(name);
-    const natural = range.getBoundingClientRect().width;
-    const shown = name.getBoundingClientRect().width;
-    return natural > 0 && natural > shown + 0.01;
-  }
-
-  $effect(() => {
-    toolbarSignature;
-    const node = toolbar;
-    if (!node) return;
-    const path = selection?.path ?? "";
-    const read = () => {
-      const width = node.clientWidth;
-      if (width !== toolbarWidth || path !== measuredPath) {
-        toolbarWidth = width;
-        measuredPath = path;
-        if (escalated !== 0) {
-          // 先回到按宽度估算的档位，等它渲染后由下一轮再量，不拿旧档位的布局做判断。
-          escalated = 0;
-          return;
-        }
-      }
-      // 估算阈值之外的字体、缩放或长文件名由实际排版兜底；最多升到 narrow，避免来回抖动。
-      if (width > 0 && tier !== "narrow" && toolbarCrowded(node)) escalated += 1;
-    };
-    read();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(read);
-    observer.observe(node);
-    return () => observer.disconnect();
-  });
-
   /** 搜索词变化时回到第一项；过滤让条目变少时当前项不越界。 */
   let seenToolQuery = "";
   $effect(() => {
@@ -2714,10 +2620,11 @@
   $effect(() => {
     const report = onHunkNav;
     if (!report) return;
-    const key = `${hunkState.prevReason ?? ""}\0${hunkState.nextReason ?? ""}`;
+    const tools = diffTools;
+    const key = `${hunkState.prevReason ?? ""}\0${hunkState.nextReason ?? ""}\0${diffToolsKey(tools)}`;
     if (key === hunkPublished) return;
     hunkPublished = key;
-    report({ prevReason: hunkState.prevReason, nextReason: hunkState.nextReason, jump });
+    report({ prevReason: hunkState.prevReason, nextReason: hunkState.nextReason, jump, tools });
   });
   $effect(() => {
     const report = onHunkNav;
@@ -2857,10 +2764,8 @@
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section class="diff dense" class:embedded class:shared-x={shared} aria-label="差异详情" tabindex="-1" bind:this={root} title={cramped ? "窗口太窄，暂时使用统一视图" : undefined} onkeydown={onSectionKey}>
   {#if !embedded}
-  <!-- 工具条分三段：文件位置/身份 → 能对这个文件做什么 → 怎么显示。同段靠在一起，
-       段与段之间一条装饰竖线，扫视顺序与操作顺序一致（先认出文件，再选动作，最后是布局）。
-       窄窗口只把低频项收进末尾的溢出入口，本行三段的主操作不搬家。 -->
-  <div class="diff-toolbar" class:scrolled={scrollTop > 0} bind:this={toolbar}>
+  <!-- 工具条分两段：切换文件、路径与增删行数 → 生效中的非默认状态、查找和「更多」。 -->
+  <div class="diff-toolbar" class:scrolled={scrollTop > 0}>
     <div class="diff-toolbar-group context" data-toolbar-group="context">
       {#if fileNav}<FileNav nav={fileNav} />{/if}
       <div class="diff-file">
@@ -2869,18 +2774,6 @@
           <span class="diff-path" title={readOnly && readOnlyLabel ? `${selection.path}（${readOnlyLabel}）` : selection.side === "staged" ? `${selection.path}（已暂存）` : `${selection.path}（未暂存）`}>
             <bdi>{#if parts.dir}<span class="dir">{parts.dir}/</span>{/if}<strong>{parts.name}</strong></bdi>
           </span>
-          {#if !embedded}
-            <button
-              type="button"
-              class="icon-btn sm file-copy-btn"
-              data-copied={copiedPath ? "true" : undefined}
-              aria-label={copiedPath ? "已复制文件路径" : "复制文件路径"}
-              title={copiedPath ? "已复制路径" : `复制相对路径：${selection.path}`}
-              onclick={() => void copy(selection.path, "文件路径", true)}
-            >
-              <Icon name={copiedPath ? "check" : "copy"} size={12} />
-            </button>
-          {/if}
           <!-- 未暂存是改动视图的默认侧，不再单独标出；只有已暂存会把按块动作变成「取消暂存」，
                这时才需要提醒。 -->
           {#if readOnly && readOnlyLabel}
@@ -2934,58 +2827,6 @@
         </div>
       {/if}
     </div>
-    {#if (onEdit || inlineReadDocument) && selection}
-      <div class="diff-toolbar-group diff-actions-group" data-toolbar-group="actions">
-        {#if inlineReadDocument}
-          <!-- 文件身份之后的第一个阅读动作：按版本读正文，和差异视图本身互不影响。 -->
-          <button
-            type="button"
-            class="btn btn-ghost btn-sm doc-read-btn"
-            aria-label="阅读文档"
-            title={documentLabel}
-            onclick={(event) => readDocument(event.currentTarget as HTMLElement)}
-          >
-            <Icon name="eye" size={13} /><span class="diff-hist-label">阅读文档</span>
-          </button>
-        {/if}
-        {#if onEdit}
-          <!-- 只编辑当前工作区这一侧：转到文件视图的编辑器，差异本身不提供保存。 -->
-          <button
-            type="button"
-            class="btn btn-ghost btn-sm diff-edit-btn"
-            aria-label="编辑工作区文件"
-            title="在文件视图里编辑当前工作区的这个文件；保存只写入工作区，不暂存、不提交"
-            onclick={() => onEdit?.(editLineHint())}
-          >
-            <Icon name="pencil" size={13} /><span class="diff-hist-label">编辑</span>
-          </button>
-        {/if}
-      </div>
-    {/if}
-    {#if showPickTools}
-      <!-- 入口始终固定。写入操作独占下一行，避免选中代码时遮挡文件名。 -->
-      <div class="diff-toolbar-group diff-pick-bar" data-toolbar-group="pick" data-picking={pickMode ? "true" : undefined}>
-        <button
-          type="button"
-          class="btn btn-ghost btn-sm diff-ws-btn diff-pick-btn"
-          aria-pressed={pickMode}
-          aria-label="选择行"
-          title={pickBlocker ?? (pickMode ? "点击已选行可取消，Shift+点击可连选区间，按 Esc 或再次点「选行」退出" : "开启后点击新增或删除行（或直接点击行号列，Shift+点击连选区间），再单独暂存或放弃")}
-          disabled={!canPickLines && !pickMode}
-          onclick={() => setPickMode(!pickMode)}
-        >
-          <Icon name="list-checks" size={13} /><span class="diff-hist-label">选行</span>
-        </button>
-      </div>
-    {/if}
-    {#if showLayoutInline}
-      <div class="diff-toolbar-group diff-layout-group" data-toolbar-group="layout">
-        <div class="segmented" role="group" aria-label="差异布局">
-          <button type="button" aria-pressed={preferred === "unified"} title="统一视图" onclick={() => chooseLayout("unified")}><Icon name="rows" size={12} />统一</button>
-          <button type="button" aria-pressed={preferred === "split"} title="并排视图" onclick={() => chooseLayout("split")}><Icon name="split" size={12} />并排</button>
-        </div>
-      </div>
-    {/if}
     {#if showOverflow}
       <!-- 溢出入口：低频工具与显示偏好常驻这里，与主行动作共用同一份 diffPrefs / fullFile /
            renderMode 状态，生效状态写在条目右侧，禁用原因就地说明；关闭后焦点回到触发按钮。 -->
@@ -3033,35 +2874,7 @@
             onclick={clearDiffFilterRules}
           ><Icon name="filter" size={11} /><span>{activeRulePillText}</span><Icon name="x" size={10} /></button>
         {/if}
-        {#if compactLayoutButton}
-          <button
-            type="button"
-            class="icon-btn sm diff-layout-toggle"
-            data-diff-layout-toggle
-            aria-pressed={preferred === "split"}
-            aria-label="并排显示差异"
-            title={preferred === "split" ? "切换到统一视图" : "切换到并排视图"}
-            onclick={() => chooseLayout(preferred === "split" ? "unified" : "split")}
-          >
-            <Icon name="split" size={15} />
-          </button>
-        {/if}
         {#if currentDiff && !currentDiff.binary && !currentDiff.preview && currentDiff.lines.length > 0}
-          <button
-            type="button"
-            class="icon-btn sm diff-wrap-btn"
-            data-diff-wrap
-            aria-pressed={wrapRequested}
-            aria-label="自动换行"
-            title={wrapFallback
-              ? `当前可见 ${total} 行，超过 ${DIFF_WRAP_LIMIT} 行已自动回退为不换行；点击关闭自动换行偏好`
-              : wrapRequested
-                ? "关闭自动换行"
-                : "自动换行"}
-            onclick={toggleDiffWrap}
-          >
-            <Icon name="wrap-text" size={14} />
-          </button>
           <button
             type="button"
             class="icon-btn sm diff-find-btn"
@@ -3172,6 +2985,7 @@
                     role="option"
                     id={`${listId}-${index}`}
                     data-index={index}
+                    data-tool={tool.id}
                     tabindex="-1"
                     aria-selected={tool.selected ? "true" : "false"}
                     aria-disabled={tool.reason ? "true" : undefined}
@@ -3213,7 +3027,6 @@
           }}
         >全选</button>
       {/if}
-      {#if tier !== "narrow"}
         <button
           type="button"
           class="btn btn-ghost btn-sm"
@@ -3226,7 +3039,6 @@
             pickAnchorSelecting = true;
           }}
         >清除</button>
-      {/if}
       {#if onLineHistory && selection && picked.length > 0}
         {@const nums = picked.map((item) => (item.kind === "del" ? item.oldNo : item.newNo)).filter((n): n is number => n !== null && n >= 1)}
         {#if nums.length > 0}

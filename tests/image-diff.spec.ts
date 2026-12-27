@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { useDiffTool } from "./helpers/diff-tools";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { DiffResponse, FilePreview, PreviewSources } from "../src/lib/types";
 
@@ -368,9 +369,6 @@ describe("R6/R7：DiffView 工具条分组、Hunk 上下文锚点与图片差异
 
     const toolbar = document.querySelector(".diff-toolbar")!;
     expect(toolbar.querySelector("[data-toolbar-group='context']")).toBeTruthy();
-    expect(toolbar.querySelector("[data-toolbar-group='actions']")).toBeTruthy();
-    expect(toolbar.querySelector("[data-toolbar-group='pick']")).toBeTruthy();
-    expect(toolbar.querySelector("[data-toolbar-group='layout']")).toBeTruthy();
     expect(toolbar.querySelector("[data-toolbar-group='overflow']")).toBeTruthy();
     expect(toolbar.querySelectorAll(".diff-toolbar-group:empty")).toHaveLength(0);
 
@@ -385,15 +383,15 @@ describe("R6/R7：DiffView 工具条分组、Hunk 上下文锚点与图片差异
     expect(onStageHunk).toHaveBeenCalledTimes(1);
 
     // 切至并排视图仍保留 Hunk 行范围胶囊与上下文锚点
-    await fireEvent.click(screen.getByRole("button", { name: "并排" }));
+    await useDiffTool("并排视图");
     expect(document.querySelector(".side-hunk .hunk-at")?.textContent).toBe("第 10–13 行");
     expect(document.querySelector(".side-hunk [data-hunk-context-anchor]")?.textContent).toContain(
       "export function computeLayout(width: number)",
     );
 
     // 开启行选并选中一行后暂存选中行，验证 pick 组高亮与回调准确
-    await fireEvent.click(screen.getByRole("button", { name: "选择行" }));
-    expect(toolbar.querySelector("[data-toolbar-group='pick']")?.getAttribute("data-picking")).toBe("true");
+    await useDiffTool("选择行");
+    expect(screen.getByRole("group", { name: "选中行操作" })).toBeTruthy();
     const pickButtons = document.querySelectorAll<HTMLButtonElement>("[data-line-pick]");
     expect(pickButtons.length).toBeGreaterThan(0);
     await fireEvent.click(pickButtons[0]);

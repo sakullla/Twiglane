@@ -426,7 +426,6 @@ describe("FileList 暂存队列：乐观勾选、行位置稳定与按键提示�
     // 冻结：仍在「未暂存的改动」分组、顺序不变
     expect(screen.getByRole("button", { name: "未暂存的改动（10）" })).toBeTruthy();
     expect(document.querySelector("[data-stage-bar]")?.getAttribute("data-stage-queue")).toBe("busy");
-    expect(document.querySelector(".file-stage-summary")?.textContent).toContain("已暂存 10/10");
 
     while (queue.busy) {
       await Promise.resolve();
@@ -506,8 +505,7 @@ describe("FileList 暂存队列：乐观勾选、行位置稳定与按键提示�
         { path: "docs/added.md", side: "staged" },
       ],
     });
-    const stageKeys = document.querySelector("[data-stage-keys]");
-    expect(stageKeys?.querySelector(".kbd-combo kbd")?.textContent).toBe("Space");
+    expect(document.querySelector("[data-stage-keys]"), "空格暂存不再常驻提示").toBeNull();
     const batchKeys = document.querySelector("[data-batch-keys]");
     expect(batchKeys?.querySelector(".kbd-combo kbd")?.textContent).toBe("Esc");
     // 行内按钮与退出按钮的提示文字不再手写按键

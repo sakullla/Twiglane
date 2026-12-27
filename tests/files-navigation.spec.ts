@@ -191,11 +191,15 @@ describe("改动与文件的双向导航", () => {
     await fireEvent.click(await within(treeEl).findByRole("treeitem", { name: /app\.ts/ }));
     await waitFor(() => expect(repositoryFileContent).toHaveBeenCalled());
 
-    await fireEvent.click(screen.getByRole("button", { name: "查看未暂存的改动" }));
-    expect(onOpenDiff).toHaveBeenLastCalledWith("src/app.ts", "unstaged");
-    // 两侧都有改动时，主按钮去未暂存一侧，已暂存一侧在「更多」里。
     await fireEvent.click(screen.getByRole("button", { name: "更多文件操作" }));
-    await fireEvent.click(await screen.findByRole("menuitem", { name: "查看已暂存的改动" }));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "查看未暂存的改动" }));
+    expect(onOpenDiff).toHaveBeenLastCalledWith("src/app.ts", "unstaged");
+    // 两侧都有改动时，两个入口都在「更多」里。菜单刚关闭时会忽略一次点击，所以等到打开。
+    await waitFor(async () => {
+      await fireEvent.click(screen.getByRole("button", { name: "更多文件操作" }));
+      expect(screen.getByRole("menuitem", { name: "查看已暂存的改动" })).toBeTruthy();
+    });
+    await fireEvent.click(screen.getByRole("menuitem", { name: "查看已暂存的改动" }));
     expect(onOpenDiff).toHaveBeenLastCalledWith("src/app.ts", "staged");
   });
 

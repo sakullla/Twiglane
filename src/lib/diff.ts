@@ -704,11 +704,30 @@ export interface HunkJump {
   nextRow: number | null;
 }
 
+/** 收进「更多」的差异操作，命令面板按当前差异上报的状态执行同一动作。 */
+export type DiffToolId = "unified" | "split" | "wrap" | "pick" | "edit" | "read";
+
+export interface DiffToolState {
+  /** 不可用原因；null 表示可以执行。 */
+  reason: string | null;
+  on?: boolean;
+  run: () => void;
+}
+
+export type DiffTools = Partial<Record<DiffToolId, DiffToolState>>;
+
+/** 只比较可用性与开关，用于避免重复上报。 */
+export function diffToolsKey(tools: DiffTools | undefined): string {
+  return Object.entries(tools ?? {}).map(([id, tool]) => `${id}:${tool.reason ?? ""}:${tool.on ? 1 : 0}`).join("\0");
+}
+
 /** 外壳与差异视图共用的跳转句柄：原因给命令面板，jump 在按下时再按当前滚动位置算。 */
 export interface HunkNavReport {
   prevReason: string | null;
   nextReason: string | null;
   jump: (direction: -1 | 1) => void;
+  /** 当前差异提供的操作；没有的项表示这个视图不支持。 */
+  tools?: DiffTools;
 }
 
 /** 视图行序列里每个改动块头的下标。统一视图传行 kind，并排视图传该行左侧（或右侧）单元格的 kind。 */

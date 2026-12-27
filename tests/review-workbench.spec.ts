@@ -5,6 +5,7 @@
  * 这里只盯工作台的信息架构与失败边界：不借历史入口、不用 HEAD 补缺、不伪造空任务。
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { diffTool, useDiffTool } from "./helpers/diff-tools";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DiffLine, DiffResponse, FileChange, StatusSnapshot } from "../src/lib/types";
 import { clioraReview, resetClioraReview } from "../src/lib/cliora-review.svelte";
@@ -368,9 +369,8 @@ describe("审查工作台入口（R1）", () => {
     await waitFor(() => expect(selectedTaskPath()).toBe("src/a.ts"));
     await fireEvent.click(taskRow("src/b.ts"));
     await waitFor(() => expect(selectedTaskPath()).toBe("src/b.ts"));
-    const split = within(workbench()!).getByRole("button", { name: "并排" });
-    await fireEvent.click(split);
-    await waitFor(() => expect(split.getAttribute("aria-pressed")).toBe("true"));
+    await useDiffTool("并排视图", workbench()!);
+    expect((await diffTool("并排视图", workbench()!))?.on).toBe(true);
 
     await switchView("history");
     await switchView("files");
@@ -379,7 +379,7 @@ describe("审查工作台入口（R1）", () => {
 
     expect(clioraReview.source?.reviewId).toBe(REVIEW_A);
     await waitFor(() => expect(selectedTaskPath()).toBe("src/b.ts"));
-    expect(within(workbench()!).getByRole("button", { name: "并排" }).getAttribute("aria-pressed")).toBe("true");
+    expect((await diffTool("并排视图", workbench()!))?.on).toBe(true);
   });
 
   it("审查只有侧栏标签一个入口：标题栏没有审查徽章，提交结果在头部详情里", async () => {
@@ -1056,20 +1056,18 @@ describe("审查抽屉/浮层 Esc 分层与目录精修（T2）", () => {
       },
     });
 
-    const splitBtn = await screen.findByRole("button", { name: "并排" });
-    const unifiedBtn = screen.getByRole("button", { name: "统一" });
-    expect(splitBtn.getAttribute("aria-pressed")).toBe("true");
-    expect(unifiedBtn.getAttribute("aria-pressed")).toBe("false");
+    expect((await diffTool("并排视图"))?.on).toBe(true);
+    expect((await diffTool("统一视图"))?.on).toBe(false);
 
     // 切回统一视图并验证持久化写回 codePrefs 与 localStorage
-    await fireEvent.click(unifiedBtn);
-    await waitFor(() => expect(unifiedBtn.getAttribute("aria-pressed")).toBe("true"));
+    await useDiffTool("统一视图");
+    expect((await diffTool("统一视图"))?.on).toBe(true);
     expect(codePrefs.diffLayout).toBe("unified");
     expect(JSON.parse(localStorage.getItem(CODE_PREFS_STORAGE_KEY)!).diffLayout).toBe("unified");
 
     // 切回并排视图并模拟重启（卸载并清空内存 workbench store，保留持久化 codePrefs）
-    await fireEvent.click(splitBtn);
-    await waitFor(() => expect(splitBtn.getAttribute("aria-pressed")).toBe("true"));
+    await useDiffTool("并排视图");
+    expect((await diffTool("并排视图"))?.on).toBe(true);
     expect(codePrefs.diffLayout).toBe("split");
     expect(JSON.parse(localStorage.getItem(CODE_PREFS_STORAGE_KEY)!).diffLayout).toBe("split");
 
@@ -1089,8 +1087,7 @@ describe("审查抽屉/浮层 Esc 分层与目录精修（T2）", () => {
       },
     });
 
-    const restoredSplit = await screen.findByRole("button", { name: "并排" });
-    expect(restoredSplit.getAttribute("aria-pressed")).toBe("true");
+    expect((await diffTool("并排视图"))?.on).toBe(true);
   });
 
   it("ReviewWorkbench 保活期间外部更新 codePrefs.diffLayout 与多来源切换均保持最新全局布局，不被旧来源快照回滚", async () => {
@@ -1107,10 +1104,8 @@ describe("审查抽屉/浮层 Esc 分层与目录精修（T2）", () => {
       },
     });
 
-    const unifiedBtn = await screen.findByRole("button", { name: "统一" });
-    const splitBtn = screen.getByRole("button", { name: "并排" });
-    expect(unifiedBtn.getAttribute("aria-pressed")).toBe("true");
-    expect(splitBtn.getAttribute("aria-pressed")).toBe("false");
+    expect((await diffTool("统一视图"))?.on).toBe(true);
+    expect((await diffTool("并排视图"))?.on).toBe(false);
     // REVIEW_A 的内存快照此时记录的是 unified
     await waitFor(() => expect(workbenchState(REVIEW_A).diffMode).toBe("unified"));
 
@@ -1138,7 +1133,7 @@ describe("审查抽屉/浮层 Esc 分层与目录精修（T2）", () => {
       onFullFile: vi.fn(),
       onGeneration: vi.fn(),
     });
-    await waitFor(() => expect(screen.getByRole("button", { name: "并排" }).getAttribute("aria-pressed")).toBe("true"));
+    expect((await diffTool("并排视图"))?.on).toBe(true);
 
     // 切到来源 B 并改回 unified，此时 REVIEW_B 记下 unified，REVIEW_A 仍留有较早的快照
     await view.rerender({
@@ -1151,13 +1146,13 @@ describe("审查抽屉/浮层 Esc 分层与目录精修（T2）", () => {
       onFullFile: vi.fn(),
       onGeneration: vi.fn(),
     });
-    await waitFor(() => expect(screen.getByRole("button", { name: "并排" }).getAttribute("aria-pressed")).toBe("true"));
-    await fireEvent.click(screen.getByRole("button", { name: "统一" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "统一" }).getAttribute("aria-pressed")).toBe("true"));
+    expect((await diffTool("并排视图"))?.on).toBe(true);
+    await useDiffTool("统一视图");
+    expect((await diffTool("统一视图"))?.on).toBe(true);
     expect(codePrefs.diffLayout).toBe("unified");
 
     // 在来源 B 切到 split 后再切回来源 A：不能被 REVIEW_A 旧快照回滚为 unified
-    await fireEvent.click(screen.getByRole("button", { name: "并排" }));
+    await useDiffTool("并排视图");
     await waitFor(() => expect(codePrefs.diffLayout).toBe("split"));
 
     await view.rerender({
@@ -1170,7 +1165,7 @@ describe("审查抽屉/浮层 Esc 分层与目录精修（T2）", () => {
       onFullFile: vi.fn(),
       onGeneration: vi.fn(),
     });
-    await waitFor(() => expect(screen.getByRole("button", { name: "并排" }).getAttribute("aria-pressed")).toBe("true"));
+    expect((await diffTool("并排视图"))?.on).toBe(true);
     expect(codePrefs.diffLayout).toBe("split");
     expect(workbenchState(REVIEW_A).diffMode).toBe("split");
   });

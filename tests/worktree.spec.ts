@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
+import { diffTool } from "./helpers/diff-tools";
 import { tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import DiffView from "../src/lib/components/DiffView.svelte";
@@ -78,11 +79,11 @@ describe("远端差异的按行暂存入口", () => {
   it("远端差异下「选行」被禁用，禁用理由是真实原因，不会出现「暂存选中行」", async () => {
     const { onStageLines } = renderDiff(diffOf(false, REMOTE_HUNKS_UNSTAGEABLE_REASON));
 
-    const pick = screen.getByRole("button", { name: "选择行" });
-    expect(pick.hasAttribute("disabled"), "远端不支持块级写入时选行不能可用").toBe(true);
-    expect(pick.getAttribute("title")).toContain("没有为这份差异提供可核对的局部暂存快照");
+    const pick = (await diffTool("选择行"))!;
+    expect(pick.disabled, "远端不支持块级写入时选行不能可用").toBe(true);
+    expect(pick.text).toContain("没有为这份差异提供可核对的局部暂存快照");
     // 禁用理由不能是「块被截断」：这份差异的块是完整的，只是远端写不进去。
-    expect(pick.getAttribute("title")).not.toContain("截断");
+    expect(pick.text).not.toContain("截断");
 
     // 进不去选行模式，就没有「暂存选中行」这个写入入口可点。
     expect(screen.queryByRole("button", { name: "暂存选中行" })).toBeNull();
@@ -92,9 +93,9 @@ describe("远端差异的按行暂存入口", () => {
 
   it("同一份差异在本地块可暂存时「选行」仍可用，不会被误伤", async () => {
     renderDiff(diffOf(true));
-    const pick = screen.getByRole("button", { name: "选择行" });
-    expect(pick.hasAttribute("disabled")).toBe(false);
-    expect(pick.getAttribute("title")).not.toContain("远端暂不支持");
+    const pick = (await diffTool("选择行"))!;
+    expect(pick.disabled).toBe(false);
+    expect(pick.text).not.toContain("远端暂不支持");
   });
 
   it("右键菜单的按块暂存理由同样用真实原因，不再说「截断的代码块」", async () => {

@@ -8,6 +8,7 @@
  */
 import { HUNK_ROW_HEIGHT } from "../src/lib/diff-layout";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { useDiffTool } from "./helpers/diff-tools";
 import type { ComponentProps } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BranchInfo, DiffLine, DiffResponse, OpenedRepository, StatusSnapshot, TaskFileChange, TaskReview } from "../src/lib/types";
@@ -323,7 +324,7 @@ describe("差异内的原位意见行", () => {
 
   it("并排视图同样成立：意见行跨两栏，紧跟锚点所在的并排行", async () => {
     await mount();
-    await fireEvent.click(screen.getByTitle("并排视图"));
+    await useDiffTool("并排视图");
     await waitFor(() => expect(document.querySelector(".review-stage .side-row")).toBeTruthy());
     await scrollToMiddle();
     // 新增行在右栏：并排行的 data-line 取右侧下标。

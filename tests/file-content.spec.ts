@@ -226,13 +226,13 @@ describe("代码页", () => {
     // 空白行也要占一个行号，不能把空行挤掉。
     expect(container.querySelector('[data-file-line="2"]')).toBeTruthy();
 
-    // 标题旁提供一键复制路径并给出状态反馈
+    // 复制路径在「更多」里，完成后底部状态条给出反馈
     const writeText = vi.fn(async () => {});
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
-    const copyBtn = screen.getByRole("button", { name: "复制文件路径" });
-    await fireEvent.click(copyBtn);
+    await fireEvent.click(screen.getByRole("button", { name: "更多文件操作" }));
+    await pickMenuItem(rootMenu(), "复制", /相对路径/);
     expect(writeText).toHaveBeenCalledWith("src/App.ts");
-    expect(await screen.findByRole("button", { name: "已复制文件路径" })).toBeTruthy();
+    await waitFor(() => expect(container.querySelector(".file-status")?.textContent).toContain("已复制"));
   });
 
   it("Ctrl+A 只选中这个文件的全部已读内容，复制写入整份文本，点一下或 Esc 取消", async () => {
@@ -789,16 +789,15 @@ describe("Markdown 阅读接入", () => {
     // 来源与路径用阅读器同一套标识收进底部状态条：不另占一行，但相对链接跳到别的文档后要能看出换成了哪个文件。
     expect(container.querySelector(".file-status .doc-source")?.textContent?.trim()).toBe("工作区");
     expect(container.querySelector(".file-status .doc-path")?.getAttribute("title")).toBe("docs/a.md");
-    expect(screen.getAllByRole("button", { name: /复制文件路径|复制文档路径/ })).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: /复制文件路径|复制文档路径/ })).toBeNull();
     expect(screen.getByTitle("64 字节").textContent).toBe(formatBytes(64));
     // 查看/编辑分段已表明模式，状态条不再重复一枚「只读」。
     expect(container.querySelector(".file-status")?.textContent).not.toContain("只读");
-    const outline = screen.getByRole("button", { name: "文档目录" });
-    // 目录是工具条上的图标开关，和搜索、更多同一排，不再占一个带文字的按钮。
-    expect(outline.classList.contains("icon-btn")).toBe(true);
-    expect(outline.getAttribute("aria-pressed")).toBe("false");
-    await fireEvent.click(outline);
-    expect(outline.getAttribute("aria-pressed")).toBe("true");
+    // 目录从「更多」打开；展开期间工具条留一个收起入口。
+    expect(screen.queryByRole("button", { name: "文档目录" })).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "更多文件操作" }));
+    await fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "文档目录" }));
+    expect(screen.getByRole("button", { name: "文档目录" }).getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByRole("navigation", { name: "文档目录" })).toBeTruthy();
 
     await fireEvent.click(screen.getByRole("button", { name: "查看这个 Markdown 的源码" }));

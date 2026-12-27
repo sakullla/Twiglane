@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { useComposerItem } from "./helpers/composer";
 import { tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -170,11 +171,10 @@ describe("commit-message 纯函数无损互转与写作辅助", () => {
   });
 });
 
-describe("CommitDraft 结构化摘要+正文与修订直达入口（R6）", () => {
+describe("CommitDraft 结构化摘要+正文与修订模式（R6）", () => {
   function renderComposer(extra: Record<string, unknown> = {}) {
     const onInput = vi.fn();
     const onCommit = vi.fn();
-    const onAmend = vi.fn();
     const onCancelAmend = vi.fn();
     const view = render(CommitDraft, {
       props: {
@@ -187,11 +187,10 @@ describe("CommitDraft 结构化摘要+正文与修订直达入口（R6）", () =
         onBlur: () => {},
         onCommit,
         onScope: () => {},
-        onAmend,
         ...extra,
       },
     });
-    return { ...view, onInput, onCommit, onAmend, onCancelAmend };
+    return { ...view, onInput, onCommit, onCancelAmend };
   }
 
   it("默认呈现单行摘要输入，按需展开正文区，支持惯例前缀、多行粘贴与旧草稿/模板正文自动展开", async () => {
@@ -215,7 +214,6 @@ describe("CommitDraft 结构化摘要+正文与修订直达入口（R6）", () =
         onBlur: () => {},
         onCommit: view.onCommit,
         onScope: () => {},
-        onAmend: view.onAmend,
       });
 
     const summary = document.querySelector<HTMLInputElement>("[data-commit-summary]")!;
@@ -224,6 +222,8 @@ describe("CommitDraft 结构化摘要+正文与修订直达入口（R6）", () =
 
     // 聚焦摘要后展示 6 个默认惯例提交前缀芯片
     await fireEvent.focus(summary);
+    expect(screen.queryByRole("group", { name: "快捷规范前缀" }), "聚焦不自动铺开前缀").toBeNull();
+    await useComposerItem("data-prefix-toggle");
     const chips = [...screen.getByRole("group", { name: "快捷规范前缀" }).querySelectorAll("button")].map(
       (btn) => btn.textContent,
     );
@@ -280,39 +280,10 @@ describe("CommitDraft 结构化摘要+正文与修订直达入口（R6）", () =
     expect(document.querySelector("[data-commit-body]")).toBeTruthy();
   });
 
-  it("提交区头部提供清晰修订直达入口、禁用原因提示以及修订模式视觉状态与退出入口", async () => {
-    const onAmend = vi.fn();
+  it("修订模式给出视觉状态、推送限制与退出入口", async () => {
     const onCancelAmend = vi.fn();
-    const view = renderComposer({
-      onAmend,
-      onCancelAmend,
-      amendDisabledReason: null,
-      amending: false,
-    });
-
-    const amendBtn = document.querySelector<HTMLButtonElement>("[data-commit-amend]")!;
-    expect(amendBtn).toBeTruthy();
-    expect(amendBtn.disabled).toBe(false);
-    await fireEvent.click(amendBtn);
-    expect(onAmend).toHaveBeenCalledTimes(1);
-
-    // 尚无提交或写锁时禁用并说明原因
-    await view.rerender({
-      branch: "feature/ux",
-      scope: "提交到 feature/ux · 2 个已暂存文件",
-      paths: ["src/a.ts"],
-      value: "",
-      disabled: false,
-      onInput: view.onInput,
-      onBlur: () => {},
-      onCommit: view.onCommit,
-      onScope: () => {},
-      onAmend,
-      amendDisabledReason: "当前分支尚无提交可修订",
-      amending: false,
-    });
-    expect(document.querySelector<HTMLButtonElement>("[data-commit-amend]")!.disabled).toBe(true);
-    expect(document.querySelector<HTMLButtonElement>("[data-commit-amend]")!.title).toContain("尚无提交");
+    const view = renderComposer({ onCancelAmend, amending: false });
+    expect(document.querySelector("[data-commit-amend-banner]")).toBeNull();
 
     // 修订模式激活：展示修订模式横幅、目标摘要与退出入口，主按钮明确区分为「修订最近提交」
     const onCommitPush = vi.fn();
@@ -327,7 +298,6 @@ describe("CommitDraft 结构化摘要+正文与修订直达入口（R6）", () =
       onCommit: view.onCommit,
       onCommitPush,
       onScope: () => {},
-      onAmend,
       onCancelAmend,
       amending: true,
       amendTargetSummary: "abc1234 原提交摘要",
@@ -361,7 +331,6 @@ describe("CommitDraft 结构化摘要+正文与修订直达入口（R6）", () =
       onCommit: view.onCommit,
       onCommitPush,
       onScope: () => {},
-      onAmend,
       onCancelAmend,
       amending: true,
       amendTargetSummary: "abc1234 原提交摘要",

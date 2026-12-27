@@ -148,7 +148,7 @@
   import Modal from "./Modal.svelte";
   import PaneResizer from "./PaneResizer.svelte";
   import Popover from "./Popover.svelte";
-  import RefPills from "./RefPills.svelte";
+  import RefPills, { refsComplete, type RefFold } from "./RefPills.svelte";
   import RecoveryActions from "./RecoveryActions.svelte";
 
   interface Props {
@@ -274,6 +274,8 @@
     jumpHeadRequest?: number;
     /** R5：实验性宽画布表格式图谱模式；缺省 false 保持旧架构零回归。 */
     wideCanvas?: boolean;
+    /** 外壳收起了提交列表：详情需要自己给出完整引用。 */
+    listHidden?: boolean;
     /** R4/R5：来自统一侧栏的外部引用聚焦筛选（本地分支/远程分支/标签）。 */
     externalRefFilter?: HistoryExternalRefFilter | null;
     /** R4/R5：用户清除外部引用聚焦筛选时通知宿主同步清除侧栏聚焦态。 */
@@ -412,6 +414,7 @@
     diffAlgorithm = "myers",
     jumpHeadRequest = 0,
     wideCanvas = false,
+    listHidden = false,
     externalRefFilter = null,
     onClearExternalRefFilter,
     paneHead,
@@ -1806,10 +1809,49 @@
    * 收起只在多引用时有意义：单引用的提交忽略收起状态，否则「当前分支指向它」这类
    * 唯一标签会被永久藏掉且没有展开入口（开关在单引用时不渲染）。
    */
+  const REFS_AUTO_COLLAPSE = 8;
   let refsCollapsed = $state(false);
   /** 用户是否手动收/展过引用：动过之后不再自动调整，切换提交也不重置。 */
   let refsUserSet = $state(false);
   let detailPills = $derived(detail ? refPills(detail.commit.labels) : []);
+  /** 列表行的引用折叠规则，详情据此判断列表是否已经写全。 */
+  let listRefFold = $derived.by<RefFold>(() => {
+    const width = listClientWidth;
+    if (wideCanvas) {
+      const narrow = width > 0 && width <= 680;
+      return { lead: narrow ? 1 : 2, keepTags: !narrow, tagLead: 2, leadMax: narrow ? 16 : 26 };
+    }
+    return { lead: 1, keepTags: width === 0 || width >= 420, tagLead: 2, leadMax: width > 0 && width < 300 ? 14 : width > 0 && width < 390 ? 18 : 26 };
+  });
+  /** 选中行的胶囊被列宽裁切：名称虽在 DOM 里，屏幕上读不全。 */
+  let rowRefsClipped = $state(false);
+  $effect(() => {
+    const oid = detail?.commit.oid;
+    void listClientWidth;
+    void displayedCommits;
+    void listRefFold;
+    void readingOnly;
+    if (!oid || detailPills.length === 0) return;
+    let live = true;
+    void tick().then(() => {
+      if (!live) return;
+      const host = list?.querySelector(`[data-commit-oid="${oid}"] [data-ref-pills]`)?.parentElement;
+      // 行滚出虚拟窗口时保留上次结果，避免滚动列表引起详情跳动。
+      if (!host) return;
+      const edge = host.getBoundingClientRect().right;
+      rowRefsClipped = [...host.querySelectorAll<HTMLElement>("[data-ref-pill]")].some((pill) => {
+        const name = pill.querySelector("span");
+        return pill.getBoundingClientRect().right > edge + 1 || Boolean(name && name.scrollWidth > name.clientWidth + 1);
+      });
+    });
+    return () => { live = false; };
+  });
+  /** 列表已完整显示当前提交的引用时，详情不再重复；折叠为 +N、被裁切、列表隐藏或放大详情时由详情补全。 */
+  let detailRefsNeeded = $derived(
+    detailPills.length > 0 &&
+      (readingOnly || listHidden || rowRefsClipped || !refsComplete(detailPills, listRefFold) ||
+        !displayedCommits.some((commit) => commit.oid === detail?.commit.oid)),
+  );
 
   /* ---- 所在分支查询（与提交详情并行预取 + 静默防闪烁窗口 + 超时与空/不支持兜底，避免转圈残留） ---- */
   const BRANCH_CONTAINS_CACHE_LIMIT = 64;
@@ -2063,11 +2105,11 @@
       ],
     };
   }
-  /* 引用超过三个时默认收成「引用 N」计数，把头部高度让给变更文件与差异；两三个引用
-     直接铺开，构不成堆叠就不藏。用户手动收/展过一次后完全跟着用户的选择走。 */
+  /* 详情只在列表没有写全时才显示引用，所以默认铺开；数量很多时才先收成「引用 N」计数，
+     把头部高度让给差异。用户手动收/展过一次后完全跟着用户的选择走。 */
   $effect(() => {
     const count = detailPills.length;
-    if (!refsUserSet) refsCollapsed = count > 3;
+    if (!refsUserSet) refsCollapsed = count > REFS_AUTO_COLLAPSE;
   });
   /** 变更文件栏的宽度：拖动中间的分隔条调整，存在本机偏好里；渲染时给差异区至少留 MIN_DIFF_WIDTH。 */
   let filesWidth = $state(readFilesWidth());
@@ -2856,16 +2898,6 @@
   let returning: { selected: string[]; top: number; files: number; signature?: string } | null = null;
   let unavailableSignature: string | null = null;
   let navigationRevision = $state(0);
-  export function readingLocation() {
-    if (selectedOids.length > 1) {
-      return { label: `对比 ${selectedOids.length} 个提交`, path: unionActive?.path };
-    }
-    return {
-      label: selectedOid ? `提交 ${shortOid(selectedOid)}` : "提交历史",
-      path: selectedOid && detail?.commit.oid === selectedOid ? currentPath : null,
-    };
-  }
-
   export function bookmark() {
     const saved = {
       repoPath, query, author, pathFilter, sinceDay, untilDay, scope,
@@ -4781,6 +4813,7 @@
             class:wide-row={wideCanvas}
             class:keyboard-current={cursorOid === commit.oid}
             role="option"
+            data-commit-oid={commit.oid}
             aria-selected={selectedIds.has(commit.oid)}
             aria-describedby={row ? `history-graph-${commit.oid}` : undefined}
             tabindex="-1"
@@ -4844,7 +4877,7 @@
                     {/if}
                   </button>
                 {/if}
-                <RefPills {pills} lead={listClientWidth > 0 && listClientWidth <= 680 ? 1 : 2} keepTags={listClientWidth === 0 || listClientWidth > 680} tagLead={2} leadMax={listClientWidth > 0 && listClientWidth <= 680 ? 16 : 26} tabbable={false} tagMenu={(pill) => tagPillMenu(commit, pill.name)} />
+                <RefPills {pills} {...listRefFold} tabbable={false} tagMenu={(pill) => tagPillMenu(commit, pill.name)} />
                 {#each bisectBadges as badge (`${commit.oid}:${badge.kind}`)}
                   <span
                     class={`bisect-badge ${badge.kind}`}
@@ -4900,7 +4933,7 @@
                 </span>
                 <span class="hr-meta">
                   <!-- R19 首个引用完整显示（过长时中间省略），其余折叠为 +N 可展开；窄左栏优先保证首个引用清晰可读，额外标签折叠进 +N 避免与作者/时间碰撞。 -->
-                  <RefPills {pills} lead={1} keepTags={listClientWidth === 0 || listClientWidth >= 420} leadMax={listClientWidth > 0 && listClientWidth < 300 ? 14 : listClientWidth > 0 && listClientWidth < 390 ? 18 : 26} tabbable={false} tagMenu={(pill) => tagPillMenu(commit, pill.name)} />
+                  <RefPills {pills} {...listRefFold} tabbable={false} tagMenu={(pill) => tagPillMenu(commit, pill.name)} />
                   {#each bisectBadges as badge (`${commit.oid}:${badge.kind}`)}
                     <span
                       class={`bisect-badge ${badge.kind}`}
@@ -5042,6 +5075,15 @@
   >
     <Icon name="chevron-down" size={13} class={filesCollapsed ? "" : "flip"} />
   </button>
+{/snippet}
+
+{#snippet notOnCurrent()}
+  {#if detailBranchCurrent && !detailOnCurrentBranch}
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <span class="cb-chip warn" data-not-on-current title={`当前检出的 ${detailBranchCurrent} 不包含这次提交：改动还没有进入当前分支`} oncontextmenu={(event) => openBranchChipMenu(event, detailBranchCurrent)}>
+      <Icon name="alert" size={11} /><span class="cb-name cb-warn-text">不在当前分支 {detailBranchCurrent}</span>
+    </span>
+  {/if}
 {/snippet}
 
 {#snippet expandDetail()}
@@ -5676,7 +5718,7 @@
                   {/each}
                 {/if}
               </span>
-              {#if pills.length > 3}
+              {#if detailRefsNeeded && pills.length > 3}
                 <!-- 引用达到 4 个及以上时提供收起入口：1–3 个常见引用直接完整展示，避免多余按钮噪音。 -->
                 <button
                   type="button"
@@ -5694,7 +5736,7 @@
                 </button>
               {/if}
               <!-- 1–3 个引用始终直接展示，不受收起状态影响，避免缺少展开入口时隐藏关键分支/标签。 -->
-              {#if !refsCollapsed || pills.length <= 3}
+              {#if detailRefsNeeded && (!refsCollapsed || pills.length <= 3)}
                 {@const detailCommit = detail.commit}
                 <RefPills {pills} lead={Infinity} tagMenu={(pill) => tagPillMenu(detailCommit, pill.name)} />
               {/if}
@@ -5710,12 +5752,7 @@
                     <button type="button" class="cb-more" onclick={() => (branchContainsRetry += 1)}>重试</button>
                   {:else if branchContainsResult}
                     <span class="commit-branches-list" title={detailBranchSummary}>
-                      {#if detailBranchCurrent && !detailOnCurrentBranch}
-                        <!-- svelte-ignore a11y_no_static_element_interactions -->
-                        <span class="cb-chip warn" data-not-on-current title={`当前检出的 ${detailBranchCurrent} 不包含这次提交：改动还没有进入当前分支`} oncontextmenu={(event) => openBranchChipMenu(event, detailBranchCurrent)}>
-                          <Icon name="alert" size={11} /><span class="cb-name cb-warn-text">不在当前分支 {detailBranchCurrent}</span>
-                        </span>
-                      {/if}
+                      {@render notOnCurrent()}
                       {#if detailContainingBranches.length === 0}
                         <span class="commit-branches-hint" data-commit-branches-empty title="没有分支包含此提交（可能位于游离提交或已删除分支上）">无所属分支</span>
                       {/if}
@@ -5758,6 +5795,17 @@
                 {/if}
               </div>
             {/if}
+            {/if}
+            {#if headFolded && foldedChoice === null}
+              {@const branchKnown = branchContainsResult?.oid === detail.commit.oid && detailBranchCurrent && !detailOnCurrentBranch}
+              {#if detailRefsNeeded || branchKnown}
+                <!-- 高度不足自动收起时，列表没写全的引用和「不在当前分支」仍要读得到。 -->
+                {@const detailCommit = detail.commit}
+                <div class="commit-byline" data-folded-refs>
+                  {#if detailRefsNeeded}<RefPills {pills} lead={Infinity} tagMenu={(pill) => tagPillMenu(detailCommit, pill.name)} />{/if}
+                  {#if branchKnown}{@render notOnCurrent()}{/if}
+                </div>
+              {/if}
             {/if}
             {#if parentJumpNotice}
               <div class="commit-parent-notice" role="status" data-parent-jump-notice>
@@ -6010,6 +6058,7 @@
                 {onGeneration}
                 onFailure={onFailure}
                 onFileHistory={onFilePath}
+                {onHunkNav}
                 {onBlame}
                 {fullFile}
                 {onFullFile}

@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { diffTool, openDiffTools, useDiffTool } from "./helpers/diff-tools";
 import { tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetCodePrefs } from "../src/lib/code-prefs.svelte";
@@ -257,7 +258,7 @@ describe("多文件差异", () => {
     await fireEvent.click(screen.getByRole("button", { name: "收起 src/a.ts" }));
     expect(screen.queryByText(codeLine("a-content"))).toBeNull();
     expect(screen.getByText(codeLine("b-content"))).toBeTruthy();
-    await fireEvent.click(screen.getByRole("button", { name: "展开全部" }));
+    await useDiffTool("展开全部");
     expect(await screen.findByText(codeLine("a-content"))).toBeTruthy();
     expect(screen.getByText(codeLine("b-content"))).toBeTruthy();
   });
@@ -274,7 +275,7 @@ describe("多文件差异", () => {
     await waitFor(() => expect(callsFor("file-99.txt")).toBe(1));
     await view.rerender({ focusPath: "file-0.txt" });
     await waitFor(() => expect(callsFor("file-0.txt")).toBe(2));
-    await fireEvent.click(screen.getByRole("button", { name: "全部收起" }));
+    await useDiffTool("全部收起");
     await waitFor(() => expect(screen.getByTitle(/已展开 0 \/ 100 个，已加载 0 个/)).toBeTruthy());
   });
 
@@ -394,22 +395,22 @@ describe("多文件差异", () => {
       expect(host.querySelector(".multi-file-head")?.textContent).toContain("+0");
       expect(host.querySelector(".multi-file-head")?.textContent).toContain("−0");
 
-      const split = screen.getByRole("button", { name: "并排" });
-      expect(split.getAttribute("aria-pressed")).toBe("false");
-      await fireEvent.click(split);
-      expect(split.getAttribute("aria-pressed")).toBe("true");
+      const split = async () => (await diffTool("并排视图"))?.on;
+      expect(await split()).toBe(false);
+      await useDiffTool("并排视图");
+      expect(await split()).toBe(true);
       expect(host.querySelector(".side-row")).not.toBeNull();
       width = 80;
       for (const callback of callbacks) callback([], callback as unknown as ResizeObserver);
       await tick();
       expect(host.querySelector(".side-row")).toBeNull();
-      expect(split.getAttribute("aria-pressed")).toBe("true");
+      expect(await split()).toBe(true);
       expect(host.querySelector(".diff")?.getAttribute("title")).toContain("窗口太窄，暂时使用统一视图");
       width = 800;
       for (const callback of callbacks) callback([], callback as unknown as ResizeObserver);
       await tick();
       expect(host.querySelector(".side-row")).not.toBeNull();
-      expect(split.getAttribute("aria-pressed")).toBe("true");
+      expect(await split()).toBe(true);
       expect(host.querySelector(".hunk-btn")).toBeNull();
     } finally {
       widthSpy.mockRestore();
@@ -499,50 +500,26 @@ describe("只读差异的窄工具条（R2）", () => {
     }
   });
 
-  /**
-   * 宽度不变时 ResizeObserver 不会回调，靠 toolbarSignature 触发重测。
-   * 这里让「文本差异」刚好放得下（scrollWidth = clientWidth = FULL_MIN），
-   * 再把同一个差异换成带文档来源的 Markdown 差异并让内容实际变宽（多一个按钮）：
-   * 只有签名包含「阅读文档」这一项，才会重新测量并收敛到溢出菜单。
-   */
-  it("同宽度从文本差异切到 Markdown 差异时重新测量并收进溢出菜单", async () => {
+  it("从文本差异切到 Markdown 差异时，阅读入口只出现在更多里", async () => {
     const mdSides: PreviewSources = {
       repository: "/repo",
       old: { revision: "parent0", path: "src/a.ts" },
       new: { revision: "abc123", path: "src/a.ts" },
     };
-    // happy-dom 没有排版：工具条宽度固定在 FULL_MIN，内容宽度代表「多一个按钮会不会折行」。
-    let contentWidth = 1160;
-    const widthSpy = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (this: HTMLElement) {
-      return this.classList.contains("diff-toolbar") ? 1160 : 0;
-    });
-    const scrollSpy = vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockImplementation(function (this: HTMLElement) {
-      return this.classList.contains("diff-toolbar") ? contentWidth : 0;
-    });
     const onReadDocument = vi.fn();
-    try {
-      const view = render(DiffView, { props: { ...base(), onReadDocument } });
-      await tick();
-      // 起点：普通文本差异没有「阅读文档」入口；低频工具的溢出入口则始终在场。
-      expect(screen.queryByRole("button", { name: "阅读文档" })).toBeNull();
-      expect(screen.queryByRole("button", { name: /更多差异工具/ })).toBeTruthy();
+    const view = render(DiffView, { props: { ...base(), onReadDocument } });
+    expect(await diffTool("阅读文档")).toBeNull();
+    await view.rerender({ ...base(), diff: { ...base().diff, document: mdSides }, onReadDocument });
+    expect(screen.queryByRole("button", { name: "阅读文档" })).toBeNull();
+    await useDiffTool("阅读文档");
+    expect(onReadDocument).toHaveBeenCalledTimes(1);
+  });
 
-      // 同宽度换成 Markdown 差异：多出的「阅读文档」把内容挤宽，ResizeObserver 收不到通知。
-      contentWidth = 1200;
-      await view.rerender({
-        ...base(),
-        diff: { ...base().diff, document: mdSides },
-        onReadDocument,
-      });
-      // 重测后按溢出自愈收敛：阅读入口不再直接露出，与低频工具统一进溢出菜单。
-      await waitFor(() => expect(screen.queryByRole("button", { name: "阅读文档" })).toBeNull());
-      await fireEvent.click(screen.getByRole("button", { name: /更多差异工具/ }));
-      const dialog = screen.getByRole("dialog", { name: "差异工具" });
-      expect(within(dialog).getByRole("option", { name: /阅读文档/ })).toBeTruthy();
-    } finally {
-      widthSpy.mockRestore();
-      scrollSpy.mockRestore();
-    }
+  it("只读消费者的更多里每一项都可执行，不出现选行、编辑与写入", async () => {
+    render(DiffView, { props: base() });
+    const options = within(await openDiffTools()).getAllByRole("option");
+    expect(options.filter((item) => item.getAttribute("aria-disabled") === "true")).toHaveLength(0);
+    expect(options.map((item) => item.textContent).join(" ")).not.toMatch(/选择行|编辑工作区|暂存|放弃/);
   });
 });
 

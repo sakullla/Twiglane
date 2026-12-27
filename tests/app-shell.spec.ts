@@ -1,4 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { useComposerItem } from "./helpers/composer";
+import { diffTool, useDiffTool } from "./helpers/diff-tools";
 import { tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { pickMenuItem, rootMenu } from "./helpers/menu";
@@ -1180,11 +1182,11 @@ describe("应用外壳", () => {
     await openRepo();
     await fireEvent.click(screen.getByRole("button", { name: "更多提交操作" }));
     const menu = await screen.findByRole("menu", { name: "更多提交操作" });
-    // 不再重复顶栏同步菜单与范围入口
+    // 不再重复顶栏同步菜单；提交范围只有这一个入口
     expect(within(menu).queryByRole("menuitem", { name: /获取更新/ })).toBeNull();
     expect(within(menu).queryByRole("menuitem", { name: /^拉取/ })).toBeNull();
     expect(within(menu).queryByRole("menuitem", { name: /^推送/ })).toBeNull();
-    expect(within(menu).queryByRole("menuitem", { name: /本次提交范围/ })).toBeNull();
+    expect(within(menu).getAllByRole("menuitem", { name: /本次提交范围/ })).toHaveLength(1);
     expect(menu.textContent).toContain("工作区维护");
 
     const publish = within(menu).getByRole("menuitem", { name: /^发布分支/ });
@@ -1699,7 +1701,7 @@ describe("应用外壳", () => {
     const localButton = screen.getByRole("button", { name: "提交到本地" });
     expect(localButton.getAttribute("aria-disabled")).toBe("true");
     expect(document.getElementById(localButton.getAttribute("aria-describedby") ?? "")?.textContent).toContain("填写提交说明后即可提交");
-    expect(document.querySelector("[data-commit-blocker]")).toBeNull();
+    expect(document.querySelector("[data-commit-blocker]")?.textContent).toContain("填写提交说明后即可提交");
 
     const palette = await openPalette();
     const options = within(palette).getAllByRole("option");
@@ -2519,7 +2521,8 @@ describe("应用外壳", () => {
     const message = screen.getByRole("textbox", { name: "提交说明草稿" });
     await fireEvent.input(message, { target: { value: "分开提交样式与说明" } });
     mocks.loadDiff.mockClear();
-    await fireEvent.click(screen.getByRole("button", { name: /本次提交范围.*2 个/ }));
+    expect(document.querySelector("[data-commit-partial-scope]")?.textContent, "部分暂存时提示常驻").toContain("含部分暂存");
+    await useComposerItem("data-commit-scope");
     const scope = within(await screen.findByRole("dialog", { name: "本次提交范围" }));
     await fireEvent.click(scope.getByRole("button", { name: "审阅已暂存差异" }));
     await scope.findByText("已审阅 0/2");
@@ -4817,8 +4820,7 @@ describe("外壳里的 Markdown 版本阅读（R5）", () => {
     await selectMarkdownDiff();
     const before = document.querySelectorAll("[data-diff-row]").length;
 
-    const trigger = await screen.findByRole("button", { name: "阅读文档" });
-    await fireEvent.click(trigger);
+    const trigger = await useDiffTool("阅读文档");
     const dialog = await screen.findByRole("dialog", { name: "阅读文档" });
     expect(within(dialog).getAllByTitle("来源：工作区").length).toBeGreaterThan(0);
     expect(await within(dialog).findByRole("heading", { name: "worktree 版本" })).toBeTruthy();
@@ -4847,9 +4849,8 @@ describe("外壳里的 Markdown 版本阅读（R5）", () => {
     await openRepo();
     const row = [...document.querySelectorAll<HTMLElement>(".file-row")].find((item) => item.getAttribute("title") === "docs/start.md");
     await fireEvent.click(row!);
-    const trigger = await screen.findByRole("button", { name: "阅读文档" });
-    expect(trigger.getAttribute("title")).toContain("改动前");
-    await fireEvent.click(trigger);
+    await waitFor(async () => expect((await diffTool("阅读文档"))?.text).toContain("改动前的版本"));
+    const trigger = await useDiffTool("阅读文档");
     const dialog = await screen.findByRole("dialog", { name: "阅读文档" });
     expect(within(dialog).getByText("这个文件在改动后已经不存在，只保留改动前的版本。")).toBeTruthy();
     expect(within(dialog).queryByRole("group", { name: "文档版本" })).toBeNull();
@@ -4896,8 +4897,7 @@ describe("外壳里的 Markdown 版本阅读（R5）", () => {
     const scroller = document.querySelector<HTMLElement>(".diff-scroll")!;
     scroller.scrollTop = 96;
 
-    const trigger = await screen.findByRole("button", { name: "阅读文档" });
-    await fireEvent.click(trigger);
+    const trigger = await useDiffTool("阅读文档");
     const dialog = await screen.findByRole("dialog", { name: "阅读文档" });
     expect(document.querySelectorAll("[data-task-modal]")).toHaveLength(1);
 
@@ -4928,8 +4928,7 @@ describe("外壳里的 Markdown 版本阅读（R5）", () => {
     render(App);
     await openRepo();
     await selectMarkdownDiff();
-    const trigger = await screen.findByRole("button", { name: "阅读文档" });
-    await fireEvent.click(trigger);
+    const trigger = await useDiffTool("阅读文档");
     const reader = await screen.findByRole("dialog", { name: "阅读文档" });
     expect(document.querySelectorAll("[data-task-modal]")).toHaveLength(1);
 
@@ -5756,7 +5755,8 @@ describe("文件操作接线（T3）", () => {
     mocks.blameView.mockResolvedValue({ generation: 4, text: [], blame: null });
     const tree = await openFilesView();
     await fireEvent.click(row(tree, "README.md"));
-    await fireEvent.click(await screen.findByRole("button", { name: "追溯" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "更多文件操作" }));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: /逐行追溯/ }));
     await screen.findByLabelText("README.md 的逐行追溯");
     const back = document.querySelector<HTMLButtonElement>('[data-navigate="back"]')!;
     const forward = document.querySelector<HTMLButtonElement>('[data-navigate="forward"]')!;

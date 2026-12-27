@@ -3,11 +3,13 @@
   import { api } from "../api";
   import { codePrefs, setDiffLayout, toggleDiffWrap } from "../code-prefs.svelte";
   import { DEFAULT_CONTEXT_LINES, diffPrefs } from "../diff-prefs.svelte";
-  import { FULL_FILE_CONTEXT } from "../diff";
+  import { FULL_FILE_CONTEXT, type DiffTools, type HunkNavReport } from "../diff";
   import { normalizeError } from "../errors";
   import { commitFileLabel, commitLineStat } from "../history";
   import type { CommitDetail, DiffAlgorithm, DiffContextLines, DiffHunk, DiffResponse, FileSelection, OpenedRepository, PreviewSources } from "../types";
   import { blockTops, blockWindow, splitPath, statusMark } from "../ui";
+  import { diffDisplayEntries, joinMenuGroups } from "../menu-helpers";
+  import ContextMenu, { type ContextMenuRequest } from "./ContextMenu.svelte";
   import DiffView from "./DiffView.svelte";
   import Icon from "./Icon.svelte";
   import LineCounts from "./LineCounts.svelte";
@@ -32,6 +34,8 @@
     /** 每个文件块是否展开为完整文件；不传 onFullFile 时不显示切换。 */
     fullFile?: boolean;
     onFullFile?: (next: boolean) => void;
+    /** 上报布局与换行，命令面板据此执行。 */
+    onHunkNav?: (nav: HunkNavReport | null) => void;
     /** 从块标题进入只读文档阅读；不传时不显示入口。 */
     onReadDocument?: (sources: PreviewSources, side: "old" | "new", trigger: HTMLElement | null) => void;
     /** 复制差异/补丁文本：交给宿主走统一的剪贴板写入与提示反馈。 */
@@ -59,6 +63,7 @@
     onBlame,
     fullFile = false,
     onFullFile,
+    onHunkNav,
     onReadDocument,
     onCopyText,
     diffAlgorithm = "myers",
@@ -294,6 +299,44 @@
 
   onDestroy(() => { destroyed = true; });
 
+  let diffTools = $derived<DiffTools>(detail.files.length === 0 ? {} : {
+    unified: { reason: null, on: codePrefs.diffLayout === "unified", run: () => setDiffLayout("unified") },
+    split: { reason: null, on: codePrefs.diffLayout === "split", run: () => setDiffLayout("split") },
+    wrap: { reason: null, on: codePrefs.diffWrap, run: toggleDiffWrap },
+  });
+  const NO_HUNK_JUMP = "全部文件视图没有按改动跳转";
+  const noJump = () => {};
+  $effect(() => {
+    const report = onHunkNav;
+    const nav = { prevReason: NO_HUNK_JUMP, nextReason: NO_HUNK_JUMP, jump: noJump, tools: diffTools };
+    if (report) untrack(() => report(nav));
+  });
+  $effect(() => {
+    const report = onHunkNav;
+    return () => untrack(() => report?.(null));
+  });
+
+  let moreMenu = $state<ContextMenuRequest | null>(null);
+  let moreButton = $state<HTMLButtonElement | null>(null);
+  let moreClosedAt = -Infinity;
+  function openMore() {
+    if (moreMenu || performance.now() - moreClosedAt < 250) return;
+    const rect = moreButton?.getBoundingClientRect();
+    moreMenu = {
+      x: rect ? rect.right - 232 : 0,
+      y: rect ? rect.bottom + 4 : 0,
+      label: "更多差异工具",
+      entries: joinMenuGroups(
+        diffDisplayEntries(diffTools),
+        [
+          ...(onFullFile ? [{ id: "full-file", label: "完整文件", icon: "file" as const, checked: fullFile, title: "把整份文件都显示出来，改动仍高亮", run: () => onFullFile?.(!fullFile) }] : []),
+          { id: "expand-all", label: "展开全部", icon: "rows", disabledReason: expandedPaths.length === detail.files.length ? "已经全部展开" : undefined, run: () => (expandedPaths = detail.files.map((file) => file.path)) },
+          { id: "fold-all", label: "全部收起", icon: "list", disabledReason: expandedPaths.length === 0 ? "已经全部收起" : undefined, run: () => (expandedPaths = []) },
+        ],
+      ),
+    };
+  }
+
   function watchSize(node: HTMLElement, path: string) {
     let last = node.offsetHeight;
     const apply = () => {
@@ -376,29 +419,13 @@
   <div class="history-multi-head">
     <div><strong>全部文件</strong><span title={`已展开 ${expandedPaths.length} / ${detail.files.length} 个，已加载 ${loadedCount} 个`}>{expandedPaths.length === detail.files.length ? `${detail.files.length} 个文件` : `已展开 ${expandedPaths.length} / ${detail.files.length}`}</span></div>
     <div class="row">
-      <div class="segmented" role="group" aria-label="差异布局">
-        <button type="button" aria-pressed={codePrefs.diffLayout === "unified"} title="统一视图" onclick={() => setDiffLayout("unified")}><Icon name="rows" size={12} />统一</button>
-        <button type="button" aria-pressed={codePrefs.diffLayout === "split"} title="并排视图" onclick={() => setDiffLayout("split")}><Icon name="split" size={12} />并排</button>
-      </div>
-      <button
-        type="button"
-        class="icon-btn sm diff-wrap-btn"
-        data-diff-wrap
-        aria-pressed={codePrefs.diffWrap}
-        aria-label="自动换行"
-        title={codePrefs.diffWrap ? "关闭自动换行" : "自动换行"}
-        onclick={toggleDiffWrap}
-      >
-        <Icon name="wrap-text" size={14} />
-      </button>
-      {#if onFullFile}
-        <button type="button" class="btn btn-ghost btn-sm diff-full-toggle" aria-pressed={fullFile} title={fullFile ? "只显示改动附近的内容" : "把整份文件都显示出来（改动仍高亮）"} onclick={() => onFullFile?.(!fullFile)}>
-          <Icon name="rows" size={13} /><span class="diff-hist-label">{fullFile ? "完整文件" : "只看改动"}</span>
-        </button>
+      {#if fullFile && onFullFile}
+        <button type="button" class="diff-ws-note diff-ws-note-btn" data-diff-full title="当前显示整份文件，改动仍高亮；点击恢复只看改动部分" onclick={() => onFullFile?.(false)}>完整文件</button>
       {/if}
-      <!-- 与审查、改动的多文件视图同一组图标按钮：收起 / 展开全部文件。 -->
-      <button type="button" class="icon-btn sm" aria-label="全部收起" title={expandedPaths.length === 0 ? "已经全部收起" : "收起全部文件"} disabled={expandedPaths.length === 0} onclick={() => (expandedPaths = [])}><Icon name="chevron-down" size={14} class="flip" /></button>
-      <button type="button" class="icon-btn sm" aria-label="展开全部" title={expandedPaths.length === detail.files.length ? "已经全部展开" : "展开全部文件"} disabled={expandedPaths.length === detail.files.length} onclick={() => (expandedPaths = detail.files.map((file) => file.path))}><Icon name="chevron-down" size={14} /></button>
+      <button type="button" class="icon-btn sm diff-more-btn" aria-label="更多差异工具" aria-haspopup="menu" aria-expanded={moreMenu !== null}
+        title="布局、换行、完整文件与展开收起" bind:this={moreButton} onclick={openMore}>
+        <Icon name="more" size={15} />
+      </button>
     </div>
   </div>
   <div
@@ -414,7 +441,7 @@
     {#if detail.files.length === 0}
       <div class="empty"><span class="empty-icon"><Icon name="file" size={22} /></span><strong>这次提交没有文件变化</strong></div>
     {:else if expandedPaths.length === 0}
-      <div class="empty compact multi-collapsed-empty"><span class="empty-icon"><Icon name="layers" size={22} /></span><strong>所有文件已收起</strong><p>点击“展开全部”连续查看整次提交，或从下方选择单个文件。</p></div>
+      <div class="empty compact multi-collapsed-empty"><span class="empty-icon"><Icon name="layers" size={22} /></span><strong>所有文件已收起</strong><p>在“更多”里选“展开全部”连续查看整次提交，或从下方选择单个文件。</p></div>
     {/if}
     <div class="history-multi-list" style={`padding-top:${span.before}px;padding-bottom:${span.after}px;min-height:${listHeight}px`}>
       {#each shown as file (file.path)}
@@ -474,6 +501,9 @@
       {/each}
     </div>
   </div>
+  {#if moreMenu}
+    <ContextMenu request={moreMenu} returnFocus={moreButton} onClose={() => { moreMenu = null; moreClosedAt = performance.now(); }} />
+  {/if}
   {#if maxScroll > 0}
     <div
       class="stack-hbar"

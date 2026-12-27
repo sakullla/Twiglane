@@ -34,6 +34,8 @@
      * 名称与说明都直接可见，不再只靠悬停提示。
      */
     variant?: "toolbar" | "menu" | "headless";
+    /** 菜单里「修订最近提交」不可用的外部原因（合并进行中、远端待确认等）。 */
+    amendBlockedReason?: string | null;
     /** 确认层收起（确认或取消）后调用：菜单入口据此一起收起，不留在原地。 */
     onSettled?: () => void;
     /**
@@ -44,7 +46,7 @@
     onDiscarded?: (result: DiscardResult, repository: string) => void;
   }
 
-  let { opened, disabled, nextId, onSnapshot, onFailure, onNotice, onMerge, variant = "toolbar", onSettled, onDiscarded, discardBackupReason = null }: Props = $props();
+  let { opened, disabled, nextId, onSnapshot, onFailure, onNotice, onMerge, variant = "toolbar", amendBlockedReason = null, onSettled, onDiscarded, discardBackupReason = null }: Props = $props();
 
   let mode = $state<"discard" | "undo" | "revert" | "amend" | null>(null);
   let plans = $state<DiscardFilePlan[]>([]);
@@ -114,7 +116,7 @@
   let amendMenuBlocked = $derived(
     blocked
       ? BUSY_REASON
-      : opened.snapshot.branch.detached
+      : amendBlockedReason ? amendBlockedReason : opened.snapshot.branch.detached
         ? "请先切换到本地分支"
         : opened.snapshot.branch.unborn || !opened.snapshot.branch.headOid
           ? "当前分支还没有可修订的提交"
@@ -841,6 +843,7 @@
     class="menu-item"
     role="menuitem"
     aria-label={amendActionLabel()}
+    data-commit-amend
     title={amendMenuBlocked ?? "只改写当前 HEAD；预填完整原说明，可显式纳入暂存改动"}
     disabled={amendMenuBlocked !== null}
     onclick={() => void openAmend()}
@@ -1012,7 +1015,7 @@
     icon="pencil"
     tone="warning"
     size="lg"
-    message="用新的提交替换当前 HEAD。原提交会离开历史，新提交只在本机，不会推送。"
+    message={`将改写上一次提交「${amend.summary || "没有提交说明"}」。原提交会离开历史，新提交只在本机，不会推送。`}
     targets={amend.headOid
       ? [{ icon: "commit", name: amend.summary || "（没有提交说明）", detail: shortOid(amend.headOid) }]
       : []}

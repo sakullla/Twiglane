@@ -196,7 +196,6 @@ describe("主题与无障碍契约", () => {
   it("pin 图标、禁用按钮边线与状态栏等宽数字契约完备", () => {
     expect(ICONS.pin.length).toBeGreaterThan(0);
     expect(rule(components, '.btn[aria-disabled="true"], .btn:disabled')).toMatch(/border-color:\s*var\(--border-strong\)/);
-    expect(rule(components, ".composer-head .composer-amend-btn:disabled")).toMatch(/border-color:\s*var\(--border-strong\)/);
     expect(rule(clean(read("layout.css")), ".statusbar")).toMatch(/font-variant-numeric:\s*tabular-nums/);
     expect(rule(components, ".toast-text")).toMatch(/overflow-wrap:\s*anywhere/);
   });

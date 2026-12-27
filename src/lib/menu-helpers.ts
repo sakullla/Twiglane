@@ -1,4 +1,5 @@
 import { isItem, type ContextMenuEntry, type ContextMenuItem } from "./components/ContextMenu.svelte";
+import type { DiffTools } from "./diff";
 import {
   EXTERNAL_TOOL_KINDS,
   EXTERNAL_TOOL_KIND_LABELS,
@@ -647,4 +648,13 @@ export function copyCommitFlatItems(options: CopyCommitSubmenuOptions): ContextM
   }
   if (options.extra?.length) items.push(...options.extra);
   return items;
+}
+
+/** 多文件差异「更多」菜单里的布局与换行。 */
+export function diffDisplayEntries(tools: DiffTools): ContextMenuEntry[] {
+  const entries: ContextMenuEntry[] = [];
+  if (tools.unified) entries.push({ id: "layout-unified", label: "统一视图", icon: "rows", checked: tools.unified.on, run: tools.unified.run });
+  if (tools.split) entries.push({ id: "layout-split", label: "并排视图", icon: "split", checked: tools.split.on, run: tools.split.run });
+  if (tools.wrap) entries.push({ id: "word-wrap", label: "自动换行", icon: "wrap-text", checked: tools.wrap.on, run: tools.wrap.run });
+  return entries;
 }

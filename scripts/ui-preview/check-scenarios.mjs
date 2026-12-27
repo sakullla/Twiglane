@@ -757,7 +757,7 @@ const SCENARIOS = [
         name: "日常 Git " + width + " 暂存审阅", viewport, check, detail, url: "/?theme=" + theme,
         steps: async (d) => {
           await open(d);
-          await d.click('[title="查看本次提交范围"]');
+          await d.click("[data-commit-partial-scope]");
           await d.until("document.body.innerText.includes('审阅已暂存差异')", "本次提交范围");
           await d.until("document.body.innerText.includes('完全暂存 2 个，部分暂存 1 个')", "两全一部分");
           await d.clickNth(".scope-file", 1);
@@ -1211,12 +1211,12 @@ const SCENARIOS = [
       "if (!document.querySelector('.file-list .file-row')) return false; " +
       "if (!window.__diffRow) { const row = [...document.querySelectorAll('.file-list .file-row')].find((item) => item.textContent.includes('repo.rs')); if (!row) return false; window.__diffRow = true; row.click(); return false; } " +
       "return Boolean(document.querySelector('.diff-toolbar')) && document.querySelectorAll('.diff-scroll .diff-line').length > 0; })()",
-    // 主行只留路径/统计/上下文动作与布局切换；语言、空白偏好（「忽略纯空白」在「比对规则」里）、文件历史与完整文件都在溢出菜单里。
+    // 主行只留路径、统计、切换、查找与更多；布局、换行、语言、空白偏好（「忽略纯空白」在「比对规则」里）、文件历史与完整文件都在溢出菜单里。
     check:
       "(async () => { const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)); " +
       "const bar = document.querySelector('.diff-toolbar'); if (!bar) return false; " +
       "const names = [...bar.querySelectorAll('button')].map((button) => button.getAttribute('aria-label') || button.textContent.trim()); " +
-      "if (names.some((label) => /显示空白字符|忽略纯空白|此文件历史|完整文件|只看改动|语法高亮/.test(label))) { window.__toolOpts = { leak: names.filter((label) => /空白|历史|完整|只看|语法/.test(label)) }; return false; } " +
+      "if (names.some((label) => /显示空白字符|忽略纯空白|此文件历史|完整文件|只看改动|语法高亮|统一|并排|自动换行|选择行/.test(label))) { window.__toolOpts = { leak: names.filter((label) => /空白|历史|完整|只看|语法|统一|并排|换行|选择行/.test(label)) }; return false; } " +
       "const more = bar.querySelector('.diff-more-btn'); if (!more) return false; " +
       "more.click(); await wait(200); " +
       "const dialog = document.querySelector('.popover'); if (!dialog) return false; " +
@@ -1331,8 +1331,10 @@ const SCENARIOS = [
           Boolean(document.querySelector('.files-view .doc-source, .files-view .doc-path'))`,
         "默认预览含正文和文件来源",
       );
-      await d.evaluate(`document.querySelector(${JSON.stringify(toggle)})?.click()`);
-      await d.until(`${duplicates}.length >= 2`, "目录列出重复标题");
+      await d.click('.files-view button[aria-label="更多文件操作"]');
+      await d.until("!!document.querySelector('.context-menu [aria-label=\"文档目录\"]')", "更多里的目录入口");
+      await d.click('.context-menu [aria-label="文档目录"]');
+      await d.until(`${duplicates}.length >= 2 && !!document.querySelector(${JSON.stringify(toggle)})`, "目录列出重复标题，工具条留出收起入口");
       const positions = [];
       for (const index of [0, 1]) {
         await d.evaluate(`${duplicates}[${index}].click()`);

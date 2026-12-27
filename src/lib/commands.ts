@@ -1,4 +1,5 @@
 import { commitBlocker } from "./ui";
+import type { DiffToolId } from "./diff";
 import type { IconName } from "./icons";
 import { effectiveShortcutLabel, registerShortcutCommandIds } from "./shortcut-bindings.svelte";
 import type { CommandView, RecentRepo, TaskModal, Theme } from "./types";
@@ -109,6 +110,8 @@ export interface CommandState {
   fileStage?: { path: string | null; side: "staged" | "unstaged" | "none"; reason: string | null; otherSide?: boolean } | null;
   /** 当前差异提供的上一处/下一处改动。连续阅读可在文件之间跳转。 */
   hunkNav?: { prevReason: string | null; nextReason: string | null } | null;
+  /** 当前差异收进「更多」的操作；缺少的项表示当前差异不支持。 */
+  diffTools?: Partial<Record<DiffToolId, { reason: string | null; on?: boolean }>> | null;
   draft: string;
   theme: Theme;
   recentRepos: RecentRepo[];
@@ -245,6 +248,19 @@ function fileStageReason(state: CommandState, action: "stage" | "unstage"): stri
   return otherSide ? "选中的是未暂存侧，要取消暂存请先选已暂存侧" : "当前文件没有已暂存的改动";
 }
 const HUNK_ABSENT = "当前没有可跳转的改动块";
+
+/** 与差异「更多」菜单同名的命令。activeReason 用于布局：已是当前布局时不重复执行。 */
+function diffToolCommand(
+  id: string, tool: DiffToolId, title: string, hint: string, absent: string, activeReason?: string,
+): CommandSpec {
+  const blocked = (state: CommandState): string | null => {
+    if (!state.hasRepo) return "先打开一个仓库";
+    const current = state.diffTools?.[tool];
+    if (!current) return absent;
+    return current.reason ?? (activeReason && current.on ? activeReason : null);
+  };
+  return { id, group: "视图", title, hint, available: (state) => blocked(state) === null, reason: (state) => blocked(state) ?? "" };
+}
 
 function hunkSide(state: CommandState, side: "prev" | "next"): { ok: boolean; reason: string } {
   if (!state.hasRepo) return { ok: false, reason: "先打开一个仓库" };
@@ -385,6 +401,12 @@ const VIEW_COMMANDS: CommandSpec[] = [
     available: (state) => hunkSide(state, "next").ok,
     reason: (state) => hunkSide(state, "next").reason,
   },
+  diffToolCommand("diff.layout.unified", "unified", "统一视图显示差异", "删除与新增上下排列，选择会被记住", "当前没有可切换布局的文本差异", "已经是统一视图"),
+  diffToolCommand("diff.layout.split", "split", "并排视图显示差异", "改动前后左右对照，选择会被记住", "当前没有可切换布局的文本差异", "已经是并排视图"),
+  diffToolCommand("diff.wrap", "wrap", "切换差异自动换行", "长行在视口内折行，选择会被记住", "当前没有可换行的文本差异"),
+  diffToolCommand("diff.pickLines", "pick", "选择差异行", "选中新增或删除行后单独暂存或放弃，再次执行退出", "当前差异不支持选择行"),
+  diffToolCommand("diff.edit", "edit", "编辑当前差异的文件", "在文件视图里编辑工作区文件，不暂存、不提交", "当前差异没有可编辑的工作区文件"),
+  diffToolCommand("diff.readDocument", "read", "阅读当前文档", "按版本阅读 Markdown 正文", "当前差异不是可阅读的文档"),
   {
     id: "view.find",
     group: "视图",
@@ -1199,6 +1221,12 @@ const PALETTE_ALIASES: Record<string, string> = {
   "review.toggle": "review reviewed viewed 已读 已看 已审阅 审查",
   "diff.hunk.prev": "hunk previous 上一块 改动块",
   "diff.hunk.next": "hunk next 下一块 改动块",
+  "diff.layout.unified": "unified inline layout 统一 布局",
+  "diff.layout.split": "split side by side layout 并排 布局",
+  "diff.wrap": "wrap word 换行 折行",
+  "diff.pickLines": "select lines stage 选行 逐行暂存",
+  "diff.edit": "edit file 编辑文件",
+  "diff.readDocument": "read markdown document 阅读文档 预览",
   "view.find": "find search filter 查找 过滤",
   "files.quickOpen": "open file goto 打开文件 跳转文件",
   "files.search": "grep search 全文搜索 搜索内容",

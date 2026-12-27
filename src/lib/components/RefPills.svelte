@@ -10,6 +10,36 @@
     return `${text.slice(0, head)}…${text.slice(text.length - tail)}`;
   }
 
+  export interface RefFold {
+    lead?: number;
+    keepTags?: boolean;
+    tagLead?: number;
+    leadMax?: number;
+  }
+
+  /** 保持原有顺序：前 lead 个照常显示，keepTags 时再带上还没显示的标签，直到标签数达到 tagLead。 */
+  export function foldRefs(pills: readonly RefPill[], { lead = 1, keepTags = false, tagLead = 2 }: RefFold = {}): {
+    shown: readonly RefPill[];
+    folded: RefPill[];
+  } {
+    if (!Number.isFinite(lead)) return { shown: pills, folded: [] };
+    const limit = Math.max(0, lead);
+    let tags = 0;
+    const shown: RefPill[] = [];
+    const folded: RefPill[] = [];
+    pills.forEach((pill, index) => {
+      const direct = index < limit || (pill.kind === "tag" && keepTags && tags < tagLead);
+      if (direct && pill.kind === "tag") tags += 1;
+      (direct ? shown : folded).push(pill);
+    });
+    return { shown, folded };
+  }
+
+  /** 按这组折叠规则，是否每个引用都完整写出了名称。 */
+  export function refsComplete(pills: readonly RefPill[], fold: RefFold): boolean {
+    return foldRefs(pills, fold).folded.length === 0 && (pills[0]?.name.length ?? 0) <= (fold.leadMax ?? 32);
+  }
+
   /** 胶囊的图标：标签、远程、其余按分支。 */
   export function pillIcon(pill: Pick<RefPill, "kind">): "tag" | "cloud" | "branch" {
     return pill.kind === "tag" ? "tag" : pill.kind === "remote" ? "cloud" : "branch";
@@ -45,25 +75,9 @@
 
   let { pills, lead = 1, keepTags = false, tagLead = 2, tagMenu, tabbable = true, leadMax = 32 }: Props = $props();
 
-  /** 保持 pills 的原有顺序：前 lead 个照常显示，keepTags 时再带上还没显示的标签，直到标签数达到 tagLead。 */
-  let shown = $derived.by(() => {
-    if (!Number.isFinite(lead)) return pills;
-    const limit = Math.max(0, lead);
-    let tags = 0;
-    return pills.filter((pill, index) => {
-      if (pill.kind !== "tag") return index < limit;
-      if (index < limit || (keepTags && tags < tagLead)) {
-        tags += 1;
-        return true;
-      }
-      return false;
-    });
-  });
-  let folded = $derived.by(() => {
-    if (!Number.isFinite(lead)) return [];
-    const visible = new Set(shown);
-    return pills.filter((pill) => !visible.has(pill));
-  });
+  let fold = $derived(foldRefs(pills, { lead, keepTags, tagLead }));
+  let shown = $derived(fold.shown);
+  let folded = $derived(fold.folded);
   let menu = $state<ContextMenuRequest | null>(null);
   let returnFocus = $state<HTMLElement | null>(null);
 

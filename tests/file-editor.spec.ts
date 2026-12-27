@@ -10,6 +10,7 @@
  * （src-tauri/src/git/files.rs）；这里的 api 都是 mock，不代表真实写入。
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { diffTool, useDiffTool } from "./helpers/diff-tools";
 import { tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { codePrefs, codeRowHeight, resetCodePrefs, setCodeFontSize, setEditorWrap } from "../src/lib/code-prefs.svelte";
@@ -514,14 +515,16 @@ function changesRow(path: string): HTMLElement {
   return row;
 }
 
+const activeDiffHost = () => document.querySelector<HTMLElement>('.workbench-view[data-active="true"]')!;
+
+async function openEditFromDiff() {
+  await waitFor(() => expect(activeDiffHost().querySelector(".diff-more-btn")).toBeTruthy());
+  await useDiffTool("编辑工作区文件", activeDiffHost());
+}
+
 /** 从改动差异进入编辑并输入一份草稿。 */
 async function editFromChanges(draft: string) {
-  const edit = await waitFor(() => {
-    const button = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] button[aria-label="编辑工作区文件"]');
-    if (!button) throw new Error("差异工具条没有编辑入口");
-    return button;
-  });
-  await fireEvent.click(edit);
+  await openEditFromDiff();
   await waitFor(() => expect(activeView()).toBe("files"));
   await waitFor(() => expect(editorBox()).toBeTruthy());
   await waitFor(() => expect(editorBox()!.value).toBe("line 1\nline 2\nline 3\n"));
@@ -581,15 +584,15 @@ describe("改动差异进入编辑", () => {
   it("已暂存一侧（新侧是索引）与删除文件没有编辑入口", async () => {
     render(App);
     await openRepo();
-    await waitFor(() => expect(screen.getAllByRole("button", { name: "编辑工作区文件" }).length).toBeGreaterThan(0));
+    await waitFor(async () => expect(await diffTool("编辑工作区文件", activeDiffHost())).not.toBeNull());
 
     await fireEvent.click(changesRow("README.md"));
     await waitFor(() => expect(mocks.api.loadDiff.mock.calls.at(-1)?.slice(0, 3)).toEqual([REPO, "README.md", true]));
-    await waitFor(() => expect(screen.queryByRole("button", { name: "编辑工作区文件" })).toBeNull());
+    await waitFor(async () => expect(await diffTool("编辑工作区文件", activeDiffHost())).toBeNull());
 
     await fireEvent.click(changesRow("docs/old.md"));
     await waitFor(() => expect(mocks.api.loadDiff.mock.calls.at(-1)?.slice(0, 3)).toEqual([REPO, "docs/old.md", false]));
-    await waitFor(() => expect(screen.queryByRole("button", { name: "编辑工作区文件" })).toBeNull());
+    await waitFor(async () => expect(await diffTool("编辑工作区文件", activeDiffHost())).toBeNull());
     expect(mocks.api.repositoryEditSnapshot).not.toHaveBeenCalled();
   });
 
@@ -833,7 +836,7 @@ describe("cliora 来源与编辑", () => {
     await waitFor(() => expect(activeView()).toBe("review"));
     await waitFor(() => expect(document.querySelector('.workbench-view[data-active="true"] .multi-file')).toBeTruthy(), { timeout: 8000 });
     // 审查视图只读：差异、目录与右键菜单里都没有编辑工作区文件的入口。
-    expect(document.querySelector('.workbench-view[data-active="true"] button[aria-label="编辑工作区文件"]')).toBeNull();
+    expect(await diffTool("编辑工作区文件", activeDiffHost())).toBeNull();
 
     await switchView("changes");
     await waitFor(() => expect(document.querySelectorAll('.workbench-view[data-active="true"] [data-diff-row]').length).toBeGreaterThan(0));
@@ -1042,12 +1045,7 @@ describe("进入编辑时定位失败", () => {
     }));
     render(App);
     await openRepo();
-    const edit = await waitFor(() => {
-      const button = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] button[aria-label="编辑工作区文件"]');
-      if (!button) throw new Error("差异工具条没有编辑入口");
-      return button;
-    });
-    await fireEvent.click(edit);
+    await openEditFromDiff();
     await waitFor(() => expect(document.body.textContent).toContain("没能在文件树里定位 src/app.ts"));
     expect(activeView()).toBe("changes");
     expect(mocks.api.repositoryEditSnapshot).not.toHaveBeenCalled();

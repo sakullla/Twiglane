@@ -10,6 +10,7 @@
  * - R11 ActivityLogPanel 与 TerminalPanel 互斥切换及 data-activity-log-open / --terminal-toast-offset Toast 避让同步
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { openComposerMenu, useComposerItem } from "./helpers/composer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetClioraReview } from "../src/lib/cliora-review.svelte";
 import { resetCodePrefs } from "../src/lib/code-prefs.svelte";
@@ -453,9 +454,7 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     });
 
     // 展开提交选项，勾选 --allow-empty 与 --no-verify
-    const optionsToggle = document.querySelector<HTMLButtonElement>(".composer [data-commit-options-toggle]")
-      ?? screen.getByRole("button", { name: /提交选项/ });
-    await fireEvent.click(optionsToggle);
+    await useComposerItem("data-commit-options-toggle");
 
     const allowEmptyBox = screen.getByRole("checkbox", { name: /允许空提交/ });
     const noVerifyBox = screen.getByRole("checkbox", { name: /跳过提交钩子/ });
@@ -503,7 +502,7 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     await waitFor(() => expect(mocks.api.commitTemplate).toHaveBeenCalledTimes(1));
     const summary = document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!;
     expect(summary.value).toBe("用户正在写的草稿");
-    await fireEvent.focus(summary);
+    await openComposerMenu();
     expect(document.querySelector("[data-reload-template]")).toBeTruthy();
 
     // 未配置 commit.template 的仓库彻底隐藏「载入模板」按钮
@@ -518,7 +517,8 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     mocks.api.openRepository.mockResolvedValue(makeOpened(LOCAL_REPO, ""));
     await openLocalRepo();
     await waitFor(() => expect(mocks.api.commitTemplate).toHaveBeenCalledTimes(1));
-    await fireEvent.focus(document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!);
+    await openComposerMenu();
+    expect(document.querySelector("[data-coauthor-toggle]")).toBeTruthy();
     expect(document.querySelector("[data-reload-template]")).toBeNull();
   });
 
@@ -1086,15 +1086,8 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     // 等待后台预热近期提交作者完成
     await waitFor(() => expect(mocks.api.historyPage).toHaveBeenCalled());
 
-    // 聚焦提交说明框展开辅助条（未点开最近提交说明或 fixup!），直接点击「+ 共同作者」
-    const summary = document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!;
-    await fireEvent.focus(summary);
-    const coAuthorBtn = await waitFor(() => {
-      const btn = document.querySelector<HTMLButtonElement>(".composer [data-coauthor-toggle]");
-      expect(btn).toBeTruthy();
-      return btn!;
-    });
-    await fireEvent.click(coAuthorBtn);
+    // 未点开最近提交说明或关联修复，直接从「更多」添加共同作者
+    await useComposerItem("data-coauthor-toggle");
 
     const panel = await waitFor(() => {
       const el = document.querySelector<HTMLElement>("[data-coauthor-panel]");

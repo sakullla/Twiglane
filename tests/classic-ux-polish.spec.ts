@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { useComposerItem } from "./helpers/composer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DiffResponse, FileChange, HistoryCommit, OpenedRepository } from "../src/lib/types";
 import type { Projects } from "../src/lib/workspaces";
@@ -178,9 +179,7 @@ describe("CommitDraft UX craft: 50/72 subject counter, conventional prefixes, an
 
     // Resting state keeps prefix bar collapsed, with an unobtrusive 1-click trigger
     expect(screen.queryByRole("group", { name: "快捷规范前缀" })).toBeNull();
-    const trigger = document.querySelector<HTMLButtonElement>("[data-prefix-toggle]");
-    expect(trigger).toBeTruthy();
-    await fireEvent.click(trigger!);
+    await useComposerItem("data-prefix-toggle");
 
     const featBtn = screen.getByRole("button", { name: "插入前缀 feat:" });
     const fixBtn = screen.getByRole("button", { name: "插入前缀 fix:" });
@@ -280,7 +279,8 @@ describe("FileList staged jump indicator when staged section is scrolled out of 
     });
     expect(bar.classList.contains("staged-jump-bar")).toBe(true);
     expect(listbox.contains(bar)).toBe(false);
-    expect(bar.textContent).toContain("已暂存 2");
+    expect(bar.textContent).toContain("已暂存");
+    expect(bar.textContent, "数量只在分组标题").not.toMatch(/\d/);
     expect(bar.textContent).toContain("跳转");
 
     await fireEvent.click(bar);

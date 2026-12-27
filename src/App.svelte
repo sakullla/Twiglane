@@ -11331,6 +11331,7 @@
                     ahead={opened.snapshot.branch.ahead ?? undefined}
                     scope={scope.label}
                     paths={scope.paths}
+                    hiddenStaged={fileList?.hiddenStagedCount() ?? 0}
                     hasConflicts={conflictCount > 0}
                     value={draft}
                     disabled={writeLocked || remoteRepoState?.pending === true || remoteRepoState?.connected === false}

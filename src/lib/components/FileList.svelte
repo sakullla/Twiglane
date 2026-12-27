@@ -704,6 +704,18 @@
     return rows;
   }
 
+  /** 会进入提交、但被搜索或状态筛选藏起的已暂存文件数。折叠分组或目录不算：标题和数量仍在。 */
+  let hiddenStaged = $derived.by(() => {
+    if (!filtering) return 0;
+    // 队列冻结分组时，刚勾选的行还留在未暂存分组里，按勾选状态算可见。
+    const shown = new Set([...stagedShown, ...unstagedShown.filter(rowChecked)].map((row) => row.path));
+    return (fileGroups ?? groupFiles(files)).staged.filter((row) => !shown.has(row.path)).length;
+  });
+
+  export function hiddenStagedCount(): number {
+    return hiddenStaged;
+  }
+
   function keepMatches() {
     if (!onMultiSelect || selectedMatches.length === 0) return;
     const first = selectedMatches.find(isFocus) ?? selectedMatches[0];

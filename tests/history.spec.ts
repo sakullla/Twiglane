@@ -4503,14 +4503,16 @@ describe("R1 / R14 / R19 引用胶囊、标签操作、外部对比与紧凑头�
     expect(item.getAttribute("aria-disabled") === "true" || item.hasAttribute("disabled")).toBe(true);
   });
 
-  it("历史详情头部可收起为单行标题，引用与作者行随之隐藏，再展开恢复", async () => {
+  it("历史详情头部可收起为单行标题，作者行隐藏、列表未写全的引用保留，再展开恢复", async () => {
     setup();
     await waitFor(() => expect(screen.getByRole("heading", { name: "commit-0" })).toBeTruthy());
     const fold = screen.getByRole("button", { name: "收起提交信息" });
     expect(fold.getAttribute("aria-expanded")).toBe("true");
     expect(document.querySelector(".commit-byline")).toBeTruthy();
     await fireEvent.click(fold);
-    expect(document.querySelector(".commit-byline")).toBeNull();
+    expect(document.querySelector(".commit-author")).toBeNull();
+    // 列表折叠成 +N 的引用收起后仍读得到。
+    expect(document.querySelectorAll("[data-folded-refs] .ref-pill").length).toBeGreaterThan(0);
     expect(screen.getByRole("heading", { name: "commit-0" }).classList.contains("folded")).toBe(true);
     await fireEvent.click(screen.getByRole("button", { name: "展开提交信息" }));
     expect(document.querySelector(".commit-byline")).toBeTruthy();

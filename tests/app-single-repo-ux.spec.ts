@@ -1249,6 +1249,50 @@ describe("T7 实验性工作台总装、无损切换、多仓标签、统一侧�
     expect(document.querySelector(`[data-repo-tab="${repoPath}"]`)).toBeTruthy();
   });
 
+  describe("R11：筛选藏起已暂存文件时，提交按钮旁说明仍会提交", () => {
+    const hint = () => document.querySelector<HTMLElement>("[data-commit-hidden-staged]")?.textContent?.trim() ?? null;
+    const search = (value: string) => fireEvent.input(screen.getByLabelText("搜索改动文件"), { target: { value } });
+    const files = [
+      makeChange("src/app.ts", "none", "modified"),
+      makeChange("docs/a.md", "modified", "none"),
+      makeChange("docs/b.md", "added", "none"),
+    ];
+
+    for (const mode of ["flat", "tree"] as const) {
+      it(`${mode === "flat" ? "平铺" : "目录"}视图：部分、全部、无匹配与状态筛选都按隐藏的文件计数`, async () => {
+        configureDefaults({ snapshot: { generation: 5, branch: defaultBranch, files } });
+        setChangesListMode(mode);
+        await openInitialRepo();
+        expect(hint()).toBeNull();
+
+        await search("docs");
+        expect(hint()).toBeNull();
+        await search("a.md");
+        expect(hint()).toBe("另有 1 个已暂存文件在筛选外，也会提交");
+        await search("app");
+        expect(hint()).toBe("另有 2 个已暂存文件在筛选外，也会提交");
+        await search("zzz");
+        expect(hint()).toBe("另有 2 个已暂存文件在筛选外，也会提交");
+        // 读屏聚焦提交按钮时也能听到。
+        for (const name of ["提交到本地", "提交并推送"]) {
+          const ids = (screen.getByRole("button", { name }).getAttribute("aria-describedby") ?? "").split(/\s+/);
+          expect(ids.map((id) => document.getElementById(id)?.textContent ?? "").join(" ")).toContain("另有 2 个已暂存文件在筛选外");
+        }
+
+        await search("");
+        expect(hint()).toBeNull();
+        await fireEvent.click(screen.getByRole("button", { name: "按变更状态筛选" }));
+        await fireEvent.click(screen.getByRole("menuitemradio", { name: "修改" }));
+        expect(hint()).toBe("另有 1 个已暂存文件在筛选外，也会提交");
+        await fireEvent.click(screen.getByRole("button", { name: "清除状态筛选" }));
+        expect(hint()).toBeNull();
+        // 折叠分组不是筛选：标题和数量仍在，不重复提示。
+        await fireEvent.click(screen.getByRole("button", { name: /^已暂存（2）/ }));
+        expect(hint()).toBeNull();
+      });
+    }
+  });
+
   it("R6：CommitDraft 头部「修订」入口接入 RecoveryActions 修订安全预检，且无冲突/有 HEAD 时可触发预览、冲突时禁用", async () => {
     // 1. 正常状态（无冲突、有 HEAD）点击「修订」触发 api.amendCommit 安全预检（confirm=false）
     configureDefaults({

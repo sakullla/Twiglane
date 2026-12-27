@@ -125,7 +125,7 @@
    *
    * 提交区上沿是一条可拖动的分隔线：向上拖把说明框拉高、向下拖还给文件列表，
    * 键盘聚焦后用 ↑/↓ 调整、Home/End 到最小/最大，双击恢复默认高度。
-   * 已暂存数量只写在文件列表的分组标题，这里不再重复。全部暂存的入口也在那里（ADR-4 #4）。
+   * 已暂存数量只写在文件列表的分组标题，这里只在有已暂存文件被筛选藏起时说明。全部暂存的入口也在那里（ADR-4 #4）。
    * 提交范围、选项、历史说明、前缀和其他低频动作收进「更多」菜单；偏离默认的状态仍常驻显示。
    */
   interface Props {
@@ -133,6 +133,8 @@
     detached?: boolean;
     scope: string;
     paths: string[];
+    /** 被文件列表的搜索或状态筛选藏起、但仍会提交的已暂存文件数。 */
+    hiddenStaged?: number;
     hasConflicts?: boolean;
     value: string;
     disabled: boolean;
@@ -200,6 +202,7 @@
     detached = false,
     scope,
     paths,
+    hiddenStaged = 0,
     hasConflicts = false,
     value,
     disabled,
@@ -354,6 +357,11 @@
   let pushReason = $derived(
     amending ? "修订模式只改写本地提交，不会推送" : commitReason || (onCommitPush ? "" : "这里只能提交到本地"),
   );
+  /**
+   * 聚焦提交按钮时一并读出的风险说明。固定写全：不存在的 id 会被忽略，
+   * 而动态改写这个属性会冲掉提示浮层（use:tooltip）追加的 id，读屏就读不到不能提交的原因。
+   */
+  const COMMIT_NOTES = "commit-hook-warning commit-hidden-staged";
   let counterTone = $derived(metrics.tone);
   /** 合并近期作者候选：优先外部传入的 recentAuthors，其次从 recentSource 提取。 */
   let authorCandidates = $derived.by<CommitAuthorSuggestion[]>(() => {
@@ -1386,6 +1394,12 @@
   {/if}
   <!-- 状态与原因共用一行并常驻占位：开始写说明后原因消失，说明框不会跟着移动。 -->
   <div class="composer-status">
+    {#if hiddenStaged > 0}
+      <div class="composer-meta warn" data-commit-hidden-staged>
+        <Icon name="info" size={12} />
+        <span id="commit-hidden-staged" role="status">另有 {hiddenStaged} 个已暂存文件在筛选外，也会提交</span>
+      </div>
+    {/if}
     {#if partialScope || activeOptionLabels.length > 0}
       <div class="composer-state" data-commit-state>
         {#if partialScope && onScope}
@@ -1413,7 +1427,7 @@
     <button
       type="button"
       class="btn btn-primary composer-commit"
-      aria-describedby={activeOptions.noVerify ? "commit-hook-warning" : undefined}
+      aria-describedby={COMMIT_NOTES}
       aria-label={amending ? "修订最近提交" : "提交到本地"}
       aria-disabled={commitReason ? "true" : undefined}
       use:tooltip={commitReason
@@ -1432,7 +1446,7 @@
     <button
       type="button"
       class="btn btn-secondary composer-push"
-      aria-describedby={activeOptions.noVerify ? "commit-hook-warning" : undefined}
+      aria-describedby={COMMIT_NOTES}
       aria-label="提交并推送"
       aria-disabled={pushReason ? "true" : undefined}
       use:tooltip={pushReason || "先创建本地提交，再单独推送；推送失败不会重复提交"}

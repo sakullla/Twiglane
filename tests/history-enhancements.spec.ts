@@ -623,6 +623,45 @@ describe("R3 & R5：历史 Bisect 徽标与启动入口、快捷 Reword/Drop 与
   });
 });
 
+describe("R8：手动收起提交信息", () => {
+  it("列表未写全的引用与「不在当前分支」仍可见，换提交后也一样；展开后不重复", async () => {
+    const commits = [0, 1].map((index) =>
+      makeCommit(index, { labels: [{ name: `release-${index}`, kind: "branch", current: false }] }),
+    );
+    mocks.historyPage.mockResolvedValue({
+      generation: 5, query: "", offset: 0, pageSize: 100, hasMore: false, state: "ok",
+      commits, scope: "all", branches: ["main"], head: "main",
+    });
+    mocks.commitBranches.mockResolvedValue({ generation: 5, branches: ["release-0"] });
+    mocks.commitDetail.mockImplementation(async (_repo: string, oid: string) => ({
+      generation: 5, commit: commits.find((item) => item.oid === oid)!, body: "", root: false, merge: false,
+      selectedParent: "p", files: [{ path: "src/app.ts", originalPath: null, status: "modified", additions: 1, deletions: 0 }],
+    } satisfies CommitDetail));
+    render(HistoryPanel, {
+      props: {
+        opened: makeOpened(), filePath: null, disabled: false, nextId: () => 1, listHidden: true,
+        onGeneration: vi.fn(), onFailure: vi.fn(), onFilePath: vi.fn(), onClearFile: vi.fn(),
+      },
+    });
+    const head = () => document.querySelector<HTMLElement>(".detail-head")!;
+    const notes = () => ({
+      refs: [...head().querySelectorAll(".ref-pill")].map((pill) => pill.textContent?.trim()),
+      off: head().querySelectorAll("[data-not-on-current]").length,
+    });
+    await waitFor(() => expect(notes()).toEqual({ refs: ["release-0"], off: 1 }));
+    await fireEvent.click(screen.getByRole("button", { name: "收起提交信息" }));
+    expect(head().querySelector(".commit-author")).toBeNull();
+    expect(notes()).toEqual({ refs: ["release-0"], off: 1 });
+
+    await fireEvent.click(screen.getByRole("option", { name: /commit-1/ }));
+    await waitFor(() => expect(notes()).toEqual({ refs: ["release-1"], off: 1 }));
+    expect(head().querySelector(".commit-author")).toBeNull();
+
+    await fireEvent.click(screen.getByRole("button", { name: "展开提交信息" }));
+    expect(notes()).toEqual({ refs: ["release-1"], off: 1 });
+  });
+});
+
 describe("R6：储藏徽标及 StashModal 定位", () => {
   it("有未提交改动时历史顶部不渲染入口行，储藏徽标不干扰 commits 索引与多选", async () => {
     const c0 = makeCommit(0);

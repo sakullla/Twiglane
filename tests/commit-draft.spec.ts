@@ -93,6 +93,23 @@ afterEach(() => vi.restoreAllMocks());
 describe("提交区", () => {
   beforeEach(() => localStorage.clear());
 
+  it("筛选外的已暂存文件提示与不能提交原因、错误、部分暂存、跳过钩子同时可见", async () => {
+    const { rerender } = renderDraft();
+    await rerender({
+      hiddenStaged: 2,
+      partialScope: true,
+      error: "pre-commit 拒绝了提交",
+      options: { ...DEFAULT_COMMIT_OPTIONS, noVerify: true },
+    });
+    const text = (selector: string) => document.querySelector(selector)?.textContent?.trim();
+    expect(text("[data-commit-hidden-staged]")).toBe("另有 2 个已暂存文件在筛选外，也会提交");
+    expect(text("[data-commit-blocker]")).toBe("填写提交说明后即可提交");
+    expect(text("[data-commit-error]")).toBe("pre-commit 拒绝了提交");
+    expect(text("[data-commit-partial-scope]")).toBe("含部分暂存");
+    const described = tipText(screen.getByRole("button", { name: "提交到本地" }));
+    for (const part of ["本次跳过提交钩子", "另有 2 个已暂存文件在筛选外", "填写提交说明后即可提交"]) expect(described).toContain(part);
+  });
+
   it("结构化摘要与按需正文无损互转；第一行为空时不能提交", async () => {
     const { onInput } = renderDraft({ value: "修复登录\n\n原因：令牌过期" });
     expect(document.querySelectorAll(".composer [data-commit-summary], .composer [data-commit-body]")).toHaveLength(2);

@@ -5796,10 +5796,10 @@
               </div>
             {/if}
             {/if}
-            {#if headFolded && foldedChoice === null}
+            {#if headFolded}
               {@const branchKnown = branchContainsResult?.oid === detail.commit.oid && detailBranchCurrent && !detailOnCurrentBranch}
               {#if detailRefsNeeded || branchKnown}
-                <!-- 高度不足自动收起时，列表没写全的引用和「不在当前分支」仍要读得到。 -->
+                <!-- 自动或手动收起时，列表没写全的引用和「不在当前分支」仍要读得到。 -->
                 {@const detailCommit = detail.commit}
                 <div class="commit-byline" data-folded-refs>
                   {#if detailRefsNeeded}<RefPills {pills} lead={Infinity} tagMenu={(pill) => tagPillMenu(detailCommit, pill.name)} />{/if}

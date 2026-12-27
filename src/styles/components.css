@@ -1874,7 +1874,7 @@ label.list-row .checkbox { margin-top: var(--space-2); }
 .tag-list-tools .field { flex: 1; min-width: 160px; }
 .tag-sort-toggle button { height: var(--control-segmented); padding: 0 var(--space-8); font-size: var(--text-xs); white-space: nowrap; }
 .tag-sort-toggle.compact { flex: none; padding: var(--space-2); border-radius: var(--radius-sm); background: var(--surface-3); }
-.tag-sort-toggle.compact button { height: var(--control-height-xs); padding: 0 var(--space-6); border-radius: var(--radius-xs); font-size: var(--text-xs); }
+.tag-sort-toggle.compact button { height: var(--control-h-20); padding: 0 var(--space-6); border-radius: var(--radius-xs); font-size: var(--text-xs); }
 .tag-row { min-height: var(--control-h-44); padding: var(--space-6) var(--space-10); border-bottom: 0; }
 .tag-row:hover { background: var(--hover); }
 .tag-row-icon { display: grid; place-items: center; color: var(--warning-text); flex: none; }
@@ -1911,21 +1911,9 @@ label.list-row .checkbox { margin-top: var(--space-2); }
 .tag-draft-target { flex-wrap: wrap; align-items: center; }
 .tag-draft-target > span { flex-basis: 100%; overflow-wrap: anywhere; }
 
-.tag-pane-bar { display: flex; padding: 0 var(--space-8) var(--space-6); flex: none; }
-.tag-pane-bar .tag-filter-tabs { flex: 1; justify-content: space-between; }
-.tag-pane-order {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-6);
-  margin: 0 var(--space-8) var(--space-6);
-}
-.tag-pane-order .tag-batch { padding: 0; flex: 1 1 146px; min-width: 0; flex-wrap: wrap; }
-.tag-pane-order .tag-batch-btn { min-width: 138px; padding-inline: var(--space-4); gap: var(--space-4); white-space: nowrap; }
-.tag-pane-order .tag-batch-report { margin: 0; flex-basis: 100%; }
-.tag-pane-order .tag-multi-bar, .tag-pane-order [data-tag-batch-progress] { flex-basis: 100%; }
-.tag-pane-order .tag-multi-count { flex: none; }
-.tag-result-count { display: flex; align-items: center; gap: var(--space-8); margin-left: auto; font-size: var(--text-xs); color: var(--fg-muted); }
+/* 一体化「筛选 + 排序」轻盈工具条：宽栏单行左右排布，窄栏优雅换行，避免空白拉伸或排序独占一行 */
+.tag-pane-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-4) var(--space-6); padding: 0 var(--space-8) var(--space-6); flex: none; }
+.tag-result-count { display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); padding: 0 var(--space-8) var(--space-6); font-size: var(--text-xs); color: var(--fg-muted); flex: none; }
 .tag-filter-tabs { display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; flex-wrap: wrap; }
 .tag-filter-pill { display: inline-flex; align-items: center; gap: var(--space-4); height: var(--control-segmented); padding: 0 var(--space-6); border-radius: var(--radius-sm); background: transparent; color: var(--fg-subtle); font-size: var(--text-xs); font-weight: var(--weight-medium); white-space: nowrap; cursor: pointer; transition: var(--transition-colors); }
 .tag-filter-pill:hover:not(:disabled) { background: var(--hover); color: var(--fg); }
@@ -1953,8 +1941,8 @@ label.list-row .checkbox { margin-top: var(--space-2); }
 .tag-pane-row .tpr-series { color: var(--fg-subtle); font-weight: var(--weight-normal); }
 
 .tag-remote-warn { color: var(--warning-text); }
-.tag-batch { display: flex; align-items: center; gap: var(--space-6); padding: 0 var(--space-8) var(--space-8); font-size: var(--text-xs); color: var(--fg-muted); flex: none; }
-.tag-batch-btn { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-6); flex: 1; min-width: 0; height: var(--control-height-sm); padding: 0 var(--space-10); border-radius: var(--radius-sm); background: var(--accent-soft); color: var(--accent-text); font-size: var(--text-xs); font-weight: var(--weight-medium); cursor: pointer; transition: var(--transition-colors); }
+.tag-batch { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-6); padding: 0 var(--space-8) var(--space-6); font-size: var(--text-xs); color: var(--fg-muted); flex: none; }
+.tag-batch-btn { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-6); flex: 1; min-width: 0; height: var(--control-height-sm); padding: 0 var(--space-10); border-radius: var(--radius-sm); background: var(--accent-soft); color: var(--accent-text); font-size: var(--text-xs); font-weight: var(--weight-medium); white-space: nowrap; cursor: pointer; transition: var(--transition-colors); }
 .tag-batch-btn:hover:not(:disabled) { background: var(--accent); color: var(--accent-fg); }
 .tag-batch-btn:disabled { opacity: var(--opacity-disabled); cursor: not-allowed; }
 .tag-batch-report { display: flex; align-items: flex-start; gap: var(--space-6); margin: 0 var(--space-8) var(--space-8); font-size: var(--text-xs); flex: none; }
@@ -1985,6 +1973,11 @@ label.list-row .checkbox { margin-top: var(--space-2); }
 .tag-pane-row .chip { flex: none; }
 
 /* 小窗把空间留给版本号、远程差异和提交标题。签名与预发布信息仍可在详情中阅读。 */
+@container tag-list (max-width: 355px) {
+  .tag-pane-bar { gap: var(--space-4); }
+  .tag-filter-pill { padding-inline: var(--space-4); gap: var(--space-2); }
+  .tag-filter-pill.has-alert .tfp-num { padding-inline: var(--space-2); }
+}
 @container tag-list (max-width: 339px) {
   .tag-pane-row .tag-pre-badge, .tag-pane-row [data-tag-sign-chip] {
     position: absolute;
@@ -1997,14 +1990,11 @@ label.list-row .checkbox { margin-top: var(--space-2); }
   .tag-pane-row .tpr-name { font-size: var(--text-base); }
   .tag-pane-row .tpr-prefix { display: none; }
   .tag-pane-row .tpr-line { gap: var(--space-4); }
-  .tag-filter-pill { padding-inline: var(--space-4); gap: var(--space-2); }
-  .tag-filter-pill.has-alert .tfp-num { padding-inline: var(--space-2); }
-  .tag-pane-order .tag-batch:has([data-tag-cleanup]) { flex-basis: 100%; }
 }
 @container tag-list (max-width: 285px) {
   .tag-pane-row { gap: var(--space-6); padding-inline: var(--space-8) var(--space-6); }
   .tag-pane-row .tpr-sub code { display: none; }
-  .tag-filter-tabs.large-count { display: grid; grid-template-columns: 1fr 1fr; }
+  .tag-filter-tabs.large-count { display: grid; grid-template-columns: 1fr 1fr; width: 100%; }
   .tag-filter-tabs.large-count .tfp-num { margin-left: auto; }
 }
 

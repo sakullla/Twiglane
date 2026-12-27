@@ -2765,6 +2765,7 @@
           </div>
           <div class="tag-pane-bar">
             {@render filterBar()}
+            {@render sortToggle(true)}
           </div>
           {#if hasMultiSeries && seriesList.length > 4}
             <div class="tag-series-bar" data-tag-series-bar>
@@ -2803,10 +2804,7 @@
               {/each}
             </div>
           {/if}
-          <div class="tag-pane-order">
-            {@render sortToggle(true)}
-            {@render batchArea()}
-          </div>
+          {@render batchArea()}
           {@render tagList("tag-pane-list")}
         </aside>
         {@render paneResizer?.()}

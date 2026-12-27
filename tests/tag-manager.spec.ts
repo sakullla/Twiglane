@@ -1765,6 +1765,25 @@ describe("标签视图（pane 布局）", () => {
       expect(optionNames()).toEqual(["1.2.0", "2.1.0", "0.9.0"]);
     });
 
+    it("标签左栏将筛选与排序合并在同一个 .tag-pane-bar，且无批量操作时不占额外空行", async () => {
+      const syncedRemote = new Map<string, string>([
+        ["1.2.0", "1".repeat(40)],
+        ["2.1.0", "2".repeat(40)],
+        ["0.9.0", "9".repeat(40)],
+      ]);
+      tagRemoteState.mockResolvedValue([...syncedRemote].map(([name, oid]) => ({ name, oid })));
+      mountPane();
+      await listReady(3);
+      await waitFor(() => expect(document.querySelector<HTMLButtonElement>('[data-tag-filter="unpushed"]')!.disabled).toBe(false));
+
+      const bar = document.querySelector(".tag-pane-bar")!;
+      expect(bar).toBeTruthy();
+      expect(bar.querySelector(".tag-filter-tabs")).toBeTruthy();
+      expect(bar.querySelector(".tag-sort-toggle")).toBeTruthy();
+      expect(document.querySelector(".tag-pane-order")).toBeNull();
+      expect(document.querySelector(".tag-batch")).toBeNull();
+    });
+
     it("Monorepo 多系列：同系列匹配上一标签、屏蔽重复附注、支持系列筛选、基准切换与提交按类型分组", async () => {
       const v150 = {
         ...annotatedTag,

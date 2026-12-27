@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { tick } from "svelte";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { pickMenuItem, rootMenu } from "./helpers/menu";
 import { resetClioraReview } from "../src/lib/cliora-review.svelte";
 import { resetReviewProgress } from "../src/lib/review-progress.svelte";
@@ -223,6 +223,7 @@ vi.mock("../src/lib/api", () => ({
 }));
 
 import App from "../src/App.svelte";
+import { taskPanels } from "../src/lib/task-panels.svelte";
 import { pickMenu } from "./select-menu-helpers";
 import { fileEditor } from "../src/lib/file-editor.svelte";
 import { runSteps, STEP_TIMEOUT, type Step } from "./helpers/steps";
@@ -699,6 +700,11 @@ const appSettings = {
   settingsWarning: null,
 };
 
+// 弹窗与历史面板按需加载：先载入模块，首次转换的耗时不计入用例里等待弹窗的时限。
+beforeAll(async () => {
+  await Promise.all([...Object.values(taskPanels).map((panel) => panel.load()), import("../src/lib/components/HistoryPanel.svelte")]);
+}, 60_000);
+
 beforeEach(() => {
   vi.clearAllMocks();
   // 命令面板的「最近使用」存在 localStorage：每个用例从空记录开始。
@@ -869,52 +875,204 @@ afterEach(() => {
 });
 
 describe("应用外壳", () => {
-  it("改动视图隐藏时推送失败仍弹通知，回到改动后只留提交区一处并可重试", async () => {
-    mocks.commitAndPush.mockResolvedValueOnce({
-      committed: true,
-      pushed: false,
-      retryPush: true,
-      pushUnconfirmed: false,
-      oid: "abcdef1234567",
-      branch: "main",
-      summary: "已提交 abcdef1",
-      pushError: "fatal: unable to access 'https://example.com/demo.git/': Could not resolve host",
-      generation: 5,
-      snapshot: { ...snapshot, generation: 5, files: [] },
-    });
-    render(App);
-    await openRepo();
-    await fireEvent.input(document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!, {
-      target: { value: "从历史视图提交并推送" },
-    });
-    const nav = () => document.querySelector<HTMLElement>('.workbench-view[data-active="true"] nav[aria-label="视图"]')!;
-    await fireEvent.click(within(nav()).getByRole("button", { name: "提交历史" }));
-    await waitFor(() => expect(document.querySelector('.workbench-view[data-view-scope="changes"]')?.hasAttribute("inert")).toBe(true));
+  it("改动视图隐藏时推送失败仍弹通知并可重试，设置写盘失败回滚并提示", async () => {
+    await runSteps([
+      ["改动视图隐藏时推送失败仍弹通知，回到改动后只留提交区一处并可重试", async () => {
+        mocks.commitAndPush.mockResolvedValueOnce({
+          committed: true,
+          pushed: false,
+          retryPush: true,
+          pushUnconfirmed: false,
+          oid: "abcdef1234567",
+          branch: "main",
+          summary: "已提交 abcdef1",
+          pushError: "fatal: unable to access 'https://example.com/demo.git/': Could not resolve host",
+          generation: 5,
+          snapshot: { ...snapshot, generation: 5, files: [] },
+        });
+        render(App);
+        await openRepo();
+        await fireEvent.input(document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!, {
+          target: { value: "从历史视图提交并推送" },
+        });
+        const nav = () => document.querySelector<HTMLElement>('.workbench-view[data-active="true"] nav[aria-label="视图"]')!;
+        await fireEvent.click(within(nav()).getByRole("button", { name: "提交历史" }));
+        await waitFor(() => expect(document.querySelector('.workbench-view[data-view-scope="changes"]')?.hasAttribute("inert")).toBe(true));
 
-    const palette = await openPalette();
-    await fireEvent.click(within(palette).getByRole("option", { name: /提交并推送/ }));
-    await waitFor(() => expect(mocks.commitAndPush).toHaveBeenCalledTimes(1));
+        const palette = await openPalette();
+        await fireEvent.click(within(palette).getByRole("option", { name: /提交并推送/ }));
+        await waitFor(() => expect(mocks.commitAndPush).toHaveBeenCalledTimes(1));
 
-    // 提交区是 inert 的：失败改由一条常驻错误通知说明，主文是可读说明，原始输出在详情里。
-    const toast = await waitFor(() => {
-      const node = document.querySelector<HTMLElement>(".toast.error");
-      expect(node, "非改动视图里推送失败必须可见").toBeTruthy();
-      return node!;
-    });
-    const text = toast.querySelector(".toast-message")?.textContent ?? "";
-    expect(text).toContain("推送失败");
-    expect(text).toContain("本地提交 abcdef1 已完成");
-    expect(text).not.toContain("Could not resolve host");
-    expect(toast.querySelector(".toast-detail")?.textContent).toContain("Could not resolve host");
-    expect(document.querySelectorAll(".toast.error"), "只有一条").toHaveLength(1);
+        // 提交区是 inert 的：失败改由一条常驻错误通知说明，主文是可读说明，原始输出在详情里。
+        const toast = await waitFor(() => {
+          const node = document.querySelector<HTMLElement>(".toast.error");
+          expect(node, "非改动视图里推送失败必须可见").toBeTruthy();
+          return node!;
+        });
+        const text = toast.querySelector(".toast-message")?.textContent ?? "";
+        expect(text).toContain("推送失败");
+        expect(text).toContain("本地提交 abcdef1 已完成");
+        expect(text).not.toContain("Could not resolve host");
+        expect(toast.querySelector(".toast-detail")?.textContent).toContain("Could not resolve host");
+        expect(document.querySelectorAll(".toast.error"), "只有一条").toHaveLength(1);
 
-    // 回到改动：通知收起，失败只留在提交区的推送行（带重试）。
-    await fireEvent.click(within(toast).getByRole("button", { name: "回到改动" }));
-    await waitFor(() => expect(document.querySelector('.workbench-view[data-view-scope="changes"]')?.hasAttribute("inert")).toBe(false));
-    await waitFor(() => expect(document.querySelector(".toast.error")).toBeNull());
-    expect(document.querySelector("[data-push-error]")?.textContent).toContain("Could not resolve host");
-    expect(screen.getByRole("button", { name: "重试推送" })).toBeTruthy();
-  });
+        // 回到改动：通知收起，失败只留在提交区的推送行（带重试）。
+        await fireEvent.click(within(toast).getByRole("button", { name: "回到改动" }));
+        await waitFor(() => expect(document.querySelector('.workbench-view[data-view-scope="changes"]')?.hasAttribute("inert")).toBe(false));
+        await waitFor(() => expect(document.querySelector(".toast.error")).toBeNull());
+        expect(document.querySelector("[data-push-error]")?.textContent).toContain("Could not resolve host");
+        expect(screen.getByRole("button", { name: "重试推送" })).toBeTruthy();
+      }],
+      ["标签排序写盘失败时回滚到原排序并提示，标签视图与弹窗共用同一偏好", async () => {
+        const tags = [
+          {
+            name: "v2.1.0",
+            targetOid: "2".repeat(40),
+            annotated: true,
+            message: "older release",
+            commitSubject: "older release",
+            tagger: "Ada",
+            taggedAt: 1_700_000_100,
+            createdAt: 1_700_000_100,
+            committedAt: 1_700_000_100,
+          },
+          {
+            name: "v1.2.0",
+            targetOid: "1".repeat(40),
+            annotated: true,
+            message: "newer release",
+            commitSubject: "newer release",
+            tagger: "Ada",
+            taggedAt: 1_700_000_900,
+            createdAt: 1_700_000_900,
+            committedAt: 1_700_000_900,
+          },
+        ];
+        mocks.getSettings.mockResolvedValue({ ...appSettings, tagsView: true, tagSort: "time" });
+        mocks.tagState.mockResolvedValue({ generation: 4, tags, snapshot });
+        mocks.branchState.mockResolvedValue(branchFixture());
+        mocks.setTagSort.mockReset().mockResolvedValueOnce(undefined).mockRejectedValueOnce({ code: "io", message: "无法保存标签排序。" });
+
+        render(App);
+        await openRepo();
+        await fireEvent.click(document.querySelector<HTMLButtonElement>('.view-switcher [data-view="tags"]')!);
+        const pane = () => document.querySelector<HTMLElement>('.workbench-view[data-view-scope="tags"]')!;
+        const paneTagNames = () => [...pane().querySelectorAll<HTMLElement>("[data-tag-row]")].map((node) => node.dataset.tagRow);
+        await waitFor(() => expect(paneTagNames()).toEqual(["v1.2.0", "v2.1.0"]));
+
+        // 切为按版本号倒序：持久化调用并立即重排
+        const paneSort = within(pane()).getByRole("group", { name: "标签排序方式" });
+        await fireEvent.click(within(paneSort).getByRole("button", { name: "按版本号" }));
+        await waitFor(() => expect(mocks.setTagSort).toHaveBeenCalledWith("version"));
+        await waitFor(() => expect(paneTagNames()).toEqual(["v2.1.0", "v1.2.0"]));
+
+        // 打开分支与标签弹窗的标签页：共享同一偏好（按版本号倒序）
+        await fireEvent.click(titleBar().getByRole("button", { name: "当前分支 main" }));
+        const popover = await screen.findByRole("dialog", { name: "切换分支" });
+        await fireEvent.click(within(popover).getByRole("button", { name: "管理分支与标签" }));
+        const dialog = await screen.findByRole("dialog", { name: "分支与标签" });
+        await fireEvent.click(within(dialog).getByRole("tab", { name: /标签/ }));
+        const dialogTagNames = () => [...dialog.querySelectorAll<HTMLElement>("[data-tag-more]")].map((node) => node.dataset.tagMore);
+        await waitFor(() => expect(dialogTagNames()).toEqual(["v2.1.0", "v1.2.0"]));
+
+        // 写盘失败时回滚到旧排序（version）并提示错误
+        const dialogSort = within(dialog).getByRole("group", { name: "标签排序方式" });
+        await fireEvent.click(within(dialogSort).getByRole("button", { name: "按时间" }));
+        await waitFor(() => expect(mocks.setTagSort).toHaveBeenLastCalledWith("time"));
+        await waitFor(() => expect(document.querySelector(".toast.error .toast-text")?.textContent).toContain("无法保存标签排序"));
+        await waitFor(() => expect(dialogTagNames()).toEqual(["v2.1.0", "v1.2.0"]));
+        expect(within(dialogSort).getByRole("button", { name: "按版本号" }).getAttribute("aria-pressed")).toBe("true");
+      }],
+      ["历史右键菜单模式写盘失败时回滚并提示", async () => {
+        mocks.getSettings.mockResolvedValue({ ...appSettings, historyMenuMode: "nested" });
+        mocks.setHistoryMenuMode.mockReset().mockResolvedValueOnce(undefined).mockRejectedValueOnce({ code: "io", message: "无法保存菜单模式。" });
+
+        render(App);
+        await openRepo();
+        await fireEvent.click(document.querySelector<HTMLButtonElement>('.view-switcher [data-view="history"]')!);
+        const historyRow = await waitFor(() => {
+          const rows = document.querySelectorAll<HTMLElement>('.workbench-view[data-view-scope="history"] .history-row');
+          expect(rows.length).toBeGreaterThan(1);
+          return rows[1];
+        });
+
+        // 默认折叠模式：创建项直达一级，复制/改写历史/更多保持子菜单
+        await fireEvent.contextMenu(historyRow, { clientX: 60, clientY: 60 });
+        let menu = rootMenu();
+        expect(within(menu).getByRole("menuitem", { name: "从此提交新建分支…" })).toBeTruthy();
+        expect(within(menu).getByRole("menuitem", { name: "在此提交新建标签…" })).toBeTruthy();
+        expect(within(menu).getByRole("menuitem", { name: "复制" }).getAttribute("aria-haspopup")).toBe("menu");
+        await fireEvent.keyDown(menu, { key: "Escape" });
+        await waitFor(() => expect(document.querySelector(".context-menu")).toBeNull());
+
+        // 在设置里切为平铺模式
+        await fireEvent.click(titleBar().getByRole("button", { name: "设置" }));
+        const settingsDialog = await screen.findByRole("dialog", { name: "设置" });
+        await fireEvent.click(settingsDialog.querySelector<HTMLButtonElement>('[data-settings-nav="repository"]')!);
+        const modeGroup = await within(settingsDialog).findByRole("group", { name: "历史右键菜单模式" });
+        await fireEvent.click(within(modeGroup).getByRole("button", { name: "平铺" }));
+        await waitFor(() => expect(mocks.setHistoryMenuMode).toHaveBeenCalledWith("flat"));
+        expect(within(modeGroup).getByRole("button", { name: "平铺" }).getAttribute("aria-pressed")).toBe("true");
+        await fireEvent.click(settingsDialog.querySelector<HTMLElement>('[aria-label="关闭对话框"]')!);
+        await waitFor(() => expect(screen.queryByRole("dialog", { name: "设置" })).toBeNull());
+
+        // 回到历史右键：全部一级平铺展开、无子菜单，复制项带「复制…」前缀
+        await fireEvent.contextMenu(historyRow, { clientX: 60, clientY: 60 });
+        menu = rootMenu();
+        expect(within(menu).getByRole("menuitem", { name: "从此提交新建分支…" })).toBeTruthy();
+        expect(within(menu).getByRole("menuitem", { name: "复制提交哈希" })).toBeTruthy();
+        expect(menu.querySelector('[aria-haspopup="menu"]')).toBeNull();
+        await fireEvent.keyDown(menu, { key: "Escape" });
+        await waitFor(() => expect(document.querySelector(".context-menu")).toBeNull());
+
+        // 写盘失败时回滚为「平铺」并报错
+        await fireEvent.click(titleBar().getByRole("button", { name: "设置" }));
+        const reopened = await screen.findByRole("dialog", { name: "设置" });
+        await fireEvent.click(reopened.querySelector<HTMLButtonElement>('[data-settings-nav="repository"]')!);
+        const reopenedGroup = await within(reopened).findByRole("group", { name: "历史右键菜单模式" });
+        await fireEvent.click(within(reopenedGroup).getByRole("button", { name: "折叠" }));
+        await waitFor(() => expect(mocks.setHistoryMenuMode).toHaveBeenLastCalledWith("nested"));
+        await waitFor(() => expect(document.querySelector(".toast.error .toast-text")?.textContent).toContain("无法保存菜单模式"));
+        expect(within(reopenedGroup).getByRole("button", { name: "平铺" }).getAttribute("aria-pressed")).toBe("true");
+      }],
+      ["实验工作台开关写盘失败时保持原架构，写入在途时禁用并说明原因", async () => {
+        mocks.getSettings.mockResolvedValue({ ...appSettings, experimentalWorkbench: false });
+        mocks.setExperimentalWorkbench.mockReset().mockRejectedValueOnce({ code: "io", message: "无法保存工作台设置。" });
+
+        render(App);
+        await openRepo();
+
+        // 持久化失败：保持默认旧架构并弹出错误提示
+        await fireEvent.click(titleBar().getByRole("button", { name: "设置" }));
+        const dialog = await screen.findByRole("dialog", { name: "设置" });
+        const toggle = within(dialog).getByRole("checkbox", { name: /实验性新工作台架构/ }) as HTMLInputElement;
+        expect(toggle.checked).toBe(false);
+        await fireEvent.click(toggle);
+
+        await waitFor(() => expect(mocks.setExperimentalWorkbench).toHaveBeenCalledWith(true));
+        await waitFor(() => expect(document.querySelector(".toast.error .toast-text")?.textContent).toContain("无法保存工作台设置"));
+        expect(toggle.checked).toBe(false);
+        expect(document.querySelector("[data-repo-tabbar]")).toBeNull();
+        await fireEvent.click(within(dialog).getByRole("button", { name: "关闭对话框" }));
+        await waitFor(() => expect(screen.queryByRole("dialog", { name: "设置" })).toBeNull());
+
+        // 写入在途（fetch 未返回）时打开设置：开关应禁用并展示原因
+        let releaseFetch!: (value: StatusSnapshot) => void;
+        mocks.fetchRemote.mockImplementationOnce(() => new Promise<StatusSnapshot>((resolve) => (releaseFetch = resolve)));
+        await fireEvent.click(titleBar().getByRole("button", { name: /获取更新/ }));
+        await waitFor(() => expect(document.querySelector(".statusbar .sb-busy")).toBeTruthy());
+
+        await fireEvent.click(titleBar().getByRole("button", { name: "设置" }));
+        const busyDialog = await screen.findByRole("dialog", { name: "设置" });
+        const busyToggle = within(busyDialog).getByRole("checkbox", { name: /实验性新工作台架构/ }) as HTMLInputElement;
+        expect(busyToggle.disabled).toBe(true);
+        expect(busyDialog.textContent).toContain("写入操作正在进行");
+
+        releaseFetch(snapshot);
+        await waitFor(() => expect(busyToggle.disabled).toBe(false));
+      }],
+    ]);
+  }, 4 * STEP_TIMEOUT);
 
   it("撤销批量暂存不动原先已部分暂存的文件", async () => {
     const allStaged: StatusSnapshot = {
@@ -2318,7 +2476,7 @@ describe("应用外壳", () => {
     }, 4 * STEP_TIMEOUT);
   });
 
-  it("分叉拉取确认后才开始，取消不写入", async () => {
+  it("分叉拉取与中止合并都要确认，未确认不写入", async () => {
     await runSteps([
       ["分叉拉取按设置预选方式，取消确认不开始且当前分支不动", async () => {
         mocks.getSettings.mockResolvedValue({
@@ -2433,8 +2591,21 @@ describe("应用外壳", () => {
         expect(detachedAlert.textContent).toContain("游离");
         expect(screen.queryByRole("dialog", { name: "合并分支" })).toBeNull();
       }],
+      ["合并提示旁的「中止」打开合并并直接弹出中止确认，未确认不写入", async () => {
+        mocks.mergeSession.mockResolvedValue({ ...mergeSessionWith("merge"), snapshot });
+        mocks.branchState.mockResolvedValue(branchFixture());
+        mocks.abortMerge.mockResolvedValue({ generation: 4, wrote: false, paths: ["README.md"], stashOids: [], note: "中止会撤销合并中的编辑。", snapshot });
+        render(App);
+        await openRepo();
+        const abort = () => document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] [data-merge-abort]');
+        await waitFor(() => expect(abort()).toBeTruthy());
+        await fireEvent.click(abort()!);
+        await waitFor(() => expect(mocks.abortMerge).toHaveBeenCalledWith(expect.any(String), false, expect.any(Number), expect.any(Number)));
+        await waitFor(() => expect(document.getElementById("abort-merge-title")).toBeTruthy());
+        expect(mocks.abortMerge.mock.calls.every((call) => call[1] === false), "只预览，没有确认就不中止").toBe(true);
+      }],
     ]);
-  }, 3 * STEP_TIMEOUT);
+  }, 4 * STEP_TIMEOUT);
 
   it("获取失败标记计数过期，后台失败不打扰，成功后清除", async () => {
     await runSteps([

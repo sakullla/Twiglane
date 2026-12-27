@@ -12,7 +12,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { diffTool, useDiffTool } from "./helpers/diff-tools";
 import { tick } from "svelte";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   BranchInfo,
   DiffLine,
@@ -157,13 +157,14 @@ vi.mock("../src/lib/api", () => ({
 vi.mock("../src/lib/syntax/client", () => ({ highlightLines: vi.fn(() => vi.fn()) }));
 
 import App from "../src/App.svelte";
+import { taskPanels } from "../src/lib/task-panels.svelte";
 import { clioraReview, resetClioraReview } from "../src/lib/cliora-review.svelte";
 import { createFileEditor, fileEditor, isDirty, saveBlocker } from "../src/lib/file-editor.svelte";
 import { resetReviewProgress } from "../src/lib/review-progress.svelte";
 import { remoteRepositoryKey } from "../src/lib/remote-worktree";
 import { TERMINAL_CLOSE_REQUESTED_EVENT } from "../src/lib/terminal";
 import { exitGuard, type ExitRequest } from "../src/lib/exit-guard";
-import { runSteps, STEP_TIMEOUT } from "./helpers/steps";
+import { runSteps, STEP_TIMEOUT, type Step } from "./helpers/steps";
 
 vi.mock("../src/lib/exit-guard", () => ({ exitGuard: vi.fn() }));
 
@@ -238,6 +239,11 @@ function resetMocks() {
   mocks.api.clioraReviewReturn.mockResolvedValue(undefined);
 }
 
+// 弹窗与历史面板按需加载：先载入模块，首次转换的耗时不计入用例里等待弹窗的时限。
+beforeAll(async () => {
+  await Promise.all([...Object.values(taskPanels).map((panel) => panel.load()), import("../src/lib/components/HistoryPanel.svelte")]);
+}, 60_000);
+
 beforeEach(() => {
   vi.mocked(exitGuard).mockReset().mockResolvedValue([]);
   resetMocks();
@@ -299,6 +305,93 @@ async function openWorktreeFromDialog(point: number) {
   await fireEvent.contextMenu(await sharedRow(), { clientX: 12, clientY: point });
   await fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "打开此工作区" }));
 }
+
+/** 其他会离开当前仓库的入口：取消时一次目标调用都不发，草稿不动；放弃后才继续。 */
+interface LeaveEntry {
+  name: string;
+  purpose: string;
+  prepare?: () => void;
+  start: (attempt: number) => Promise<unknown>;
+  /** 确认之后才允许出现的调用次数。 */
+  proceeded: () => number;
+  cancelled?: () => Promise<unknown>;
+}
+
+const OPENED_OTHER = { summary: { name: "other", path: OTHER }, generation: 4, snapshot, draft: "", watchDegraded: false };
+
+/** 仓库弹层里的某个按钮。上一次取消后弹层可能还开着，这时直接用它。 */
+async function clickInSwitcher(name: string) {
+  if (!screen.queryByRole("dialog", { name: "切换仓库" })) {
+    await fireEvent.click(screen.getByRole("button", { name: "当前仓库 demo" }));
+  }
+  const popover = await screen.findByRole("dialog", { name: "切换仓库" });
+  await fireEvent.click(within(popover).getByRole("button", { name }));
+}
+
+const leaveEntries: LeaveEntry[] = [
+  {
+    name: "添加已有仓库",
+    purpose: "打开另一个仓库",
+    prepare: () => {
+      mocks.pickDirectory.mockResolvedValue(OTHER);
+      mocks.api.addRepository.mockResolvedValue(OPENED_OTHER);
+    },
+    start: () => clickInSwitcher("打开本地仓库"),
+    proceeded: () => calls("addRepository"),
+  },
+  {
+    name: "新建仓库",
+    purpose: "新建并打开仓库",
+    start: () => clickInSwitcher("新建仓库"),
+    proceeded: () => mocks.pickDirectory.mock.calls.filter(([title]) => title === "选择要新建仓库的目录").length,
+  },
+  {
+    name: "打开远端仓库",
+    purpose: "打开远端仓库",
+    prepare: () => {
+      mocks.api.remoteTargets.mockResolvedValue([{
+        targetId: "host-a", targetRevision: "a".repeat(64), name: "构建主机 A", host: "builder-a.example",
+        user: "dev", port: 22, authMethod: "key", defaultPath: "/srv/repo",
+      }]);
+      mocks.api.openRemoteRepository.mockReturnValue(new Promise(() => {}));
+    },
+    start: async (attempt) => {
+      if (attempt === 1) {
+        await fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+        const palette = await screen.findByRole("dialog", { name: "命令面板" });
+        await fireEvent.click(within(palette).getByRole("option", { name: /^打开远端仓库/ }));
+      }
+      const picker = await screen.findByRole("dialog", { name: "打开远端仓库" });
+      await within(picker).findByRole("option", { name: /构建主机 A/ });
+      await fireEvent.click(within(picker).getByRole("button", { name: "打开仓库" }));
+    },
+    proceeded: () => calls("openRemoteRepository"),
+  },
+  {
+    name: "按 cliora 链接打开另一个工作区",
+    purpose: "按 cliora 审查链接打开另一个工作区",
+    prepare: () => {
+      mocks.api.clioraReviewRequest.mockImplementation(async (url: string) => {
+        const reviewId = new URL(url).searchParams.get("reviewId")!;
+        return { reviewId, sessionId: "session-leave", worktreePath: OTHER, baseline: null };
+      });
+    },
+    start: async (attempt) => {
+      await waitFor(() => expect(deepLink.handler).toBeTruthy());
+      deepLink.handler!([`twiglane://review?v=1&reviewId=leave-${attempt}`]);
+    },
+    proceeded: () => opensOf(OTHER),
+    cancelled: () => waitFor(() =>
+      expect(mocks.api.clioraReviewReceipt).toHaveBeenCalledWith("leave-1", "session-leave", false, "open_failed")),
+  },
+  {
+    name: "关闭并移除当前仓库",
+    purpose: "关闭并移除这个仓库",
+    prepare: () => { mocks.api.forgetRecent.mockResolvedValue([]); },
+    start: () => clickInSwitcher("从列表移除 demo"),
+    proceeded: () => calls("forgetRecent") + calls("closeRepository"),
+  },
+];
 
 /* ------------------------------------------------------------------ *
  * 会话层
@@ -736,8 +829,30 @@ describe("编辑会话", () => {
         await waitFor(() => expect(document.body.textContent).toContain("工作区还有 1 个未提交的改动"));
         expect(document.body.textContent).not.toContain("本次只做了浏览");
       }],
+      ...leaveEntries.map((entry): Step => [`${entry.name}前先问草稿：取消不继续，放弃后才继续`, async () => {
+        entry.prepare?.();
+        render(App);
+        await openRepo();
+        await editFromChanges("draft\n");
+
+        await entry.start(1);
+        const dialog = await leaveDialog();
+        expect(dialog.textContent, entry.name).toContain(`${entry.purpose}之前`);
+        expect(entry.proceeded(), `${entry.name}：回答之前不继续`).toBe(0);
+        await fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+        await waitFor(() => expect(screen.queryByRole("dialog", { name: "有未保存的编辑" })).toBeNull());
+        await entry.cancelled?.();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(entry.proceeded(), `${entry.name}：取消后不继续`).toBe(0);
+        expect(fileEditor.session(REPO, "src/app.ts")?.draft, `${entry.name}：取消后草稿保留`).toBe("draft\n");
+
+        await entry.start(2);
+        await fireEvent.click(within(await leaveDialog()).getByRole("button", { name: "放弃修改" }));
+        await waitFor(() => expect(entry.proceeded(), `${entry.name}：放弃后继续`).toBeGreaterThan(0));
+        expect(mocks.api.repositoryEditSave, entry.name).not.toHaveBeenCalled();
+      }]),
     ]);
-  }, 8 * STEP_TIMEOUT);
+  }, (8 + leaveEntries.length) * STEP_TIMEOUT);
 });
 
 /* ------------------------------------------------------------------ *

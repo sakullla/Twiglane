@@ -11,7 +11,7 @@
  * - R9: 确认命令面板与设置不包含本轮明确排除项入口
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { pickMenuItem, rootMenu } from "./helpers/menu";
 import { resetClioraReview } from "../src/lib/cliora-review.svelte";
 import { resetCodePrefs } from "../src/lib/code-prefs.svelte";
@@ -86,6 +86,7 @@ vi.mock("../src/lib/api", () => ({
 }));
 
 import App from "../src/App.svelte";
+import { taskPanels } from "../src/lib/task-panels.svelte";
 import { runSteps, STEP_TIMEOUT } from "./helpers/steps";
 
 const REPO_A = "/work/repo-a";
@@ -324,6 +325,11 @@ async function runPaletteCommand(labelPattern: RegExp) {
   const option = within(palette).getByRole("option", { name: labelPattern });
   await fireEvent.click(option);
 }
+
+// 弹窗与历史面板按需加载：先载入模块，首次转换的耗时不计入用例里等待弹窗的时限。
+beforeAll(async () => {
+  await Promise.all([...Object.values(taskPanels).map((panel) => panel.load()), import("../src/lib/components/HistoryPanel.svelte")]);
+}, 60_000);
 
 beforeEach(() => {
   localStorage.clear();

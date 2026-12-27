@@ -1192,18 +1192,25 @@
     await startBatch(pending.action, pending.names, pending.deleteLocal);
   }
 
-  /** 一个动作的单块执行函数：generation 随每次写入前进，结果写回列表与远程状态。 */
+  /** 标签引用的身份：引用对象与目标提交都相同才算同一个标签。 */
+  const tagIdentity = (tag: TagRecord): string => `${tag.objectOid ?? ""}\u0000${tag.targetOid}`;
+
+  /** 批量执行中仓库版本变化时，每一块最多重新核对的次数（与后端 settle_read 一致）。 */
+  const BATCH_STALE_RETRIES = 6;
+
+  /**
+   * 一个动作的单块执行函数：generation 随每次写入前进，结果写回列表与远程状态。
+   * 自己的写入也会触发文件监听推进 generation，所以版本变化时重新读取标签，
+   * 核对这一块的标签仍是用户确认时的那个，再用新版本继续；真的变了只让这一块失败。
+   */
   function batchStep(action: TagBatchAction, path: string, targetRemote: string, deleteLocal: boolean): TagBatchStep {
     let generation = opened.generation;
     const current = () => !disposed && opened.summary.path === path;
     /** 「同时删除本地」只对开始时本地存在的标签生效。 */
-    const localAtStart = new Set(rawTags.map((tag) => tag.name));
-    return async (names, credential) => {
-      if (!current() || opened.generation > generation) {
-        throw { code: "stale", message: "仓库已变化，请重新核对标签。" };
-      }
+    const localAtStart = new Map(rawTags.map((tag) => [tag.name, tagIdentity(tag)]));
+    const step = async (names: string[], credential: HttpCredential | null) => {
       if (action === "verify") {
-        const report = await api.tagVerify(path, names, opened.generation, nextId());
+        const report = await api.tagVerify(path, names, generation, nextId());
         if (current()) storeVerification(report.results);
         return names.map((tagName) => {
           const result = report.results.find((item) => item.name === tagName);
@@ -1240,6 +1247,41 @@
         const nextMap = new Map(remoteTags);
         nextMap.delete(tagName);
         remoteTags = nextMap;
+      }
+    };
+    /** 重新读取标签并跟上最新 generation；本身遇到 stale 时抛回，由调用方计入重试。 */
+    const resync = async () => {
+      generation = Math.max(generation, opened.generation);
+      const state = await api.tagState(path, generation, nextId());
+      generation = state.generation;
+      if (current()) applyRead(state);
+    };
+    /** 拉取不覆盖本地标签，验证只读，只删远程不动本地，都不依赖确认时的本地目标。 */
+    const guardsLocal = action === "push" || action === "deleteLocal" || (action === "deleteRemote" && deleteLocal);
+    return async (names, credential) => {
+      let attempted = false;
+      for (let retries = 0; ; retries += 1) {
+        if (!current()) throw { code: "stale", message: "仓库已切换，未处理。" };
+        try {
+          if (retries > 0 || opened.generation > generation) await resync();
+          if (!current()) continue;
+          if (guardsLocal) {
+            // 上一项返回的列表也可能已带有外部改动，所以每次执行前都核对，不只在版本变化时。
+            const live = new Map(rawTags.map((tag) => [tag.name, tagIdentity(tag)]));
+            // 上次尝试其实已删掉本地标签，只是回读时版本又变了：不再重复执行。
+            if (action === "deleteLocal" && attempted && names.every((tagName) => !live.has(tagName))) return;
+            if (names.some((tagName) => live.get(tagName) !== localAtStart.get(tagName))) {
+              throw { code: "tag_changed", message: "标签在确认后已被修改或删除，未处理，请重新核对。" };
+            }
+          }
+          attempted = true;
+          return await step(names, credential);
+        } catch (error) {
+          const failure = normalizeError(error);
+          if (failure.code !== "stale") throw error;
+          if (retries >= BATCH_STALE_RETRIES) throw { ...failure, message: "仓库状态持续变化，未能完成，请稍后重试。" };
+          generation = Math.max(generation, failure.generation ?? generation);
+        }
       }
     };
   }

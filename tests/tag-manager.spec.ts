@@ -2071,6 +2071,65 @@ describe("标签补强（R1–R7）", () => {
       expect(document.querySelector("[data-tag-batch-report]")?.textContent).toContain("成功 3，失败 0");
     });
 
+    it("批量删除中文件监听推进仓库版本：重新核对后继续；目标已变的标签不删，只让它失败", async () => {
+      // 模拟真实后端：每次写入后监听再推进一次版本，拿旧版本的请求一律 stale 且不执行。
+      let generation = 3;
+      let live = [v3, v2, v1];
+      const guard = (given: number) => {
+        if (given !== generation) throw { code: "stale", message: "仓库状态已变化，请查看刷新后的结果。", generation };
+      };
+      tagState.mockImplementation(async (_path: string, given: number) => {
+        guard(given);
+        return stateOf(live, generation);
+      });
+      const deleted: string[] = [];
+      deleteTag.mockImplementation(async (_path: string, name: string, _confirm: boolean, given: number) => {
+        guard(given);
+        deleted.push(name);
+        live = live.filter((tag) => tag.name !== name);
+        generation += 1;
+        const state = stateOf(live, generation);
+        generation += 1;
+        // 第一次删除后，v2.0.0 被外部移动到别的提交。
+        if (name === "v3.0.0") live = live.map((tag) => (tag.name === "v2.0.0" ? { ...tag, targetOid: "f".repeat(40) } : tag));
+        return state;
+      });
+      mountPane();
+      await listReady();
+      await fireEvent.keyDown(rowOf("v3.0.0"), { key: "a", ctrlKey: true });
+      await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-tag-batch="deleteLocal"]')!);
+      await fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "删除本地标签（3 个）" }));
+
+      await waitFor(() => expect(document.querySelector("[data-tag-batch-report]")?.textContent).toContain("成功 2，失败 1"));
+      expect(deleted).toEqual(["v3.0.0", "v1.0.0"]);
+      expect(document.querySelector('[data-tag-batch-result="v2.0.0"]')?.textContent).toContain("标签在确认后已被修改或删除");
+    });
+
+    it("批量删除中宿主先收到版本变化时同样继续；版本一直变化则有限次重试后停止", async () => {
+      const mounted: { current?: ReturnType<typeof mountPane> } = {};
+      let live = [v3, v2, v1];
+      tagState.mockImplementation(async (_path: string, given: number) => stateOf(live, given));
+      deleteTag.mockImplementation(async (_path: string, name: string) => {
+        if (name === "v1.0.0") throw { code: "stale", message: "仓库状态已变化", generation: 6 };
+        live = live.filter((tag) => tag.name !== name);
+        if (name === "v2.0.0") return stateOf(live, 6);
+        // 监听事件先于本次删除的结果到达宿主。
+        const { props, view } = mounted.current!;
+        await view.rerender({ ...props, opened: { ...opened, generation: 5 } });
+        return stateOf(live, 4);
+      });
+      mounted.current = mountPane();
+      await listReady();
+      await fireEvent.keyDown(rowOf("v3.0.0"), { key: "a", ctrlKey: true });
+      await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-tag-batch="deleteLocal"]')!);
+      await fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "删除本地标签（3 个）" }));
+
+      await waitFor(() => expect(document.querySelector("[data-tag-batch-report]")?.textContent).toContain("成功 2，失败 1"));
+      expect(deleteTag.mock.calls[1].slice(1, 4)).toEqual(["v2.0.0", true, 5]);
+      expect(document.querySelector('[data-tag-batch-result="v1.0.0"]')?.textContent).toContain("仓库状态持续变化");
+      expect(deleteTag).toHaveBeenCalledTimes(2 + 7);
+    });
+
     it("结果列表单项重试遇到认证：登录后的重试同样占写锁，写锁被占时不执行", async () => {
       tagRemoteState.mockResolvedValue([{ name: "v3.0.0", oid: "c".repeat(40) }]);
       deleteRemoteTag
@@ -2132,7 +2191,7 @@ describe("标签补强（R1–R7）", () => {
         { name: "v3.0.0", oid: "c".repeat(40) },
         { name: "v1.0.0", oid: "a".repeat(40) },
       ]);
-      deleteRemoteTag.mockResolvedValue(stateOf([v2], 4));
+      deleteRemoteTag.mockResolvedValueOnce(stateOf([v2, v1], 4)).mockResolvedValueOnce(stateOf([v2], 5));
       mountPane();
       await listReady();
       await waitFor(() => expect(filterButton("unpushed").disabled).toBe(false));

@@ -39,7 +39,8 @@ import {
   type CommentScope,
   type ReviewCommentAnchor,
 } from "./review-comments.svelte";
-import type { ReviewHandoffState, ReviewReturnState, ReviewWorktreeState } from "./review-completion";
+import { tick } from "svelte";
+import { failureReason, type ReviewHandoffState, type ReviewReturnState, type ReviewWorktreeState } from "./review-completion";
 import {
   applyReviewReverificationIn,
   forgetReviewScopeIn,
@@ -56,6 +57,21 @@ import { forgetWorkbenchState } from "./review-workbench.svelte";
 import { hueOf } from "./ui";
 import { checkoutKey, projectInitial, type Projects } from "./workspaces";
 import type { FileChange, OpenedRepository } from "./types";
+
+/**
+ * 这次失败或未知结果的具体原因是否已经写在眼前的完成栏上。按实际画面判断：审查视图没打开、来源已切换、
+ * 范围已前进、被弹窗或追溯窗口盖住、或常驻的是另一条状态时都返回 false，由调用方弹出提示。
+ */
+async function shownOnBar(id: "handoff" | "return", tone: "error" | "warn", text: string): Promise<boolean> {
+  if (typeof document === "undefined") return false;
+  await tick();
+  const item = document.querySelector<HTMLElement>(
+    `.workbench-view[data-active="true"] .review-completion-status [data-status="${id}"][data-tone="${tone}"]`,
+  );
+  if (!item || !item.textContent?.includes(text)) return false;
+  if (document.querySelector("[data-modal-backdrop], .modal-backdrop, .blame-layer")) return false;
+  return item.checkVisibility?.({ visibilityProperty: true }) ?? true;
+}
 
 /**
  * 为本地独立 worktree 审阅（SSH 远端仓库或 unborn 仓库）生成单文件快照 token：
@@ -450,6 +466,7 @@ export class ReviewActions {
     this.clearFeedbackNotice(reviewId);
     this.handoffs = { ...this.handoffs, [reviewId]: { state: "preparing" } };
     this.handoffKeys = { ...this.handoffKeys, [reviewId]: commentScopeKey(sentScope) };
+    let failed: { error: unknown; message: string } | null = null;
     try {
       const prepared = await api.prepareReviewFeedback({
         reviewId: source.reviewId,
@@ -470,13 +487,15 @@ export class ReviewActions {
       host.notice(text);
     } catch (error) {
       // 失败不打开 cliora：意见、原任务与所有草稿都保留，用户可以重新准备。
-      this.setFeedbackNotice(sentScope, "这批意见没有准备好，Cliora 没有被唤起。意见仍保留，可以再试一次。");
-      this.handoffs = { ...this.handoffs, [reviewId]: { state: "failed", message: normalizeError(error).message } };
+      // 具体原因由完成栏常驻；完成栏不在眼前时才弹出提示。
+      const { message } = normalizeError(error);
+      this.handoffs = { ...this.handoffs, [reviewId]: { state: "failed", message } };
       this.noteSourceIssue(reviewId, error);
-      host.showError(error);
+      failed = { error, message };
     } finally {
       this.feedbackPreparing = false;
     }
+    if (failed && !(await shownOnBar("handoff", "error", failureReason(failed.message)))) host.showError(failed.error);
   }
 
   /** 从原生重新读取本进程的来源快照；失败时保留现有来源，不凭空制造结果。 */
@@ -504,6 +523,8 @@ export class ReviewActions {
     const previous = this.returnOf(reviewId);
     this.returns = { ...this.returns, [reviewId]: { state: "returning" } };
     let settled = false;
+    let failed: { error: unknown; message: string } | null = null;
+    let unknown: { text: string; revision: number } | null = null;
     try {
       // 返回来源前未保存的草稿必须有结论：保存只写工作区，不会变成提交或合入结果。
       if (!(await host.confirmEditorLeave("返回 cliora"))) return;
@@ -531,18 +552,25 @@ export class ReviewActions {
           const worktree: ReviewWorktreeState =
             sent.worktreeState === "dirty" ? { state: "dirty", count: sent.uncommitted ?? null } : { state: sent.worktreeState };
           this.returnedWorktree = { ...this.returnedWorktree, [reviewId]: worktree };
+        } else {
+          // 这次没有后端结果：不留上一次返回的状态冒充这一次。
+          const { [reviewId]: _previous, ...rest } = this.returnedWorktree;
+          this.returnedWorktree = rest;
         }
         settled = true;
         // 普通保存不制造提交或合入结果；工作区还有未提交修改时如实说出来，不再说「只做了浏览」。
-        host.notice(clioraReturnNotice(outcome, sent, localUncommitted));
+        const text = clioraReturnNotice(outcome, sent, localUncommitted);
+        if (sent?.worktreeState === "unknown" || (!sent?.worktreeState && localUncommitted === null)) unknown = { text, revision };
+        else host.notice(text);
       } catch (error) {
         if (normalizeError(error).code === "source_result_changed") {
           await this.refreshClioraSources();
         }
-        this.returns = { ...this.returns, [reviewId]: { state: "failed", message: normalizeError(error).message } };
+        const { message } = normalizeError(error);
+        this.returns = { ...this.returns, [reviewId]: { state: "failed", message } };
         this.noteSourceIssue(reviewId, error);
         settled = true;
-        host.showError(error);
+        failed = { error, message };
       }
     } finally {
       this.returning = false;
@@ -551,6 +579,9 @@ export class ReviewActions {
         this.returns = { ...this.returns, [reviewId]: previous };
       }
     }
+    // 返回成功但工作区未知：完成栏常驻原因与下一步，不再弹出成功样式的提示；不在眼前时用警告样式弹出。
+    if (unknown && !(await shownOnBar("return", "warn", `第 ${unknown.revision} 次`))) host.notice(unknown.text, "warn");
+    if (failed && !(await shownOnBar("return", "error", failureReason(failed.message)))) host.showError(failed.error);
   }
 
   async chooseClioraReview(reviewId: string): Promise<void> {

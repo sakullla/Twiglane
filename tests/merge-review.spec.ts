@@ -136,15 +136,16 @@ describe("合并审阅", () => {
     });
   }
 
-  it("默认先看文件的最终结果：文件页排在最前并选中第一个文件", async () => {
+  it("默认先看文件的最终结果：预计冲突的文件排在最前并被选中", async () => {
     renderReview();
     const tabs = screen.getAllByRole("tab").map((tab) => tab.textContent?.replace(/\d+/g, "").trim());
     expect(tabs.slice(0, 2)).toEqual(["文件", "提交"]);
     expect(screen.getByRole("tab", { name: /文件/ }).getAttribute("aria-selected")).toBe("true");
     const files = screen.getByRole("listbox", { name: "将带入的文件" });
     expect(within(files).getAllByRole("option")[0].getAttribute("aria-selected")).toBe("true");
+    expect(within(files).getAllByRole("option").map((row) => row.dataset.entry)).toEqual(["f:src/app.ts", "f:src/login.ts"]);
     // 文件的最终结果：共同祖先 → 来源顶端，不是逐个提交。
-    await waitFor(() => expect(compareFileDiff).toHaveBeenCalledWith("/repo", "1".repeat(40), "2".repeat(40), "src/login.ts", 4, 1));
+    await waitFor(() => expect(compareFileDiff).toHaveBeenCalledWith("/repo", "1".repeat(40), "2".repeat(40), "src/app.ts", 4, 1));
     expect(commitDetail).not.toHaveBeenCalled();
   });
 
@@ -165,20 +166,33 @@ describe("合并审阅", () => {
     expect(within(list).getAllByRole("option")[0].getAttribute("aria-selected")).toBe("true");
   });
 
-  it("文件与冲突页：点开文件看共同祖先到来源顶端的差异，冲突文件带说明", async () => {
+  it("没有单独的冲突页：冲突文件带文字标识和说明，点开看共同祖先到来源顶端的差异", async () => {
     renderReview();
     await fireEvent.click(screen.getByRole("tab", { name: /文件/ }));
     const files = screen.getByRole("listbox", { name: "将带入的文件" });
-    expect(within(files).getByText("可能冲突")).toBeTruthy();
-    await waitFor(() => expect(compareFileDiff).toHaveBeenCalledWith("/repo", "1".repeat(40), "2".repeat(40), "src/login.ts", 4, 1));
-
-    await fireEvent.click(screen.getByRole("tab", { name: /冲突/ }));
-    const conflicts = screen.getByRole("listbox", { name: "预计冲突的文件" });
-    expect(within(conflicts).getAllByRole("option")).toHaveLength(1);
+    expect(screen.queryByRole("tab", { name: /冲突/ })).toBeNull();
+    expect(within(files).getAllByText("可能冲突")).toHaveLength(1);
+    await fireEvent.click(within(files).getByText("login.ts"));
+    await waitFor(() => expect(compareFileDiff).toHaveBeenLastCalledWith("/repo", "1".repeat(40), "2".repeat(40), "src/login.ts", 4, 1));
+    await fireEvent.click(await screen.findByRole("button", { name: "上一个文件" }));
     await waitFor(() => expect(compareFileDiff).toHaveBeenLastCalledWith("/repo", "1".repeat(40), "2".repeat(40), "src/app.ts", 4, 1));
     expect(document.querySelector(".merge-detail-note")?.textContent).toContain("main 也改了这个文件");
     expect(document.querySelector(".merge-detail-scope")?.textContent).toContain("共同祖先 1111111 → feature");
-    expect(document.querySelector(".merge-detail-lines")?.textContent).toContain("+1");
+    // 文件名与行数由差异工具栏给出，说明区不再重复。
+    expect(document.querySelector(".merge-detail-lines, .merge-detail-title")).toBeNull();
+  });
+
+  it("预计冲突的文件不在已列出的文件里时也补进列表；筛选藏起冲突文件时直接提示", async () => {
+    renderReview({ conflictPaths: ["src/app.ts", "lib/unlisted.ts"], filesTotal: 9 });
+    const files = screen.getByRole("listbox", { name: "将带入的文件" });
+    expect(within(files).getAllByRole("option").slice(0, 2).map((row) => row.dataset.entry)).toEqual(["f:src/app.ts", "f:lib/unlisted.ts"]);
+    expect(within(files).getByText("还有 6 个文件没有列出")).toBeTruthy();
+    expect(screen.queryByText("筛选隐藏了可能冲突的文件")).toBeNull();
+    const input = screen.getByRole("textbox", { name: "筛选文件" });
+    await fireEvent.input(input, { target: { value: "login" } });
+    expect(screen.getByText("筛选隐藏了可能冲突的文件")).toBeTruthy();
+    await fireEvent.input(input, { target: { value: "" } });
+    expect(screen.queryByText("筛选隐藏了可能冲突的文件")).toBeNull();
   });
 
   it("筛选只留匹配的条目；没有共同祖先时不发差异读取并说明原因", async () => {
@@ -457,12 +471,12 @@ describe("合并准备", () => {
     expect(rebase.hasAttribute("disabled")).toBe(false);
   });
 
-  it("预计冲突时直接列出冲突文件和逐处处理说明；明细直接铺在下方，带冲突页", () => {
+  it("预计冲突时给一句结论和逐处处理说明；冲突文件在下方列表里置前", () => {
     renderSetup();
     expect(screen.getByText("预计 1 个文件有冲突")).toBeTruthy();
-    expect(screen.getByRole("list", { name: "预计冲突的文件" }).textContent).toContain("app.ts");
-    expect(document.querySelector(".merge-next")?.textContent).toContain("逐处解决 1 个文件");
-    expect(screen.getByRole("tab", { name: /冲突/ })).toBeTruthy();
+    expect(document.querySelector(".merge-next")?.textContent).toContain("逐处解决冲突");
+    expect(within(screen.getByRole("listbox", { name: "将带入的文件" })).getAllByRole("option")[0].textContent).toContain("可能冲突");
+    expect(document.querySelector(".ms-stats, .ms-conflicts")).toBeNull();
   });
 
   it("没有要带入的提交时不放明细，只给一句说明", () => {
@@ -471,12 +485,17 @@ describe("合并准备", () => {
     expect(screen.getByText("没有要带入的改动")).toBeTruthy();
   });
 
-  it("数字一眼可读：带入提交、文件和可能冲突", () => {
-    renderSetup();
-    const stats = screen.getByLabelText("将带入 120 个提交、2 个文件");
-    expect(stats.textContent).toContain("120");
-    expect(stats.textContent).toContain("个提交带入");
-    expect(stats.textContent).toContain("个可能冲突");
+  it("预计冲突数只在结论里出现一次；分叉仍有说明，无法预测时不显示为没有冲突", async () => {
+    const view = renderSetup({
+      preview: preview({ conflictPaths: ["src/app.ts", "src/extra.ts"], note: "将把 feature 合并到 main。" }),
+    });
+    const text = view.container.textContent ?? "";
+    expect(text.match(/2 个文件/g)).toHaveLength(1);
+    expect(document.querySelector("[data-merge-diverged]")?.textContent).toContain("main 另有 1 个独有提交，两边已分叉");
+    cleanup();
+    renderSetup({ preview: preview({ conflictCheck: "unknown", conflictPaths: [] }) });
+    expect(screen.getByText("可以合并（无法提前预测冲突）").closest(".merge-verdict")?.classList.contains("warn")).toBe(true);
+    expect(document.querySelector(".merge-next")?.textContent).toContain("无法提前预测冲突");
   });
 
   it("预检失败只给重试和检查说明，不展示合并方式", () => {
@@ -784,7 +803,7 @@ describe("R19 矮窗口合并配置区折叠为摘要条", () => {
       expect(node).toBeTruthy();
       return node!;
     });
-    await waitFor(() => expect(summary.textContent).toContain("可以开始 · 带入 120 个提交"));
+    await waitFor(() => expect(summary.textContent).toContain("可以开始，没有冲突"));
     expect(summary.textContent).toContain("feature");
     expect(summary.textContent).toContain("main");
     expect(summary.textContent).toContain("创建合并提交");
@@ -803,5 +822,40 @@ describe("R19 矮窗口合并配置区折叠为摘要条", () => {
     for (const listener of listeners) listener();
     await waitFor(() => expect(container.querySelector("[data-merge-setup-summary]")).toBeNull());
     expect(host.hasAttribute("data-setup-collapsed")).toBe(false);
+  });
+
+  it("摘要含预计冲突的文件数与分叉；展开后结论只在配置区出现", async () => {
+    mergePreview.mockResolvedValue(preview({ conflictPaths: ["src/app.ts", "src/login.ts"] }));
+    const { container } = renderPanel();
+    await waitFor(() => expect(container.querySelector("[data-merge-setup-summary]")?.textContent).toContain("预计 2 个文件有冲突"));
+    const summary = container.querySelector<HTMLElement>("[data-merge-setup-summary]")!;
+    expect(summary.textContent).toContain("main 另有 1 个独有提交");
+    await fireEvent.click(within(summary).getByRole("button", { name: /修改配置/ }));
+    expect(summary.textContent).not.toContain("有冲突");
+  });
+
+  it("收起时仍说明无法预测冲突、切换分支、不自动提交与改写历史", async () => {
+    mergePreview.mockResolvedValue(preview({ conflictCheck: "unknown", conflictPaths: [] }));
+    const { container } = renderPanel();
+    const summary = () => container.querySelector<HTMLElement>("[data-merge-setup-summary]")!;
+    await waitFor(() => expect(summary().textContent).toContain("无法提前预测冲突"));
+    for (const [mode, text] of [["squash", "不会自动创建提交"], ["rebase", "将改写当前分支"]] as const) {
+      await fireEvent.click(container.querySelector<HTMLElement>(`[data-merge-mode="${mode}"]`)!);
+      expect(summary().textContent).toContain(text);
+    }
+  });
+
+  it("检查失败或不能开始时不收起：原因与恢复操作直接可见", async () => {
+    mergePreview.mockRejectedValue({ code: "git_failed", message: "读取失败" });
+    const { container } = renderPanel();
+    await waitFor(() => expect(screen.getByText("没有完成检查")).toBeTruthy());
+    expect(container.querySelector("[data-setup-collapsed]")).toBeNull();
+    expect(container.querySelector("[data-merge-setup-summary]")).toBeNull();
+    mergePreview.mockResolvedValue(preview({ canStart: false, blocker: "dirty", localPaths: ["a.ts"], note: "工作区有未提交改动。" }));
+    await fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(screen.getByText("先处理本地改动")).toBeTruthy());
+    expect(container.querySelector("[data-setup-collapsed]")).toBeNull();
+    expect(screen.getByRole("button", { name: "临时保存" })).toBeTruthy();
+    expect(container.querySelectorAll(".btn-primary")).toHaveLength(1);
   });
 });

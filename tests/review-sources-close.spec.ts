@@ -504,4 +504,55 @@ describe("关闭保护（R7）", () => {
     const dialog = await screen.findByRole("dialog", { name: "关闭审查来源" });
     expect(dialog.textContent).toContain("1 条未送回的意见");
   });
+
+  it("送审或返回失败：完成栏可见时原因只在完成栏出现一处，不再弹出", async () => {
+    await coldStart();
+    await composeComment("这条意见要留着");
+    mocks.api.prepareReviewFeedback.mockRejectedValueOnce({ code: "feedback_write_failed", message: "交接目录不可写。" });
+    await fireEvent.click(await waitFor(() => completionAction("feedback") ?? Promise.reject(new Error("没有送回动作"))));
+    const status = (id: string) => workbench()?.querySelector(`.review-completion-status [data-status="${id}"][data-tone="error"]`)?.textContent ?? "";
+    await waitFor(() => expect(status("handoff")).toContain("交接目录不可写"));
+    expect(status("handoff")).toContain("可以重试送回");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(document.body.textContent?.match(/交接目录不可写/g)).toHaveLength(1);
+    expect(document.querySelector(".toast")).toBeNull();
+    expect(workbench()?.querySelector('.review-notice-slot [data-notice="stale"]')).toBeNull();
+    // 常驻的是送审失败：紧接着返回也失败时，它的原因不在眼前，仍要弹出。
+    mocks.api.clioraReviewReturn.mockRejectedValueOnce({ code: "return_failed", message: "Cliora 没有响应。" });
+    await fireEvent.click(completionAction("return")!);
+    await waitFor(() => expect(document.querySelector(".toast")?.textContent).toContain("Cliora 没有响应"));
+  });
+
+  it("送审失败时已离开审查视图：完成栏不在眼前，仍弹出原因", async () => {
+    await coldStart();
+    await composeComment("离开后也要知道失败");
+    let fail: (error: unknown) => void = () => {};
+    mocks.api.prepareReviewFeedback.mockReturnValueOnce(new Promise((_resolve, reject) => (fail = reject)));
+    await fireEvent.click(await waitFor(() => completionAction("feedback") ?? Promise.reject(new Error("没有送回动作"))));
+    await waitFor(() => expect(mocks.api.prepareReviewFeedback).toHaveBeenCalledTimes(1));
+    await switchView("changes");
+    fail({ code: "feedback_write_failed", message: "交接目录不可写。" });
+    await waitFor(() => expect(document.querySelector(".toast")?.textContent).toContain("交接目录不可写"));
+  });
+
+  it("返回成功但工作区未知：完成栏写明原因与下一步，不弹成功提示；完成栏不在眼前时用警告提示", async () => {
+    await coldStart();
+    await switchView("review");
+    mocks.api.clioraReviewReturn.mockResolvedValue({ worktreeState: "unknown", uncommitted: null });
+    await fireEvent.click(await waitFor(() => completionAction("return") ?? Promise.reject(new Error("没有返回动作"))));
+    const item = () => workbench()?.querySelector<HTMLElement>('.review-completion-status [data-status="return"]');
+    await waitFor(() => expect(item()?.dataset.tone).toBe("warn"));
+    expect(item()?.textContent).toContain("没有读到工作区状态");
+    expect(item()?.textContent).toContain("请在 Cliora 复核");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(document.querySelector(".toast")).toBeNull();
+
+    let finish: (value: unknown) => void = () => {};
+    mocks.api.clioraReviewReturn.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    await fireEvent.click(completionAction("return")!);
+    await waitFor(() => expect(mocks.api.clioraReviewReturn).toHaveBeenCalledTimes(2));
+    await switchView("changes");
+    finish({ worktreeState: "unknown", uncommitted: null });
+    await waitFor(() => expect(document.querySelector(".toast.warn")?.textContent).toContain("没有读到工作区状态"));
+  });
 });

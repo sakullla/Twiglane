@@ -294,7 +294,9 @@ describe("逐处处理冲突", () => {
     expect(within(target).queryByRole("progressbar"), "还没有进度时不留空槽").toBeNull();
 
     await fireEvent.click(within(head(0)).getByRole("button", { name: "采用当前" }));
-    expect(within(target).getByRole("progressbar", { name: "本文件冲突处理进度" })).toBeTruthy();
+    // 剩余处数在标记按钮上，不再另画一条文件进度。
+    expect(mark.textContent).toContain("还有 1 处未处理");
+    expect(within(target).queryByRole("progressbar")).toBeNull();
     await fireEvent.click(within(head(1)).getByRole("button", { name: "采用当前" }));
     await fireEvent.click(mark);
     expect(onResolve).toHaveBeenCalledTimes(1);

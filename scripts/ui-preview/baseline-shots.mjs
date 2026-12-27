@@ -658,6 +658,7 @@ async function capturePages(cdp, sessionId, theme, target, shot, manifest) {
     pointer: (selector) => pointerClick(cdp, sessionId, selector),
     rightClick: (selector) => pointerClick(cdp, sessionId, selector, "right"),
     command: (text, selector) => openCommand(cdp, sessionId, text, selector),
+    comment: (body) => writeInlineComment(cdp, sessionId, body, true),
     menuItem: async (text) => {
       const found = await run(`(() => { const item = [...document.querySelectorAll('.context-item')].find((el) => el.textContent.includes(${JSON.stringify(text)})); item?.setAttribute('data-shot-item', ''); return !!item; })()`);
       if (!found) throw new Error("菜单里没有：" + text);

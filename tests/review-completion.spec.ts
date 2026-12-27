@@ -8,6 +8,7 @@ import {
   COMPLETION_CONFIRM_NOTE,
   COMPLETION_VERIFY_NOTE,
   completionTexts,
+  hiddenAlerts,
   primaryStatus,
   reviewCompletion,
   type ReviewCompletionInput,
@@ -106,8 +107,9 @@ describe("reviewCompletion 交接状态", () => {
   it("准备失败：保留意见，主动作改为重试，色调为错误", () => {
     const model = reviewCompletion(input({ commentCount: 2, handoff: { state: "failed", message: "来源已失效" } }));
     expect(model.primary).toMatchObject({ id: "feedback", label: "重试送回 2 条意见", disabled: false });
-    expect(labels(model).join("\n")).toContain("意见仍保留");
-    expect(model.detailItems).toContain("准备失败：来源已失效");
+    // 具体原因与下一步在常驻那一句里，详情不再重复。
+    expect(primaryStatus(model)?.label).toBe("意见没有准备好：来源已失效。Cliora 没有被唤起，意见仍保留，可以重试送回");
+    expect(model.detailItems.join("\n")).not.toContain("来源已失效");
     expect(model.tone).toBe("error");
   });
 });
@@ -126,11 +128,36 @@ describe("reviewCompletion 返回状态", () => {
     expect(model.tone).toBe("success");
   });
 
+  it("返回成功但工作区状态未知：常驻一句写明原因与下一步，不是单纯成功", () => {
+    for (const [overrides, reason] of [
+      [{ returnedWorktree: { state: "unknown" } }, "没有读到工作区状态"],
+      [{ worktree: { state: "unknown" } }, "没有读到工作区状态"],
+      [{ source: "remote", worktree: { state: "unknown" } }, "没有读到远端工作区状态"],
+    ] as [Partial<ReviewCompletionInput>, string][]) {
+      const model = reviewCompletion(input({ returnState: { state: "returned", revision: 1 }, ...overrides }));
+      expect(model.tone).toBe("warn");
+      expect(primaryStatus(model)).toMatchObject({ id: "return", tone: "warn" });
+      expect(primaryStatus(model)?.label).toContain(reason);
+      expect(primaryStatus(model)?.label).toContain("请在 Cliora 复核");
+      expectNoForbidden(model);
+    }
+    // 返回时已读到状态，之后工作区未知：返回本身仍是成功，工作区另列提醒。
+    const later = reviewCompletion(input({ returnState: { state: "returned", revision: 1 }, returnedWorktree: { state: "clean" }, worktree: { state: "unknown" } }));
+    expect(primaryStatus(later)).toMatchObject({ id: "return", tone: "success" });
+    expect(hiddenAlerts(later)).toBe(1);
+  });
+
+  it("未知结果不被草稿或失效意见盖住，其余提醒给出条数", () => {
+    const model = reviewCompletion(input({ draftCount: 1, staleCount: 2, returnState: { state: "returned", revision: 1 }, returnedWorktree: { state: "unknown" } }));
+    expect(primaryStatus(model)?.id).toBe("return");
+    expect(hiddenAlerts(model)).toBe(2);
+    expect(hiddenAlerts(reviewCompletion(input()))).toBe(0);
+  });
+
   it("返回失败：主动作改为重试返回，保留意见与草稿", () => {
     const model = reviewCompletion(input({ returnState: { state: "failed", message: "Cliora 不可用" } }));
     expect(model.primary).toMatchObject({ id: "return", label: "重试返回 Cliora", disabled: false });
-    expect(labels(model).join("\n")).toContain("意见与草稿仍保留");
-    expect(model.detailItems).toContain("返回失败：Cliora 不可用");
+    expect(primaryStatus(model)?.label).toBe("没有返回 Cliora：Cliora 不可用。意见与草稿仍保留，可以重试返回");
     expect(model.tone).toBe("error");
   });
 });

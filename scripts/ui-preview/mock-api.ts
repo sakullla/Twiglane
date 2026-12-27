@@ -2384,13 +2384,15 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
   mergePreview: (_repo: string, source: string, target: string | null) => {
     const calls = window as unknown as { __mergePreviews?: number };
     calls.__mergePreviews = (calls.__mergePreviews ?? 0) + 1;
+    const check = new URLSearchParams(location.search).get("mergeCheck");
+    if (check === "fail") return Promise.reject({ code: "git_failed", message: "没有读到两个分支的共同祖先，仓库没有改动。" });
     const into = target ?? branch.name;
     const localPaths = files.filter((item) => !item.untracked && !item.unmerged).map((item) => item.path);
     const dirty = localPaths.length > 0 && new URLSearchParams(location.search).get("dirty") === "1";
     const tracking = source.startsWith("refs/remotes/") && into?.startsWith("refs/remotes/");
     const upToDate = tracking ? !into?.endsWith("/main") : source === "origin/feature/modern-ui";
     const fastForward = into === "main" && source === "feature/modern-ui";
-    const conflictPaths = source === "main" ? ["src/lib/merge.ts", "src/styles/theme.css"] : [];
+    const conflictPaths = source === "main" && check !== "unknown" ? ["src/lib/merge.ts", "src/styles/theme.css"] : [];
     const blocker = tracking ? "tracking_preview" : upToDate ? "up_to_date" : dirty ? "dirty" : null;
     const incoming = upToDate ? 0 : source === "main" ? 6 : 3;
     return ok({
@@ -2407,7 +2409,7 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
         { path: "src/lib/legacy.ts", originalPath: null, status: "deleted" },
       ],
       filesTotal: upToDate ? 0 : 5,
-      conflictCheck: upToDate || fastForward ? "clean" : conflictPaths.length ? "conflicts" : "clean",
+      conflictCheck: check === "unknown" ? "unknown" : upToDate || fastForward ? "clean" : conflictPaths.length ? "conflicts" : "clean",
       conflictPaths,
       blocker,
       baseOid: upToDate ? (tracking ? commits[1].oid : null) : commits[20].oid,

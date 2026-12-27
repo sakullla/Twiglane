@@ -11,13 +11,13 @@
   import { commitFileLabel, formatAuthoredAt, shortOid } from "../history";
   import { LatestReadQueue } from "../latest-read";
   import type { CommitDetail, CommitFileChange, DiffHunk, DiffResponse, HistoryCommit, MergePreview, OpenedRepository } from "../types";
-  import { hueOf, initialOf, relativeTime, splitPath, statusMark } from "../ui";
+  import { fileNavState, hueOf, initialOf, relativeTime, splitPath, statusMark } from "../ui";
   import CommitDiffList from "./CommitDiffList.svelte";
   import DiffView from "./DiffView.svelte";
   import Icon from "./Icon.svelte";
 
   /**
-   * 合并前的审阅区：左边是将带入的文件、提交和预计冲突，右边是所选项的明细。
+   * 合并前的审阅区：左边是将带入的文件（预计冲突的排最前）和提交，右边是所选项的明细。
    * 默认先看文件：每个文件从共同祖先到来源顶端的最终结果，合并真正关心的是这个；
    * 逐个提交的改动放在第二页，需要追溯来龙去脉时再看。
    * 全部只读：不切换分支，不碰工作区和暂存区。
@@ -39,7 +39,7 @@
   let { opened, preview, disabled, nextId, onGeneration, onFailure, onNotice, onCopyText, postMerge = false, resolvedPaths = [] }: Props = $props();
   const mergeNoticeFromContext = getContext<MergeNoticeGetter | undefined>(MERGE_NOTICE_CONTEXT);
 
-  type Tab = "commits" | "files" | "conflicts";
+  type Tab = "commits" | "files";
   type Entry =
     | { kind: "commit"; key: string; commit: HistoryCommit }
     | { kind: "file"; key: string; file: CommitFileChange; conflict: boolean; resolved: boolean };
@@ -53,17 +53,8 @@
   let conflictSet = $derived(new Set(preview.conflictPaths));
   let resolvedSet = $derived(new Set(resolvedPaths));
   let commitEntries = $derived<Entry[]>(preview.commits.map((commit) => ({ kind: "commit", key: `c:${commit.oid}`, commit })));
-  let fileEntries = $derived<Entry[]>(
-    preview.files.map((file) => ({
-      kind: "file",
-      key: `f:${file.path}`,
-      file,
-      conflict: conflictSet.has(file.path),
-      resolved: resolvedSet.has(file.path),
-    })),
-  );
   /** 预计冲突的路径可能不在已列出的文件里（文件列表有上限）：补成一条修改记录。 */
-  let conflictEntries = $derived<Entry[]>(
+  let conflictEntries = $derived.by<Entry[]>(() =>
     preview.conflictPaths.map((path) => ({
       kind: "file",
       key: `f:${path}`,
@@ -72,7 +63,17 @@
       resolved: resolvedSet.has(path),
     })),
   );
-  let tabEntries = $derived(tab === "commits" ? commitEntries : tab === "files" ? fileEntries : conflictEntries);
+  let fileEntries = $derived<Entry[]>([
+    ...conflictEntries,
+    ...preview.files.filter((file) => !conflictSet.has(file.path)).map((file) => ({
+      kind: "file" as const,
+      key: `f:${file.path}`,
+      file,
+      conflict: false,
+      resolved: resolvedSet.has(file.path),
+    })),
+  ]);
+  let tabEntries = $derived(tab === "commits" ? commitEntries : fileEntries);
   let entries = $derived.by(() => {
     const needle = filter.trim().toLowerCase();
     if (!needle) return tabEntries;
@@ -84,10 +85,15 @@
         : entry.file.path.toLowerCase().includes(needle),
     );
   });
+  /** 筛选藏起了预计冲突的文件：直接说明，不能让列表看起来没有冲突。 */
+  let conflictsFiltered = $derived(
+    tab === "files" && !postMerge && entries.filter((entry) => entry.kind === "file" && entry.conflict).length < preview.conflictPaths.length,
+  );
   let selectedIndex = $derived(entries.findIndex((entry) => entry.key === selectedKey));
   let selected = $derived(selectedIndex >= 0 ? entries[selectedIndex] : null);
   let hiddenCommits = $derived(Math.max(0, preview.incoming - preview.commits.length));
-  let hiddenFiles = $derived(Math.max(0, preview.filesTotal - preview.files.length));
+  let hiddenFiles = $derived(Math.max(0, preview.filesTotal - fileEntries.length));
+  let fileNav = $derived(fileNavState(entries, selectedIndex, (entry) => select(entries.indexOf(entry))));
   let canCompare = $derived(Boolean(preview.baseOid && preview.sourceOid));
 
   // 换了比较对象（来源、目标或预检结果）时回到提交页；当前页空了就换到有内容的一页。
@@ -99,12 +105,9 @@
       if (key === seenPreview) return;
       seenPreview = key;
       filter = "";
-      tab = preview.files.length > 0 || preview.commits.length === 0 ? "files" : "commits";
+      tab = fileEntries.length > 0 || preview.commits.length === 0 ? "files" : "commits";
       selectedKey = null;
     });
-  });
-  $effect(() => {
-    if (tab === "conflicts" && preview.conflictPaths.length === 0) tab = preview.files.length > 0 ? "files" : "commits";
   });
 
   // 选中项被筛掉或换页后落到第一项：右侧总有内容可看，不用再点一次。
@@ -331,17 +334,12 @@
 <section class="merge-review" aria-label="合并内容">
   <aside class="merge-review-side" aria-label="将带入的内容">
     <div class="merge-review-tabs" role="tablist" aria-label="合并内容">
-      <button type="button" role="tab" aria-selected={tab === "files"} disabled={preview.files.length === 0} title={preview.files.length === 0 ? "没有文件变化" : "每个文件合并后的最终结果"} onclick={() => setTab("files")}>
+      <button type="button" role="tab" aria-selected={tab === "files"} disabled={fileEntries.length === 0} title={fileEntries.length === 0 ? "没有文件变化" : "每个文件合并后的最终结果"} onclick={() => setTab("files")}>
         <Icon name="file" size={13} />文件<span class="count">{preview.filesTotal}</span>
       </button>
       <button type="button" role="tab" aria-selected={tab === "commits"} disabled={preview.commits.length === 0} title={preview.commits.length === 0 ? "没有需要带入的提交" : "逐个提交查看带入的改动"} onclick={() => setTab("commits")}>
         <Icon name="commit" size={13} />提交<span class="count">{preview.incoming}</span>
       </button>
-      {#if preview.conflictPaths.length > 0}
-        <button type="button" role="tab" aria-selected={tab === "conflicts"} onclick={() => setTab("conflicts")}>
-          <Icon name="alert" size={13} />冲突<span class="count warning">{preview.conflictPaths.length}</span>
-        </button>
-      {/if}
     </div>
     <div class="merge-review-filter">
       <div class="field sm">
@@ -360,11 +358,14 @@
         {/if}
       </div>
     </div>
+    {#if conflictsFiltered}
+      <p class="merge-review-hidden" role="status"><Icon name="alert" size={12} />筛选隐藏了可能冲突的文件</p>
+    {/if}
     <div
       class="merge-review-list"
       role="listbox"
       tabindex="0"
-      aria-label={tab === "commits" ? "将带入的提交" : tab === "files" ? "将带入的文件" : "预计冲突的文件"}
+      aria-label={tab === "commits" ? "将带入的提交" : "将带入的文件"}
       aria-activedescendant={selected ? `merge-entry-${selectedIndex}` : undefined}
       bind:this={listEl}
       onkeydown={onListKey}
@@ -410,15 +411,15 @@
             onclick={() => select(index, true)}
             onkeydown={() => {}}
           >
-            <span class={`st ${entry.conflict && tab === "conflicts" ? "st-con" : mark.tone}`}>{entry.conflict && tab === "conflicts" ? "!" : mark.letter}</span>
+            <span class={`st ${mark.tone}`} title={commitFileLabel(file.status)}>{mark.letter}</span>
             <span class="merge-entry-main">
               <span class="merge-entry-title">{parts.name}</span>
               {#if parts.dir}<span class="merge-entry-meta"><bdi class="truncate">{parts.dir}</bdi></span>{/if}
             </span>
             {#if entry.resolved}
               <span class="chip current">已解冲突</span>
-            {:else if entry.conflict && tab !== "conflicts"}
-              <span class="merge-hot">{postMerge ? "曾有冲突" : "可能冲突"}</span>
+            {:else if entry.conflict}
+              <span class="merge-hot"><Icon name="alert" size={11} />{postMerge ? "曾有冲突" : "可能冲突"}</span>
             {/if}
           </div>
         {/if}
@@ -431,7 +432,6 @@
         <p class="merge-review-more">还有 {hiddenFiles} 个文件没有列出</p>
       {/if}
     </div>
-    <p class="merge-review-keys" aria-hidden="true"><kbd>↑</kbd><kbd>↓</kbd> 逐条查看</p>
   </aside>
 
   <div class="merge-review-detail" aria-live="polite" aria-busy={detailLoading}>
@@ -493,40 +493,30 @@
       {@const file = selected.file}
       {@const parts = splitPath(file.path)}
       {@const mark = statusMark(commitFileLabel(file.status))}
-      {@const activeDiff = fileDiff && fileDiff.path === file.path ? fileDiff : null}
       <header class="merge-detail-head">
-        <div class="merge-detail-title">
-          <span class={`st ${mark.tone}`} title={commitFileLabel(file.status)}>{mark.letter}</span>
-          <h3 class="mono" title={file.path}>{parts.name}</h3>
-          {#if parts.dir}<span class="merge-detail-dir truncate" title={parts.dir}>{parts.dir}</span>{/if}
-          {#if activeDiff && !activeDiff.binary}
-            <span class="merge-detail-lines" aria-label={`新增 ${activeDiff.additions} 行，删除 ${activeDiff.deletions} 行`}>
-              {#if activeDiff.additions > 0}<span class="add">+{activeDiff.additions}</span>{/if}
-              {#if activeDiff.deletions > 0}<span class="del">-{activeDiff.deletions}</span>{/if}
-            </span>
-          {/if}
-          <span class="spacer"></span>
-          {#if preview.baseOid && preview.source}
-            <span class="merge-detail-scope" title={`展示从共同祖先 ${shortOid(preview.baseOid)} 到来源分支 ${preview.source} 的净改动`}>
-              共同祖先 <code>{shortOid(preview.baseOid)}</code> → <strong>{preview.source}</strong>
-            </span>
-          {/if}
-          <span class="merge-detail-step">{selectedIndex + 1} / {entries.length}</span>
-          <div class="merge-detail-nav" role="group" aria-label="切换文件">
-            <button type="button" class="icon-btn sm" aria-label="上一个文件" title="上一个（↑）" disabled={selectedIndex <= 0} onclick={() => select(selectedIndex - 1)}><Icon name="arrow-up" size={13} /></button>
-            <button type="button" class="icon-btn sm" aria-label="下一个文件" title="下一个（↓）" disabled={selectedIndex >= entries.length - 1} onclick={() => select(selectedIndex + 1)}><Icon name="arrow-down" size={13} /></button>
+        {#if !canCompare || detailError}
+          <!-- 差异工具栏已有文件名、行数与切换；读不出差异时才由这里说明是哪个文件。 -->
+          <div class="merge-detail-title">
+            <span class={`st ${mark.tone}`} title={commitFileLabel(file.status)}>{mark.letter}</span>
+            <h3 class="mono" title={file.path}>{parts.name}</h3>
+            {#if parts.dir}<span class="merge-detail-dir truncate" title={parts.dir}>{parts.dir}</span>{/if}
           </div>
-        </div>
+        {/if}
         <p class="merge-detail-note">
           {#if file.originalPath}<span class="mono">{file.originalPath} → {file.path}</span>　{/if}
           {#if selected.resolved}
-            <span class="chip current">已解决冲突</span> 本次合并中已处理 {preview.source} 与 {preview.target} 在此文件的冲突，下方为来源分支 {preview.source} 带入的改动。
+            本次合并中已处理 {preview.source} 与 {preview.target} 在此文件的冲突，下方为来源分支 {preview.source} 带入的改动。
           {:else if selected.conflict}
-            <span class="merge-hot">{postMerge ? "曾有冲突" : "可能冲突"}</span> {preview.target} 也改了这个文件，{postMerge ? "合并时已处理。" : "开始合并后逐处选择保留哪边。"}
+            {preview.target} 也改了这个文件，{postMerge ? "合并时已处理。" : "开始合并后逐处选择保留哪边。"}
           {:else if postMerge}
             已把 {preview.source} 自分叉以来对这个文件的全部改动合入 {preview.target}。
           {:else}
             {preview.source} 自分叉以来对这个文件的全部改动，合并后会进入 {preview.target}。
+          {/if}
+          {#if preview.baseOid && preview.source}
+            <span class="merge-detail-scope" title={`展示从共同祖先 ${shortOid(preview.baseOid)} 到来源分支 ${preview.source} 的净改动`}>
+              共同祖先 <code>{shortOid(preview.baseOid)}</code> → <strong>{preview.source}</strong>
+            </span>
           {/if}
         </p>
       </header>
@@ -542,6 +532,7 @@
           <DiffView
             {onGeneration}
             selection={{ path: file.path, side: "unstaged" }}
+            {fileNav}
             diff={fileDiff && fileDiff.path === file.path ? fileDiff : null}
             error={null}
             loading={detailLoading || loadingMore}
@@ -556,3 +547,9 @@
     {/if}
   </div>
 </section>
+
+<style>
+  .merge-review-hidden { display: flex; align-items: center; gap: var(--space-6); flex: none; margin: 0; padding: 0 var(--space-12) var(--space-8); color: var(--warning-text); font-size: var(--text-xs); }
+  .merge-hot { display: inline-flex; align-items: center; gap: var(--space-4); }
+  .merge-detail-scope { margin-left: auto; }
+</style>

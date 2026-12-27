@@ -142,10 +142,33 @@ export function pageViews(ctx) {
       await pointer('.review-completion [data-completion-action="return"]');
       await ready("!!document.querySelector('.review-completion-item[data-status=\"return\"]:not([data-tone=\"info\"])')", "返回结果");
     }),
+    page("review-failed", "cliora=1&feedback=fail", "送审失败", async () => {
+      await review();
+      await ctx.comment("交接失败时这条意见不能丢。");
+      await pointer('.review-completion [data-completion-action="feedback"]');
+      await ready("!!document.querySelector('.review-completion-item[data-status=\"handoff\"][data-tone=\"error\"]')", "送审失败");
+    }),
+    page("review-details", "cliora=1", "审查详情", async () => {
+      await review();
+      await pointer(".review-completion .review-details-btn");
+      await ready("!!document.querySelector('#review-head-details dl')", "审查详情");
+    }),
     page("merge", "conflict=none", "合并前检查", async () => {
       await enter();
       await command("分支合并", "#merge-modal-title");
       await ready("!!document.querySelector('.merge-check[aria-busy=false] .merge-verdict:not(.idle)')", "合并检查完成");
+    }),
+    ...[["merge-unknown", "mergeCheck=unknown", "合并前检查，无法预测冲突"], ["merge-failed", "mergeCheck=fail", "合并前检查失败"], ["merge-dirty", "dirty=1", "合并前有未提交改动"]].map(([name, params, state]) => page(name, "conflict=none&" + params, state, async () => {
+      await enter();
+      await command("分支合并", "#merge-modal-title");
+      await ready("!!document.querySelector('.merge-check[aria-busy=false] .merge-verdict:not(.idle)')", state);
+    })),
+    page("merge-conflict-focus", "merge=conflict", "解决合并冲突，收起文件列表", async () => {
+      await enter();
+      await pointer(".merge-banner button, .merge-banner");
+      await ready("!!document.querySelector('.cr-actions')", "逐处解决");
+      await pointer(".mp-toggle-files");
+      await ready("!!document.querySelector('.mp-toggle-files .count.danger')", "未解决冲突数");
     }),
     page("merge-conflict", "merge=conflict", "解决合并冲突", async () => {
       await enter();

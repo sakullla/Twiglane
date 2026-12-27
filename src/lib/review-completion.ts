@@ -93,6 +93,11 @@ export const COMPLETION_VERIFY_NOTE = "结果待 Cliora 复核";
 const DEFAULT_LOCK_REASON = "当前有操作正在进行，稍后再试。";
 const REMOTE_FEEDBACK_REASON = "远程审查来源暂不支持送回意见，可以直接返回 Cliora。";
 
+/** 失败原因并进一句话里：去掉句末标点，空原因给出可读的兜底。 */
+export function failureReason(message: string): string {
+  return message.trim().replace(/[。.；;\s]+$/u, "") || "没有给出原因";
+}
+
 function shortOid(oid: string): string {
   return oid.slice(0, 7);
 }
@@ -189,6 +194,9 @@ export function reviewCompletion(input: ReviewCompletionInput): ReviewCompletion
   const returning = input.returnState.state === "returning";
   const busy = preparing || returning;
   const remote = input.source === "remote";
+  /** 返回成功但带回的工作区状态未知：不是单纯的成功，常驻那一句要说明原因与下一步。 */
+  const returnedUnknown =
+    input.returnState.state === "returned" && (input.returnedWorktree ?? input.worktree).state === "unknown";
 
   const lockReason = input.writeLocked ? input.writeLockedReason || DEFAULT_LOCK_REASON : null;
   const busyReason = preparing ? "正在准备意见交接，请稍候。" : returning ? "正在返回 Cliora，请稍候。" : null;
@@ -249,7 +257,7 @@ export function reviewCompletion(input: ReviewCompletionInput): ReviewCompletion
       tone: "success",
     });
   } else if (input.handoff.state === "failed") {
-    statusItems.push({ id: "handoff", label: "意见没有准备好，Cliora 没有被唤起；意见仍保留", tone: "error" });
+    statusItems.push({ id: "handoff", label: `意见没有准备好：${failureReason(input.handoff.message)}。Cliora 没有被唤起，意见仍保留，可以重试送回`, tone: "error" });
   }
 
   statusItems.push(gitItem(input.gitResult));
@@ -257,19 +265,26 @@ export function reviewCompletion(input: ReviewCompletionInput): ReviewCompletion
 
   if (input.returnState.state === "returning") {
     statusItems.push({ id: "return", label: "正在返回 Cliora…", tone: "info" });
+  } else if (input.returnState.state === "returned" && returnedUnknown) {
+    const times = `已返回 Cliora（第 ${input.returnState.revision} 次）`;
+    statusItems.push({
+      id: "return",
+      label: remote
+        ? `${times}，但没有读到远端工作区状态。请在 Cliora 复核工作区`
+        : `${times}，但这次没有读到工作区状态${input.returnedWorktree?.state === "unknown" ? "，已按未知发送" : ""}。请在 Cliora 复核，或刷新仓库后再次返回`,
+      tone: "warn",
+    });
   } else if (input.returnState.state === "returned") {
     statusItems.push({ id: "return", label: `已返回 Cliora（第 ${input.returnState.revision} 次），${COMPLETION_VERIFY_NOTE}`, tone: "success" });
   } else if (input.returnState.state === "failed") {
-    statusItems.push({ id: "return", label: "没有返回 Cliora；意见与草稿仍保留，可以重试", tone: "error" });
+    statusItems.push({ id: "return", label: `没有返回 Cliora：${failureReason(input.returnState.message)}。意见与草稿仍保留，可以重试返回`, tone: "error" });
   }
 
   const detailItems: string[] = [COMPLETION_CONFIRM_NOTE, COMPLETION_VERIFY_NOTE];
   if (input.handoff.state === "prepared") detailItems.push(`交接批次 ${input.handoff.feedbackId.slice(0, 8)}，只在 Cliora 预览里确认后才会发送。`);
-  if (input.handoff.state === "failed" && input.handoff.message) detailItems.push(`准备失败：${input.handoff.message}`);
   if (input.earlierFeedbackId) {
     detailItems.push(`范围变化前准备的批次 ${input.earlierFeedbackId.slice(0, 8)} 不属于当前批次；是否发送以 Cliora 预览为准。`);
   }
-  if (input.returnState.state === "failed" && input.returnState.message) detailItems.push(`返回失败：${input.returnState.message}`);
   if (input.returnState.state === "returned" && input.returnedWorktree) {
     detailItems.push(`${returnedWorktreeText(input.returnedWorktree)}（以 Cliora 复核为准；上面显示的是当前工作区）。`);
   }
@@ -283,7 +298,7 @@ export function reviewCompletion(input: ReviewCompletionInput): ReviewCompletion
       ? "error"
       : busy
         ? "info"
-        : drafts > 0 || stale > 0
+        : drafts > 0 || stale > 0 || returnedUnknown
           ? "warn"
           : input.handoff.state === "prepared" || input.returnState.state === "returned"
             ? "success"
@@ -295,7 +310,7 @@ export function reviewCompletion(input: ReviewCompletionInput): ReviewCompletion
 /**
  * 完成栏只占一行：从模型的状态分项里挑一条最关键的作为常驻状态，其余全部进详情。
  *
- * 优先级（高 → 低）：交接/返回失败 > 进行中（准备交接、正在返回） > 草稿未保存 > 意见已失效
+ * 优先级（高 → 低）：交接/返回失败 > 进行中（准备交接、正在返回） > 已返回但工作区未知 > 草稿未保存 > 意见已失效
  * > 已准备交接 / 已返回 > 意见数 > Git 结果（有提交或合入时） > 工作区有改动或未知
  * > 「没有待送回的意见」 > 其他（工作区干净、本次没有提交）。
  * 只是挑选，不改任何一条的文案或色调：措辞约束仍由 reviewCompletion 保证。
@@ -307,6 +322,7 @@ export function primaryStatus(model: ReviewCompletionModel): ReviewCompletionSta
   const rank = (item: ReviewCompletionStatusItem): number => {
     if (isFlow(item) && item.tone === "error") return 0;
     if (isFlow(item) && item.tone === "info") return 1;
+    if (isFlow(item) && item.tone === "warn") return 1.5;
     if (item.id === "drafts") return 2;
     if (item.id === "stale") return 3;
     if (isFlow(item)) return 4;
@@ -320,6 +336,12 @@ export function primaryStatus(model: ReviewCompletionModel): ReviewCompletionSta
   let best = items[0];
   for (const item of items) if (rank(item) < rank(best)) best = item;
   return best;
+}
+
+/** 常驻那一句之外还有几条警告或失败：完成栏给出数量，它们不会无声地留在详情里。 */
+export function hiddenAlerts(model: ReviewCompletionModel): number {
+  const shown = primaryStatus(model);
+  return model.statusItems.filter((item) => item !== shown && (item.tone === "warn" || item.tone === "error")).length;
 }
 
 /** 完成栏全部可见文案（测试与审计用）。 */

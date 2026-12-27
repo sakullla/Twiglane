@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, tick, untrack, type Snippet } from "svelte";
+  import { onDestroy, setContext, tick, untrack, type Snippet } from "svelte";
   import * as apiModule from "../../api";
   import { isRemoteRepositoryKey } from "../../remote-worktree";
   import { codePrefs, setDiffLayout } from "../../code-prefs.svelte";
@@ -71,6 +71,7 @@
     type ReviewDiffMode,
     type ReviewScrollAnchor,
   } from "../../review-workbench.svelte";
+  import { REVIEW_SCOPE_DETAILS, type ReviewScopeDetails } from "./scope-details";
   import ReviewStatePanel, { type ReviewStateAction, type ReviewStateKind } from "./ReviewStatePanel.svelte";
 
   /**
@@ -909,6 +910,11 @@
 
   /** 抽屉里的编辑：编辑中的意见在草稿槽里，且没有对应的线程（不在差异里显示）。 */
   let drawerEditing = $derived(draftEditingId !== null && threadAnchor === null);
+  /** 意见入口只在有内容时出现；没有完成栏的本地审阅仍靠它导出 Markdown。 */
+  let commentsEntry = $derived(
+    comments.length > 0 || staleComments.length > 0 || commentsOpen || drawerEditing ||
+      Boolean(localSession && !completion && (onCopyMarkdown || onExportMarkdown)),
+  );
   let commentsToggle = $state<HTMLButtonElement | null>(null);
 
   /** 收起抽屉：抽屉里改过的意见先确认，取消则抽屉与修改都保留；没改过就直接收起编辑。 */
@@ -917,7 +923,9 @@
       commentsOpen = false;
       if (restoreFocus) {
         void tick().then(() => {
-          if (commentsToggle?.isConnected) commentsToggle.focus({ preventScroll: true });
+          // 意见删空后入口随之收起，焦点交给目录，不落回页面开头。
+          const target = commentsToggle?.isConnected ? commentsToggle : document.querySelector<HTMLElement>(".review-outline-list");
+          target?.focus({ preventScroll: true });
         });
       }
     };
@@ -1534,7 +1542,7 @@
     if (phase === "no-baseline") {
       const actions: ReviewStateAction[] = [];
       if (onShowHistory) actions.push({ id: "history", label: "查看普通历史", icon: "history", run: onShowHistory });
-      if (onReturnToCliora) actions.push({ id: "return", label: "返回 Cliora", icon: "arrow-left", primary: true, run: onReturnToCliora });
+      if (onReturnToCliora) actions.push({ id: "return", label: "返回 Cliora", icon: "arrow-left", primary: !completion, run: onReturnToCliora });
       return {
         kind: "no-baseline",
         title: "没有任务范围",
@@ -1625,6 +1633,8 @@
     }
   });
   let progressRatio = $derived(reviewTotal > 0 ? Math.min(1, reviewReviewed / reviewTotal) : 0);
+  let detailsLabel = $derived(localSession ? "审阅范围详情" : "任务范围详情");
+  setContext<ReviewScopeDetails>(REVIEW_SCOPE_DETAILS, { label: () => detailsLabel, content: () => scopeDetails });
   let progressText = $derived(`已看 ${reviewReviewed}/${reviewTotal}`);
 </script>
 
@@ -1688,11 +1698,10 @@
           {#if block}
             <!-- 整页状态（没有来源、来源失效…）下头部只留来源身份：切换来源仍可用。 -->
           {:else if task}
-            <span class="review-head-stats" title={`${task.filesTotal} 个文件，新增 ${task.additions} 行，删除 ${task.deletions} 行`}>
-              <span>{task.filesTotal} 个文件</span>
-              <LineCounts stat={{ additions: task.additions, deletions: task.deletions }} />
-            </span>
             {#if !task.empty}
+              <span class="review-head-stats" title={`${task.filesTotal} 个文件，新增 ${task.additions} 行，删除 ${task.deletions} 行`}>
+                <LineCounts stat={{ additions: task.additions, deletions: task.deletions }} />
+              </span>
               <span
                 class="review-progress"
                 class:done={reviewTotal > 0 && reviewReviewed >= reviewTotal}
@@ -1726,70 +1735,24 @@
               <Icon name="filter" size={12} /><span>仅看未审阅</span>
             </button>
           {/if}
-          {#if commenting && !block}
+          {#if commenting && !block && commentsEntry}
             <button
               type="button"
               class="btn btn-ghost btn-sm review-comments-toggle"
               aria-expanded={commentsOpen}
               aria-label={commentsOpen ? "收起意见列表" : "查看意见列表"}
-              title={comments.length > 0 ? `${comments.length} 条意见` : "还没有意见"}
+              title={comments.length > 0 ? `${comments.length} 条意见` : staleComments.length > 0 ? "查看已失效的意见" : "还没有意见"}
               bind:this={commentsToggle}
               onclick={toggleDrawer}
             >
-              <Icon name="message-square" size={13} /><span>意见</span><span class="count">{comments.length}</span>
+              <Icon name="message-square" size={13} /><span>意见</span>{#if comments.length > 0}<span class="count">{comments.length}</span>{/if}
             </button>
           {/if}
-          {#if !block}
-          <ReviewPopover
-            id="review-head-details"
-            label={localSession ? "审阅范围详情" : "任务范围详情"}
-            text="详情"
-            buttonClass="review-details-btn"
-            title={localSession ? "查看审阅起点、目标与文件统计" : "起点与 HEAD、提交数、来源与会话 ID 等"}
-            alignEnd
-          >
-            {#snippet children(close)}
-              <dl class="review-facts">
-                {#if localSession}
-                  <dt>来源</dt>
-                  <dd>本地独立审阅（{localSession.kind === "compare" ? "引用/提交范围对比" : "当前工作区改动"} · 仅本地只读）</dd>
-                  <dt>范围</dt>
-                  <dd>{localSession.label}</dd>
-                {/if}
-                <dt>起点</dt>
-                <dd><code>{task ? task.baselineOid : (request?.baseline ?? "未选择")}</code></dd>
-                {#if task}
-                  <dt>{localSession?.kind === "compare" ? "目标" : "当前"}</dt>
-                  <dd>{localSession?.kind === "compare" ? "" : `${branchLabel(task.branch)} · `}<code>{task.headOid}</code>{#if task.dirty} + 未提交改动{/if}</dd>
-                  {#if !localSession}
-                    <dt>提交</dt>
-                    <dd>{task.commitCount} 个（按本地 Git 操作记录统计，排除拉取或合并带入的内容）</dd>
-                  {/if}
-                  <dt>文件</dt>
-                  <dd>{task.filesTotal} 个{#if task.untrackedFiles > 0} · 未跟踪 {task.untrackedFiles} 个{/if}{#if task.conflicted} · 有冲突{/if}</dd>
-                  {#if task.filesTruncated}
-                    <dt>说明</dt>
-                    <dd>{task.message}</dd>
-                  {/if}
-                {/if}
-                <dt>只读</dt>
-                <dd>审阅工作台全程只读：不会写入暂存区，也不改变提交范围；暂存、按块操作与编辑在「改动」里做。</dd>
-              </dl>
-              {#if localSession && onCloseLocal}
-                <div class="review-facts-actions">
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-sm"
-                    onclick={() => {
-                      close();
-                      onCloseLocal?.();
-                    }}
-                  >关闭本地审阅</button>
-                </div>
-              {/if}
-              {@render headDetails?.(close)}
-            {/snippet}
-          </ReviewPopover>
+          <!-- 有完成栏时「详情」只在完成栏里，避免两个入口。 -->
+          {#if !block && !completion}
+            <ReviewPopover id="review-head-details" label={detailsLabel} text="详情" buttonClass="review-details-btn" title={localSession ? "查看审阅起点、目标与文件统计" : "起点与 HEAD、提交数、来源与会话 ID 等"} alignEnd>
+              {#snippet children(close)}{@render scopeDetails(close)}{/snippet}
+            </ReviewPopover>
           {/if}
         </header>
 
@@ -1874,8 +1837,8 @@
                 {opened}
                 {rows}
                 countLabel={localSession
-                  ? (rows.length === files.length ? `${rows.length} 个文件` : `${rows.length} / ${files.length} 个文件`)
-                  : (rows.length === files.length ? `${rows.length} 个任务文件` : `${rows.length} / ${files.length} 个任务文件`)}
+                  ? (rows.length === files.length ? "全部文件" : `${rows.length} / ${files.length} 个文件`)
+                  : (rows.length === files.length ? "全部任务文件" : `${rows.length} / ${files.length} 个任务文件`)}
                 focus={selected}
                 {focusNonce}
                 {nav}
@@ -1966,6 +1929,50 @@
     </div>
   </div>
 </div>
+
+{#snippet scopeDetails(close: () => void)}
+  {#if !block}
+  <dl class="review-facts">
+    {#if localSession}
+      <dt>来源</dt>
+      <dd>本地独立审阅（{localSession.kind === "compare" ? "引用/提交范围对比" : "当前工作区改动"} · 仅本地只读）</dd>
+      <dt>范围</dt>
+      <dd>{localSession.label}</dd>
+    {/if}
+    <dt>起点</dt>
+    <dd><code>{task ? task.baselineOid : (request?.baseline ?? "未选择")}</code></dd>
+    {#if task}
+      <dt>{localSession?.kind === "compare" ? "目标" : "当前"}</dt>
+      <dd>{localSession?.kind === "compare" ? "" : `${branchLabel(task.branch)} · `}<code>{task.headOid}</code>{#if task.dirty} + 未提交改动{/if}</dd>
+      {#if !localSession}
+        <dt>提交</dt>
+        <dd>{task.commitCount} 个（按本地 Git 操作记录统计，排除拉取或合并带入的内容）</dd>
+      {/if}
+      <dt>文件</dt>
+      <dd>{task.filesTotal} 个{#if task.untrackedFiles > 0} · 未跟踪 {task.untrackedFiles} 个{/if}{#if task.conflicted} · 有冲突{/if}</dd>
+      {#if task.filesTruncated}
+        <dt>说明</dt>
+        <dd>{task.message}</dd>
+      {/if}
+    {/if}
+    <dt>只读</dt>
+    <dd>审阅工作台全程只读：不会写入暂存区，也不改变提交范围；暂存、按块操作与编辑在「改动」里做。</dd>
+  </dl>
+  {#if localSession && onCloseLocal && !completion}
+    <div class="review-facts-actions">
+      <button
+        type="button"
+        class="btn btn-ghost btn-sm"
+        onclick={() => {
+          close();
+          onCloseLocal?.();
+        }}
+      >关闭本地审阅</button>
+    </div>
+  {/if}
+  {@render headDetails?.(close)}
+  {/if}
+{/snippet}
 
 {#snippet commentPanel()}
   {#if threadAnchor}

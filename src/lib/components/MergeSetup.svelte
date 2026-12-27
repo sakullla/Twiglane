@@ -22,7 +22,7 @@
   import { normalizeError } from "../errors";
   import { shortOid } from "../history";
   import type { BranchRecord, HistoryCommit, MergePreview, OpenedRepository } from "../types";
-  import { BUSY_REASON, splitPath } from "../ui";
+  import { BUSY_REASON } from "../ui";
   import BranchPicker from "./BranchPicker.svelte";
   import Icon from "./Icon.svelte";
   import MergeReview from "./MergeReview.svelte";
@@ -30,8 +30,8 @@
 
   /**
    * 合并第一步：选两个分支、看检查结论、决定方式。整页是一列居中的卡片，从上往下读就是要做的事：
-   * ① 方向（来源 → 目标，可互换，常用组合一键填入）；② 检查结论（能不能合、会不会冲突、要带入多少）；
-   * ③ 方式与说明（只在分叉时出现）。将带入的提交和文件明细默认收起，需要时再展开。
+   * ① 方向（来源 → 目标，可互换，常用组合一键填入）；② 一句检查结论（能不能合、预计几个文件冲突）；
+   * ③ 方式与说明（只在分叉时出现）。冲突文件在下方明细里排最前，数量只在结论里说一次。
    * 主操作在宿主底栏，点下去的就是这里描述的那件事。
    */
   interface Props {
@@ -184,13 +184,13 @@
     }
     if (mode === "squash") {
       return preview.conflictCheck === "conflicts"
-        ? `开始后会尝试压缩合并，请先解决 ${preview.conflictPaths.length} 个文件中的冲突，再前往改动视图显式提交。`
+        ? "开始后会尝试压缩合并，请先解决冲突，再前往改动视图显式提交，不会自动创建提交。"
         : `开始后会把 ${preview.source} 的净改动汇总到 ${preview.target} 的暂存区，不会自动创建提交，也不会推送。`;
     }
     if (ffOnly && mode === "ff-only") return `开始后会把 ${preview.target} 直接快进到 ${preview.source}，不产生合并记录，也不会推送。`;
     if (ffOnly && mode === "merge") return `开始后会强制创建保留双父节点的合并提交，不会推送。`;
     if (preview.conflictCheck === "conflicts") {
-      return `开始后逐处解决 ${preview.conflictPaths.length} 个文件里的冲突，全部解决后才能完成。`;
+      return "开始后逐处解决冲突，全部解决后才能完成。";
     }
     if (preview.conflictCheck === "unknown") return "无法提前预测冲突；如果出现冲突，可以逐处处理或中止。";
     return "合并只写本地，不会推送。";
@@ -351,10 +351,11 @@
         </div>
       {:else}
         {@const conflicts = preview.conflictCheck === "conflicts"}
-        {@const tone = preview.canStart ? (conflicts ? "warn" : "ok") : preview.blocker === "up_to_date" ? "idle" : "blocked"}
+        {@const uncertain = preview.conflictCheck === "unknown"}
+        {@const tone = preview.canStart ? (conflicts || uncertain ? "warn" : "ok") : preview.blocker === "up_to_date" ? "idle" : "blocked"}
         <div class={`merge-verdict ${tone}`} role="status">
           <span class="merge-verdict-icon">
-            <Icon name={!preview.canStart ? (preview.blocker === "up_to_date" ? "check-circle" : "alert") : conflicts ? "alert" : "check-circle"} size={15} />
+            <Icon name={!preview.canStart ? (preview.blocker === "up_to_date" ? "check-circle" : "alert") : conflicts || uncertain ? "alert" : "check-circle"} size={15} />
           </span>
           <div class="merge-verdict-copy">
             {#if !preview.canStart}
@@ -369,34 +370,11 @@
               <strong>可以合并，没有冲突</strong>
             {/if}
             <p>
-              {preview.note}{#if nextStep}<span class="merge-next"> {nextStep}</span>{/if}{#if previewing}<span class="hint"> 正在按最新状态重新检查…</span>{/if}
+              {preview.note}{#if preview.outgoing > 0 && preview.incoming > 0}<span data-merge-diverged> {preview.target} 另有 {preview.outgoing} 个独有提交，两边已分叉。</span>{/if}{#if nextStep}<span class="merge-next"> {nextStep}</span>{/if}{#if previewing}<span class="hint"> 正在按最新状态重新检查…</span>{/if}
             </p>
           </div>
           {#if previewing}<span class="spinner muted"></span>{/if}
-          {#if preview.incoming > 0}
-            <div class="ms-stats" aria-label={`将带入 ${preview.incoming} 个提交、${preview.filesTotal} 个文件`}>
-              <span class="ms-stat" title={`来源分支 ${preview.source} 将带入 ${preview.incoming} 个提交`}><strong>{preview.incoming}</strong><span>个提交带入</span></span>
-              <span class="ms-stat"><strong>{preview.filesTotal}</strong><span>个文件变化</span></span>
-              <span class="ms-stat" class:warn={preview.conflictPaths.length > 0}><strong>{preview.conflictPaths.length}</strong><span>个可能冲突</span></span>
-              {#if preview.outgoing > 0}
-                <span class="ms-stat muted" title={`目标分支 ${preview.target} 自分叉以来独有 ${preview.outgoing} 个提交`}><strong>{preview.outgoing}</strong><span>个目标独有提交</span></span>
-              {/if}
-            </div>
-          {/if}
         </div>
-
-        {#if conflicts && preview.canStart && preview.conflictPaths.length > 0}
-          <div class="ms-conflict-row">
-            <span class="ms-row-label">可能冲突</span>
-            <ul class="ms-conflicts" aria-label="预计冲突的文件">
-              {#each preview.conflictPaths.slice(0, 6) as path (path)}
-                {@const parts = splitPath(path)}
-                <li title={path}><Icon name="alert" size={11} /><span class="ms-conflict-name">{parts.name}</span></li>
-              {/each}
-              {#if preview.conflictPaths.length > 6}<li class="ms-conflicts-more">还有 {preview.conflictPaths.length - 6} 个</li>{/if}
-            </ul>
-          </div>
-        {/if}
 
         {#if preview.blocker === "dirty"}
           <div class="merge-dirty">
@@ -404,7 +382,7 @@
               {#each preview.localPaths as path (path)}<li title={path}><Icon name="file-diff" size={12} />{path}</li>{/each}
             </ul>
             <div class="merge-dirty-actions">
-              <button type="button" class="btn btn-primary btn-sm" title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={onOpenChanges ?? onOpenStash}><Icon name="commit" size={13} />去提交改动</button>
+              <button type="button" class="btn btn-secondary btn-sm" title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={onOpenChanges ?? onOpenStash}><Icon name="commit" size={13} />去提交改动</button>
               <button type="button" class="btn btn-secondary btn-sm" title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={onOpenStash}><Icon name="archive" size={13} />临时保存</button>
               <span class="spacer"></span>
               <button type="button" class="btn btn-ghost btn-sm" title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={onRecheck}><Icon name="refresh" size={13} />处理后重新检查</button>
@@ -566,10 +544,8 @@
     flex-direction: column;
     border-radius: var(--radius-lg);
     background: var(--surface);
-    box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--border);
     min-width: 0;
   }
-  .ms-top > section + section { border-top: 1px solid var(--border); }
   .ms-diverged { display: flex; flex-direction: column; min-width: 0; }
   .ms-diverged > .merge-mode-note { margin: 0; padding: var(--space-8) var(--space-16) 0; align-items: center; }
 
@@ -588,25 +564,14 @@
   .ms-bar .merge-swap:is(:hover, :focus-visible):not(:disabled) :global(.ms-swap-arrow) { display: none; }
   .ms-bar :global(.ms-quick) { margin-left: auto; }
 
-  /* ② 结论条：整行着色，数字靠右 */
+  /* ② 结论条：整行着色，只有一句结论和下一步 */
   .ms-status { display: flex; flex-direction: column; gap: 0; min-width: 0; }
   .ms-status .merge-verdict { border-radius: 0; box-shadow: none; padding: var(--space-12) var(--space-16); gap: var(--space-12); }
   .ms-top > .ms-status:last-child .merge-verdict { border-radius: 0 0 var(--radius-lg) var(--radius-lg); }
   .ms-status .merge-verdict-copy { flex-direction: column; align-items: flex-start; gap: var(--space-2); }
   .ms-status .merge-verdict p { flex: none; font-size: var(--text-xs); }
-  .ms-stats { flex: none; display: flex; align-items: center; gap: var(--space-6); }
-  .ms-stat { display: inline-flex; align-items: baseline; gap: var(--space-4); height: var(--control-h-30); padding: 0 var(--space-12); border-radius: var(--radius); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border); color: var(--fg-muted); font-size: var(--text-xs); line-height: var(--control-h-30); white-space: nowrap; }
-  .ms-stat strong { color: var(--fg); font-size: var(--text-md); font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; }
-  .ms-stat.warn strong { color: var(--warning-text); }
-  .ms-stat.muted strong { color: var(--fg-muted); }
   .ms-row-label { flex: none; color: var(--fg-subtle); font-size: var(--text-xs); white-space: nowrap; }
-  .ms-conflict-row { display: flex; align-items: center; gap: var(--space-8); padding: var(--space-8) var(--space-16); border-top: 1px solid var(--border); min-width: 0; }
-  .ms-conflicts { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-4); margin: 0; padding: 0; list-style: none; min-width: 0; }
-  .ms-conflicts li { display: inline-flex; align-items: center; gap: var(--space-4); height: var(--control-h-22); padding: 0 var(--space-8); border-radius: var(--radius-pill); background: var(--warning-soft); color: var(--warning-text); font-size: var(--text-xs); max-width: 240px; }
-  .ms-conflicts li > :global(.icon) { flex: none; }
-  .ms-conflict-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); }
-  .ms-conflicts li.ms-conflicts-more { background: none; color: var(--fg-subtle); }
-  .ms-status .merge-dirty { margin: 0 var(--space-16) var(--space-12); }
+  .ms-status .merge-dirty { padding: var(--space-12) var(--space-16); box-shadow: none; }
 
   /* ③ 方式与说明：分段按钮 + 一行说明 */
   .ms-method { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-12); padding: var(--space-8) var(--space-16); min-height: var(--control-h-44); min-width: 0; }
@@ -629,14 +594,13 @@
 
   /* ④ 改动明细 */
   .ms-review { flex: 1 1 0; display: flex; min-height: 360px; min-width: 0; }
-  .ms-review > :global(.merge-review) { flex: 1; min-height: 0; }
-  .ms-review-empty { flex: 1 1 0; display: grid; place-items: center; min-height: 200px; border-radius: var(--radius-lg); border: 1px dashed var(--border); color: var(--fg-muted); }
+  .ms-review > :global(.merge-review) { flex: 1; min-height: 0; box-shadow: none; }
+  .ms-review-empty { flex: 1 1 0; display: grid; place-items: center; min-height: 200px; border-radius: var(--radius-lg); background: var(--surface); color: var(--fg-muted); }
 
   @container merge-setup (max-width: 820px) {
     .ms-end { flex: 1 1 100%; }
     .ms-bar .merge-swap { transform: rotate(90deg); }
     .ms-status .merge-verdict { flex-wrap: wrap; }
-    .ms-stats { flex-wrap: wrap; }
     .ms-method { flex-wrap: wrap; }
   }
 </style>

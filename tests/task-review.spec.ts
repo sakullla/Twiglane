@@ -276,14 +276,14 @@ describe("任务审阅组件", () => {
     await waitFor(() => expect(mocks.api.loadTaskDiff).toHaveBeenCalled());
   });
 
-  it("起点解析后头部一行给出文件数与行数，范围细节在详情里，按范围读取只读净差异", async () => {
+  it("起点解析后头部一行给出行数与进度，范围细节在详情里，按范围读取只读净差异", async () => {
     const onSummary = vi.fn();
     render(TaskReview, { props: reviewProps({ onSummary }) });
     expect(onSummary).toHaveBeenCalledWith(expect.objectContaining({ state: "reading", baseline: "main~2" }));
     await waitFor(() => expect(mocks.api.taskReview).toHaveBeenCalledWith(WORKTREE, "main~2", 4, expect.any(Number)));
     const head = await waitFor(() => {
       const found = document.querySelector<HTMLElement>(".review-head");
-      expect(found?.textContent).toContain("3 个文件");
+      expect(found?.textContent).toContain("已看 0/3");
       return found!;
     });
     expect(head.textContent).toContain("+9");
@@ -470,7 +470,7 @@ describe("任务审阅组件", () => {
     const toolbar = stack.querySelector(".diff-toolbar")!;
     expect(toolbar.querySelector('[aria-label^="暂存 "]')).toBeNull();
     expect(toolbar.querySelector('[aria-label^="放弃 "]')).toBeNull();
-    expect(toolbar.textContent).toContain("3 个任务文件");
+    expect(toolbar.textContent).toContain("全部任务文件");
     expect(within(stack).queryByRole("button", { name: /按块\/行暂存|标记.*已审阅|退出多选|回到单文件/ })).toBeNull();
     // 每个文件头一个「已看」勾选。
     expect(within(stack).getAllByRole("checkbox", { name: /^已看 / }).length).toBe(3);
@@ -789,6 +789,7 @@ describe("任务审阅的行意见（feedback-v1 准备侧）", () => {
       props: reviewProps({
         comments: [],
         commentKeys: new Set(),
+        staleComments: [],
         commentNotice: "任务范围（起点、HEAD 或工作区）已经变化，这批意见不会自动对应到新行号。",
         onAddComment: vi.fn(),
       }),
@@ -796,8 +797,24 @@ describe("任务审阅的行意见（feedback-v1 准备侧）", () => {
     await screen.findByRole("listbox", { name: "任务文件" });
     const notice = await screen.findByText(/不会自动对应到新行号/);
     expect(notice.closest("[role=status]")).toBeTruthy();
-    await fireEvent.click(screen.getByRole("button", { name: "查看意见列表" }));
-    expect(within(await screen.findByLabelText("意见列表")).getByText("还没有意见。点块标题上的「评论此块」一次说一整块，或用行尾气泡说某一行。")).toBeTruthy();
+    // 没有意见也没有失效意见时不显示意见入口。
+    expect(screen.queryByRole("button", { name: "查看意见列表" })).toBeNull();
+  });
+
+  it("意见为 0 但还有失效意见时，入口仍在且不显示 0", async () => {
+    const anchor = { path: "src/fresh.ts", hunkIndex: 0, kind: "add", oldNo: null, newNo: 1, quote: "x" } as never;
+    render(TaskReview, {
+      props: reviewProps({
+        comments: [],
+        commentKeys: new Set(),
+        staleComments: [{ reason: "工作区已变化", comments: [{ id: "c1", anchor, body: "旧意见" }] }] as never,
+        onAddComment: vi.fn(),
+      }),
+    });
+    const toggle = await screen.findByRole("button", { name: "查看意见列表" });
+    expect(toggle.querySelector(".count")).toBeNull();
+    await fireEvent.click(toggle);
+    expect((await screen.findByLabelText("意见列表")).textContent).toContain("已失效 1 条");
   });
 });
 

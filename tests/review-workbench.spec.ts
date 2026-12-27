@@ -598,7 +598,8 @@ function stubWorkbenchWidth(initial: number) {
 
 describe("阅读位置与响应式重排（R3）", () => {
   it("意见抽屉是右侧覆盖层：开合与栏宽调整都不卸载差异、不改当前文件", async () => {
-    render(ReviewWorkbench, { props: workbenchProps() });
+    const comment = { id: "c-1", anchor: { path: "src/a.ts", hunkIndex: 0, kind: "add", oldNo: null, newNo: 2, quote: "+src/a.ts" }, body: "检查边界情况", createdAt: 1, updatedAt: 1 };
+    render(ReviewWorkbench, { props: { ...workbenchProps(), comments: [comment] as never } });
     await waitFor(() => expect(queueSelected()).toBe("src/a.ts"));
     await fireEvent.click(queueRow("src/b.ts"));
     await waitFor(() => expect(queueSelected()).toBe("src/b.ts"));
@@ -1330,12 +1331,12 @@ describe("本地独立审阅与 Cliora 来源共存隔离（R10）", () => {
     await waitFor(() => expect(selectedTaskPath()).toBe("src/a.ts"));
 
     const details = await openHeadDetails();
-    const closeButtons = within(details).getAllByRole("button", { name: "关闭本地审阅" });
-    expect(closeButtons, "详情浮层内仅保留一处关闭本地审阅按钮").toHaveLength(1);
+    expect(within(details).queryByRole("button", { name: "关闭本地审阅" }), "关闭入口已在完成栏，详情不重复").toBeNull();
+    expect(workbench()!.querySelectorAll(".review-details-btn"), "只有一个详情入口").toHaveLength(1);
     const sourceTerms = [...details.querySelectorAll("dt")].filter((dt) => dt.textContent?.trim() === "来源");
     expect(sourceTerms, "详情浮层内仅保留一处来源条目").toHaveLength(1);
     expect(details.textContent).toContain(WORKTREE);
-    expect(details.textContent).not.toContain("Cliora");
+    expect(details.querySelector("#review-head-details")?.textContent).not.toContain("Cliora");
     expect(workbench()!.querySelector(".review-head")?.getAttribute("aria-label")).toBe("本地审阅范围");
     expect(workbench()!.querySelector(".review-head")?.textContent).not.toContain("任务净差异");
     expect(workbench()!.querySelector(".review-progress")?.getAttribute("title")).not.toContain("Cliora");

@@ -1,12 +1,15 @@
 <script lang="ts">
-  import { primaryStatus, type ReviewCompletionAction, type ReviewCompletionModel, type ReviewCompletionStatusItem } from "../../review-completion";
+  import { getContext } from "svelte";
+  import { hiddenAlerts, primaryStatus, type ReviewCompletionAction, type ReviewCompletionModel, type ReviewCompletionStatusItem } from "../../review-completion";
   import Icon from "../Icon.svelte";
   import ReviewPopover from "./ReviewPopover.svelte";
+  import { REVIEW_SCOPE_DETAILS, type ReviewScopeDetails } from "./scope-details";
 
   /**
    * 审查工作台底部的单行完成栏：[一句最关键的状态] [详情] [次按钮] [主按钮]。
    * 文案全部来自 review-completion 纯函数模型；常驻状态由 primaryStatus 按优先级挑一条，
-   * 其余状态分项与说明都在「详情」浮层里。主次按钮规则不变。
+   * 其余状态分项与说明都在「详情」浮层里，其中还有警告或失败时在旁边写明条数。主次按钮规则不变。
+   * 工作台里只有这一个「详情」：任务范围与来源身份由 ReviewWorkbench 经 context 交进来，接在状态后面。
    * 防重入与迟到响应的守卫在 review-actions 里；这里只按模型禁用并说明原因。
    */
   interface Props {
@@ -20,7 +23,9 @@
 
   let { model, onFeedback, onReturn, onCopyMarkdown, onExportMarkdown, onCloseLocal }: Props = $props();
 
+  const scope = getContext<ReviewScopeDetails | undefined>(REVIEW_SCOPE_DETAILS);
   let status = $derived(primaryStatus(model));
+  let alerts = $derived(hiddenAlerts(model));
 
   function run(action: ReviewCompletionAction): void {
     if (action.disabled) return;
@@ -50,13 +55,14 @@
   <p class="review-completion-status" aria-label="审查状态" role="status">
     {#if status}
       <span class="review-completion-item" data-status={status.id} data-tone={status.tone} title={status.label}>
-        <Icon name={ICON[status.tone]} size={12} /><span class="truncate">{status.label}</span>
+        <Icon name={ICON[status.tone]} size={12} /><span>{status.label}</span>
       </span>
     {/if}
+    {#if alerts > 0}<span class="review-completion-alerts" title="在「详情」里查看">另有 {alerts} 项提醒</span>{/if}
   </p>
   <div class="review-completion-actions">
-    <ReviewPopover id="review-completion-details" label="审查完成详情" text="详情" buttonClass="review-completion-more" title="查看全部状态与说明" up alignEnd>
-      {#snippet children()}
+    <ReviewPopover id="review-completion-details" label={scope?.label() ?? "审查完成详情"} text="详情" buttonLabel="详情" buttonClass="review-completion-more review-details-btn" title={scope ? "全部状态、范围与来源" : "查看全部状态与说明"} up alignEnd>
+      {#snippet children(close)}
         <ul class="review-completion-all" aria-label="全部审查状态">
           {#each model.statusItems as item (item.id)}
             <li class="review-completion-item" data-detail-status={item.id} data-tone={item.tone}>
@@ -70,6 +76,9 @@
               <li>{item}</li>
             {/each}
           </ul>
+        {/if}
+        {#if scope}
+          <div class="review-scope-details" id="review-head-details">{@render scope.content()(close)}</div>
         {/if}
       {/snippet}
     </ReviewPopover>

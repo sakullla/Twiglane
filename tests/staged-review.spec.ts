@@ -81,7 +81,7 @@ describe("提交范围内审阅 HEAD 到暂存区的差异", () => {
     await expectPage("last");
   });
 
-  it("目录支持折叠、旧文件名搜索和未审阅筛选，标记并继续在末尾说明剩余数", async () => {
+  it("目录支持折叠、旧文件名搜索和未审阅筛选，标记并继续在末尾说明还有未审阅", async () => {
     const initial = repo([file("first"), file("src/new", { originalPath: "old" }), file("src/last")]);
     render(ScopeModal, { props: props(initial) });
     await start();
@@ -104,11 +104,12 @@ describe("提交范围内审阅 HEAD 到暂存区的差异", () => {
     expect((screen.getByLabelText("搜索审阅目录") as HTMLInputElement).value).toBe("old");
     expect((screen.getByLabelText("仅看未审阅") as HTMLInputElement).checked).toBe(true);
     await click("标记并继续");
-    expect(await screen.findByText(/已到末尾，还有 1 个文件未审阅/)).toBeTruthy();
+    expect(await screen.findByText(/已到末尾，前面还有未审阅的文件/)).toBeTruthy();
     await click("下一未审阅");
     await expectPage("first");
     await click("标记并继续");
-    expect(await screen.findByText("本次提交的文件已全部审阅")).toBeTruthy();
+    expect((await screen.findByText("已审阅 3/3")).classList.contains("done")).toBe(true);
+    expect(screen.queryByText(/已到末尾/)).toBeNull();
   });
 
   it("两个全暂存加一个部分暂存计入三个文件，未暂存及冲突不混入提交", () => {
@@ -393,7 +394,7 @@ describe("提交范围内审阅 HEAD 到暂存区的差异", () => {
     await expectPage("one");
   });
 
-  it("审阅目录复选框使用统一 .checkbox，暂存审阅与目录正文使用 4.5:1 --accent-text", async () => {
+  it("审阅目录复选框使用统一 .checkbox，目录正文使用 4.5:1 --accent-text，范围提醒带图标", async () => {
     const { readFileSync } = await import("node:fs");
     const path = await import("node:path");
     const initial = repo([file("src/a.ts", { unstaged: "modified" })]);
@@ -407,7 +408,9 @@ describe("提交范围内审阅 HEAD 到暂存区的差异", () => {
     for (const fileName of ["StagedReview.svelte", "StagedReviewTree.svelte"]) {
       const source = readFileSync(path.resolve(__dirname, "../src/lib/components", fileName), "utf8");
       expect(source, fileName).not.toMatch(/color:\s*var\(--accent\)/);
-      expect(source, fileName).toMatch(/color:\s*var\(--accent-text\)/);
     }
+    expect(readFileSync(path.resolve(__dirname, "../src/lib/components/StagedReviewTree.svelte"), "utf8")).toMatch(/color:\s*var\(--accent-text\)/);
+    // 「另有未暂存改动」是范围提醒：警告色加图标，不用强调色角标。
+    expect(screen.getByText(/另有未暂存改动/).querySelector("svg")).not.toBeNull();
   });
 });

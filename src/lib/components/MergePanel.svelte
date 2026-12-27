@@ -165,8 +165,6 @@
     query.addEventListener?.("change", sync);
     return () => query.removeEventListener?.("change", sync);
   });
-  let setupCollapsed = $derived(shortWindow && !setupExpanded);
-
   const MODE_SUMMARY: Record<MergeMode, string> = {
     merge: "创建合并提交",
     "ff-only": "仅快进",
@@ -180,9 +178,21 @@
     if (previewError) return { tone: "warn", text: previewError };
     if (!readyPreview) return { tone: "info", text: previewing ? "正在检查…" : "等待检查" };
     if (!readyPreview.canStart) return { tone: "warn", text: readyPreview.note };
-    if (readyPreview.conflictCheck === "conflicts") return { tone: "warn", text: `预计有冲突 · 带入 ${readyPreview.incoming} 个提交` };
-    return { tone: "ok", text: `可以开始 · 带入 ${readyPreview.incoming} 个提交` };
+    if (readyPreview.conflictCheck === "conflicts") return { tone: "warn", text: `预计 ${readyPreview.conflictPaths.length} 个文件有冲突` };
+    if (readyPreview.conflictCheck === "unknown") return { tone: "warn", text: "可以合并（无法提前预测冲突）" };
+    return { tone: "ok", text: "可以开始，没有冲突" };
   }
+
+  /** 收起配置时仍要看得到的后果：切换分支、不自动提交、改写历史、两边分叉。 */
+  let setupEffects = $derived.by(() => {
+    if (!readyPreview?.canStart) return [];
+    const effects: string[] = [];
+    if (effectiveMode === "rebase") effects.push("将改写当前分支");
+    else if (target !== current) effects.push(`会先切换到 ${target}`);
+    if (effectiveMode === "squash") effects.push("不会自动创建提交");
+    if (readyPreview.outgoing > 0) effects.push(`${readyPreview.target} 另有 ${readyPreview.outgoing} 个独有提交`);
+    return effects;
+  });
 
   const navPrevHint = `上一个未处理文件（${formatShortcutLabel("Alt+ArrowUp")} / Shift+F7）`;
   const navNextHint = `下一个未处理文件（${formatShortcutLabel("Alt+ArrowDown")} / F7）`;
@@ -407,6 +417,9 @@
   });
   let sourceRemote = $derived(branches.find((branch) => branch.name === source)?.remote ?? false);
   let readyPreview = $derived(preview && preview.source === source && preview.target === target ? preview : null);
+  /** 检查失败或不能开始时，原因和处理按钮都在配置区里：不允许收起。 */
+  let setupBlocked = $derived(Boolean(previewError) || readyPreview?.canStart === false);
+  let setupCollapsed = $derived(shortWindow && !setupExpanded && !setupBlocked);
   let switchedFrom = $derived.by(() => {
     void progressTick;
     return switchedFromByRepo.get(opened.summary.path) ?? null;
@@ -1379,7 +1392,7 @@
           onclick={() => filesCollapsed = !filesCollapsed}
         >
           <Icon name="sidebar" size={14} />文件
-          {#if filesCollapsed}<span class="count">{session.unresolved}</span>{/if}
+          {#if filesCollapsed && session.unresolved > 0}<span class="count danger" title="未解决冲突">{session.unresolved}</span>{/if}
         </button>
       {/if}
       {#if session && active && session.operation === "rebase"}
@@ -1435,7 +1448,6 @@
         </div>
         <div class="conflict-sidebar-head">
           <span>冲突文件</span>
-          {#if session.unresolved > 0}<span class="count danger" title="未解决冲突">{session.unresolved}</span>{/if}
           <span class="spacer"></span>
           {#if filterNeedle}<span class="mp-side-tip">匹配 {conflictRows.length} 项</span>{/if}
         </div>
@@ -1772,14 +1784,18 @@
             <button type="button" class="btn btn-ghost btn-sm" title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={switchBack}>切回 {switchedFrom}</button>
           </div>
         {/if}
-        {#if shortWindow}
+        {#if shortWindow && !setupBlocked}
           {@const verdict = setupVerdict()}
           <div class="mp-setup-summary" data-merge-setup-summary>
+            <!-- 展开后方向、方式与结论都在下面的配置区里，摘要条只剩收起按钮。 -->
+            {#if !setupExpanded}
             <span class="mp-setup-route truncate" title={`${source || "未选择"} → ${target || "未选择"}`}>
               <Icon name="merge" size={13} /><strong>{source || "未选择"}</strong><span aria-hidden="true">→</span><strong>{target || "未选择"}</strong>
             </span>
-            <span class="chip">{MODE_SUMMARY[mode]}</span>
-            <span class={`mp-setup-verdict truncate ${verdict.tone}`} title={verdict.text}>{verdict.text}</span>
+            <span class="mp-setup-mode">{MODE_SUMMARY[effectiveMode]}</span>
+            <span class={`mp-setup-verdict ${verdict.tone}`}>{#if verdict.tone === "warn"}<Icon name="alert" size={13} />{/if}{verdict.text}</span>
+            {#if setupEffects.length > 0}<span class="mp-setup-effects">{setupEffects.join(" · ")}</span>{/if}
+            {/if}
             <span class="spacer"></span>
             <button
               type="button"
@@ -1872,7 +1888,7 @@
         <span class="mp-status" title={reason}>
           <Icon name="info" size={13} />
           <span class="sr-only">{reason}</span>
-          <span class="truncate" aria-hidden="true">待标记 {session.unresolved} 个文件，标记时会写入并暂存</span>
+          <span class="truncate" aria-hidden="true">全部标记后才能完成合并，标记时会写入并暂存</span>
         </span>
       {:else}
         {@const reason = "冲突已全部处理，完成只会提交，不会推送。"}
@@ -1895,7 +1911,7 @@
         <span class="mp-status warn" title={reason}><Icon name="alert" size={13} /><span class="truncate">{reason}</span></span>
       {:else if session.unresolved > 0}
         {@const reason = `还有 ${session.unresolved} 个未解决冲突，不能算完成。不能跳过。`}
-        <span class="mp-status warn" title={reason}><Icon name="alert" size={13} /><span class="truncate">{reason}</span></span>
+        <span class="mp-status warn" title={reason}><Icon name="alert" size={13} /><span class="sr-only">{reason}</span><span class="truncate" aria-hidden="true">全部解决后才能继续{operationVerb(session.operation)}，不能跳过</span></span>
       {:else}
         {@const reason = session.operation === "rebase" ? "冲突已全部处理。继续变基不会推送，也不能跳过。" : "冲突已全部处理。继续拣选不会推送，也不能跳过。"}
         <span class="mp-status ok" title={reason}><Icon name="check-circle" size={13} /><span class="truncate">{reason}</span></span>
@@ -1906,7 +1922,7 @@
         <span class="mp-status warn" title={reason}><Icon name="alert" size={13} /><span class="truncate">{reason}</span></span>
       {:else if session.unresolved > 0}
         {@const reason = `还有 ${session.unresolved} 个未解决冲突，不能继续还原。不能跳过。`}
-        <span class="mp-status warn" title={reason}><Icon name="alert" size={13} /><span class="truncate">{reason}</span></span>
+        <span class="mp-status warn" title={reason}><Icon name="alert" size={13} /><span class="sr-only">{reason}</span><span class="truncate" aria-hidden="true">全部解决后才能继续还原，不能跳过</span></span>
       {:else}
         {@const reason = "冲突已全部处理。继续还原不会推送，也不能跳过。"}
         <span class="mp-status ok" title={reason}><Icon name="check-circle" size={13} /><span class="truncate">{reason}</span></span>
@@ -1914,7 +1930,7 @@
     {:else if session?.operation === "squash"}
       {#if session.unresolved > 0}
         {@const reason = `压缩合并还有 ${session.unresolved} 个未解决冲突，全部解决后请前往改动视图显式提交，或中止压缩合并。`}
-        <span class="mp-status warn" title={reason}><Icon name="alert" size={13} /><span class="truncate">{reason}</span></span>
+        <span class="mp-status warn" title={reason}><Icon name="alert" size={13} /><span class="sr-only">{reason}</span><span class="truncate" aria-hidden="true">全部解决后到改动视图显式提交，不会自动提交</span></span>
       {:else}
         {@const reason = "压缩合并冲突已全部解决，改动已在暂存区，请前往改动视图审核并显式提交。"}
         <span class="mp-status ok" title={reason}><Icon name="check-circle" size={13} /><span class="truncate">{reason}</span></span>
@@ -1925,7 +1941,7 @@
       <button type="button" class="btn btn-ghost btn-sm" title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={onOpenStash}>查看临时保存</button>
     {/if}
     <span class="spacer"></span>
-    {#if onClose}<button type="button" class={`btn ${finished && !(onPush && finishedPush?.canPush) ? "btn-primary" : "btn-secondary"} ${strip ? "btn-sm" : ""}`} disabled={writing} title={writing ? "操作完成后才能关闭" : undefined} onclick={() => onClose?.()}>{#if closeLabel && !finished}<Icon name="arrow-left" size={14} />{closeLabel}{:else}{finished ? "完成" : "关闭"}{/if}</button>{/if}
+    {#if onClose}<button type="button" class={`btn ${finished && !finished.squashed && !(onPush && finishedPush?.canPush) ? "btn-primary" : "btn-secondary"} ${strip ? "btn-sm" : ""}`} disabled={writing} title={writing ? "操作完成后才能关闭" : undefined} onclick={() => onClose?.()}>{#if closeLabel && !finished}<Icon name="arrow-left" size={14} />{closeLabel}{:else}{finished ? "完成" : "关闭"}{/if}</button>{/if}
     {#if standaloneDone}
       {#if onOpenChanges}
         <button type="button" class="btn btn-primary btn-sm" disabled={blocked} title={blocked ? BUSY_REASON : undefined} onclick={onOpenChanges}>查看暂存改动</button>
@@ -1933,7 +1949,7 @@
     {:else if session?.operation === "squash"}
       <button
         type="button"
-        class="btn btn-primary btn-sm"
+        class={`btn btn-sm ${session.unresolved > 0 ? "btn-secondary" : "btn-primary"}`}
         disabled={blocked || session.unresolved > 0}
         title={blocked ? BUSY_REASON : session.unresolved > 0 ? `还有 ${session.unresolved} 个未解决冲突` : "前往改动视图审核暂存改动并创建提交"}
         onclick={() => {
@@ -1947,7 +1963,7 @@
     {:else if session?.operation === "merge" || session?.operation === "rebase" || session?.operation === "cherry-pick" || session?.operation === "revert"}
       <button
         type="button"
-        class="btn btn-primary btn-sm"
+        class={`btn btn-sm ${session.unresolved > 0 ? "btn-secondary" : "btn-primary"}`}
         title={blocked
           ? BUSY_REASON
           : !canCompleteMerge(session.operation, session.unresolved, session.canContinue)
@@ -2076,10 +2092,11 @@
   .mp-setup-host { display: flex; flex-direction: column; flex: 1; min-height: 0; }
   .mp-setup-host > :global(.merge-setup) { flex: 1; height: auto; min-height: 0; }
   .mp-setup-host.collapsed :global(.ms-top) { display: none; }
-  .mp-setup-summary { display: flex; align-items: center; gap: var(--space-8); min-width: 0; margin: var(--space-8) var(--space-16) 0; padding: var(--space-4) var(--space-8) var(--space-4) var(--space-12); border-radius: var(--radius); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border); font-size: var(--text-sm); flex: none; }
+  .mp-setup-summary { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-12); min-width: 0; margin: var(--space-8) var(--space-16) 0; padding: var(--space-4) var(--space-8) var(--space-4) var(--space-12); border-radius: var(--radius); background: var(--surface); font-size: var(--text-sm); flex: none; }
   .mp-setup-route { display: inline-flex; align-items: center; gap: var(--space-4); min-width: 0; color: var(--fg); }
   .mp-setup-route :global(.icon) { color: var(--fg-muted); flex: none; }
-  .mp-setup-verdict { min-width: 0; color: var(--fg-muted); }
+  .mp-setup-mode, .mp-setup-effects { min-width: 0; color: var(--fg-muted); }
+  .mp-setup-verdict { display: inline-flex; align-items: center; gap: var(--space-4); min-width: 0; color: var(--fg-muted); }
   .mp-setup-verdict.ok { color: var(--success-text); }
   .mp-setup-verdict.warn { color: var(--warning-text); }
 
@@ -2095,6 +2112,8 @@
   .conflict-row:is(:hover, :focus-within) .conflict-row-more { opacity: 1; pointer-events: auto; }
   .conflict-row:is(:hover, :focus-within) .conflict-file { padding-right: 36px; }
   .conflict-row:is(:hover, :focus-within) :is(.conflict-file-progress, .chip) { display: none; }
+  .conflict-file-progress, .conflict-file-progress.ok { padding-inline: 0; background: none; }
+  .conflict-file-progress:not(.ok) { color: var(--fg-muted); }
   .conflict-row:focus-within .conflict-file:not([aria-pressed="true"]) { background: var(--hover); }
   .mp-abort { color: var(--danger-text); }
   .mp-abort:hover:not(:disabled) { background: var(--danger-soft); }
@@ -2123,7 +2142,7 @@
   .merge-done { max-width: 520px; gap: var(--space-16); padding-bottom: 72px; }
   .merge-done-copy { display: flex; flex-direction: column; align-items: center; gap: var(--space-6); }
   .merge-done-copy h2 { overflow-wrap: anywhere; }
-  .merge-done-facts { display: flex; flex-direction: column; width: 100%; margin: 0; padding: var(--space-4) var(--space-16); border-radius: var(--radius-lg); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border); text-align: left; }
+  .merge-done-facts { display: flex; flex-direction: column; width: 100%; margin: 0; padding: var(--space-4) var(--space-16); border-radius: var(--radius-lg); background: var(--surface-2); text-align: left; }
   .merge-done-facts > div { display: flex; align-items: center; gap: var(--space-12); min-height: 40px; }
   .merge-done-facts > div + div { border-top: 1px solid var(--border); }
   .merge-done-facts dt { flex: none; width: 72px; color: var(--fg-muted); font-size: var(--text-sm); }

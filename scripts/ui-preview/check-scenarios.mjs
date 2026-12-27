@@ -487,7 +487,7 @@ const REVIEW_SCENARIOS = [
       const stale = document.querySelector('.review-comment-stale')?.innerText || '';
       const bar = document.querySelector('.review-completion');
       return stale.includes('会随工作区变化失效') && bar.dataset.tone === 'warn'
-        && bar.innerText.includes('1 条意见已失效，不会送回') && !bar.querySelector('[data-completion-action="feedback"]')
+        && bar.innerText.includes('1 条意见已失效，不会送回') && !document.querySelector('.review-comments-toggle .count') && !bar.querySelector('[data-completion-action="feedback"]')
         && ${NO_PAGE_OVERFLOW};
     })()`,
     detail: "(document.querySelector('.review-comment-stale')?.innerText || '').replace(/\\s+/g, ' ').slice(0, 120)",
@@ -525,7 +525,7 @@ const REVIEW_SCENARIOS = [
     check: `(() => {
       const bar = document.querySelector('.review-completion');
       const retry = bar.querySelector('[data-completion-action="feedback"]');
-      return bar.dataset.tone === 'error' && bar.innerText.includes('Cliora 没有被唤起') && Boolean(retry) && retry.textContent.includes('重试送回 1 条意见') && !retry.disabled
+      return bar.dataset.tone === 'error' && bar.innerText.includes('Cliora 没有被唤起') && !/没有准备好[，。]/.test(bar.innerText) && !document.querySelector('.toast') && !document.querySelector('.review-notice-slot [data-notice="stale"]') && Boolean(retry) && retry.textContent.includes('重试送回 1 条意见') && !retry.disabled
         && Boolean(document.querySelector('${REVIEW_ACTIVE} .line-comment.commented')) && window.__clioraPreviewEvidence.feedback.length === 0
         && ${NO_PAGE_OVERFLOW};
     })()`,
@@ -566,14 +566,16 @@ const REVIEW_SCENARIOS = [
     steps: async (d) => {
       await openReview(d);
       await d.click('.review-completion [data-completion-action="return"]');
-      await d.until("Boolean(document.querySelector('.review-completion-item[data-status=\"return\"][data-tone=\"success\"]'))", "已返回 Cliora");
+      await d.until("Boolean(document.querySelector('.review-completion-item[data-status=\"return\"][data-tone=\"warn\"]'))", "已返回，但工作区未知");
       await openCompletionDetails(d);
     },
-    // 返回后完成栏显示实时工作区（mock 中为有改动）；返回时读不到的状态只在详情里如实说明为「上次返回时没有读到」，不当成干净。
+    // 返回时读不到工作区状态：完成栏直接写明原因与下一步，不是单纯的成功；详情里另有实时工作区（mock 中为有改动）。
     check: `(() => {
       const item = document.querySelector('#review-completion-details [data-detail-status="worktree"]');
       const details = document.querySelector('#review-completion-details')?.textContent || '';
-      return details.includes('上次返回时没有读到工作区状态') && !details.includes('上次返回时工作区没有未提交的改动')
+      const status = document.querySelector('.review-completion-status').innerText;
+      return status.includes('没有读到工作区状态') && status.includes('在 Cliora 复核') && !document.querySelector('.toast') && document.querySelector('.review-completion').dataset.tone === 'warn'
+        && details.includes('上次返回时没有读到工作区状态') && !details.includes('上次返回时工作区没有未提交的改动')
         && /工作区还有 \\d+ 个未提交的改动/.test(item.textContent) && item.dataset.tone === 'warn'
         && !details.includes('工作区没有未提交的改动') && details.includes('本次没有提交或合入')
         && (window.__clioraPreviewEvidence.returns.at(-1)?.url || '').includes('worktreeState=unknown') && ${NO_PAGE_OVERFLOW};

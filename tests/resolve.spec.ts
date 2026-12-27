@@ -586,7 +586,7 @@ describe("合并面板", () => {
     const start = screen.getByRole("button", { name: "合并到 main" });
     expect(historyPage).not.toHaveBeenCalled();
     // 检查结论里的数字：带入的提交数。
-    const incoming = () => document.querySelector(".ms-stats .ms-stat strong")?.textContent;
+    const incoming = () => screen.getByRole("tab", { name: /提交/ }).querySelector(".count")?.textContent;
     expect(incoming()).toBe("2");
 
     let finish: (value: unknown) => void = () => {};
@@ -1585,6 +1585,15 @@ describe("合并任务 modal", () => {
       expect(node).toBeTruthy();
       return node!;
     });
+    // 可见文字不再重复数量：总进度只在侧栏；数量留给读屏与悬停。
+    expect(foot.querySelector(".truncate")?.textContent).toBe("全部标记后才能完成合并，标记时会写入并暂存");
+    expect(document.querySelector(".conflict-sidebar-head .count")).toBeNull();
+    expect(screen.getByRole("button", { name: "完成合并" }).className).not.toContain("btn-primary");
+    // 收起文件列表后总进度不在眼前，未解决数改由入口上的危险角标给出。
+    await fireEvent.click(screen.getByRole("button", { name: "收起冲突文件列表" }));
+    expect(screen.getByRole("button", { name: "展开冲突文件列表" }).querySelector(".count.danger")?.textContent).toBe("1");
+    await fireEvent.click(screen.getByRole("button", { name: "展开冲突文件列表" }));
+    expect(document.querySelector(".mp-toggle-files .count")).toBeNull();
     expect(foot.textContent).toContain("已解决 0 / 1 个文件，还有 1 个未解决冲突，不能完成合并");
     expect(document.querySelectorAll(".mp-foot .mp-status")).toHaveLength(1);
     expect(screen.queryByRole("textbox", { name: "合并说明" })).toBeNull();
@@ -1901,12 +1910,13 @@ describe("任务 modal（设置 / 提交范围 / 发布）", () => {
       });
     const noteOf = (container: HTMLElement) => container.querySelector<HTMLDetailsElement>('[data-settings-section="runtime"] details')!;
 
-    it("Git 正常时说明收起，展开后才可见，状态是语义绿", async () => {
+    it("Git 正常时说明收起，展开后才可见，不显示异常标签", async () => {
       const { container } = open(healthyGit);
       await screen.findByRole("dialog");
       const note = noteOf(container);
       expect(note.open, "默认收起").toBe(false);
-      expect(screen.getByText("Git 可用").className).toContain("ok");
+      expect(screen.queryByText("Git 可用"), "正常状态不另加标签").toBeNull();
+      expect(screen.queryByText(/Git 不可用|版本过低|尚未检测/)).toBeNull();
       expect(screen.getByRole("list", { name: "Git 诊断" }).textContent, "诊断列表只有状态").not.toContain("安装");
       const runtimeSection = container.querySelector('[data-settings-section="runtime"]')!;
       expect(runtimeSection.querySelector("textarea"), "运行环境说明不再是常驻文本框").toBeNull();

@@ -1070,9 +1070,8 @@
   let markBlocked = $derived(
     disabled || (hunkMode && effectiveMode !== "whole" && (remaining > 0 || editing !== null)),
   );
-  let footText = $derived(
-    hunkMode && effectiveMode !== "whole" && remaining > 0 ? `已处理 ${done} / ${total} 处` : null,
-  );
+  /** 还没选完时底部不再写一遍计数：剩余处数在标记按钮上，位置在导航里。 */
+  let pendingHunks = $derived(hunkMode && effectiveMode !== "whole" && remaining > 0);
   let footNote = $derived(
     effectiveMode === "whole" || !hunkMode
       ? wholeMarkers
@@ -1083,7 +1082,7 @@
             ? "文件里没有冲突标记，可以直接编辑最终结果后标记。"
             : "整文件编辑：离开此视图时，编辑结果会成为逐处处理的新起点。"
       : remaining > 0
-        ? `已处理 ${done} / ${total} 处。每一处都要明确选择后才能标记。`
+        ? "每一处都要明确选择后才能标记。"
         : pendingElsewhere > 0
           ? "全部冲突已处理。标记前可在「结果预览」里通读一遍。"
           : operation === "revert"
@@ -1362,7 +1361,7 @@
               >
                 <button type="button" class="cr-head-title" onclick={() => { if (!keepEditing()) current = row.hunk; }} aria-label={`冲突 ${row.hunk + 1}`}>
                   <span class="cr-dot" class:ok={Boolean(state)}></span>
-                  <strong>冲突 {row.hunk + 1}</strong><span class="cr-of">/ {total}</span>
+                  <strong>冲突 {row.hunk + 1}</strong>
                 </button>
                 {#if state}
                   <span class="chip current" data-hunk-state="resolved">{choiceLabel(state.choice)}</span>
@@ -1522,19 +1521,7 @@
 
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="cr-foot" use:portal={footTarget} onkeydown={onNavKey}>
-    {#if hunkMode && effectiveMode !== "whole" && done > 0}
-      <div
-        class="cr-progress"
-        role="progressbar"
-        aria-label="本文件冲突处理进度"
-        aria-valuemin={0}
-        aria-valuemax={total}
-        aria-valuenow={done}
-      >
-        <span style={`width:${total > 0 ? (done / total) * 100 : 0}%`}></span>
-      </div>
-    {/if}
-    <span class="cr-foot-note truncate" class:warn={wholeMarkers || navNote !== null} title={navNote ?? footNote}>{navNote ?? footText ?? footNote}</span>
+    <span class="cr-foot-note truncate" class:warn={wholeMarkers || navNote !== null} title={navNote ?? footNote}>{navNote ?? (pendingHunks ? "" : footNote)}</span>
     {#if showNav}
       <div class="cr-nav" role="group" aria-label="冲突导航">
         <button type="button" class="icon-btn sm" aria-label="上一处冲突" title={navPrevHint} onclick={() => go(-1)}>
@@ -1556,9 +1543,9 @@
     {/if}
     <button
       type="button"
-      class="btn btn-sm btn-primary"
+      class={`btn btn-sm ${editing === null ? "btn-primary" : "btn-secondary"}`}
       aria-label="标记编辑结果"
-      title={markBlocked ? markLabel : "把结果写回工作区并标记这个文件为已解决"}
+      title={markBlocked ? (pendingHunks ? `${markLabel}。${footNote}` : markLabel) : "把结果写回工作区并标记这个文件为已解决"}
       disabled={markBlocked}
       onclick={markResolved}
     >

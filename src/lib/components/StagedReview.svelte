@@ -244,8 +244,8 @@
         title="显示或隐藏审阅目录" onclick={() => treeOpen = !treeOpen}>
         <Icon name="folder" size={14} />目录
       </button>
-      <span class="status" role="status" title="按本次提交的全部文件统计，目录筛选不改变审阅范围">
-        {checking ? "核对中 · " : ""}已审阅 {queue.reviewed}/{queue.total}
+      <span class="status" class:done={!checking && queue.remaining === 0} role="status" title="按本次提交的全部文件统计，目录筛选不改变审阅范围">
+        {checking ? "核对中 · " : ""}{#if !checking && queue.remaining === 0}<Icon name="check-circle" size={13} />{/if}已审阅 {queue.reviewed}/{queue.total}
       </span>
       <button
         type="button" class="btn btn-sm" class:btn-secondary={!checked} class:btn-ghost={checked}
@@ -271,13 +271,11 @@
         <span class="rename" title={rename}>{rename}</span>
       {/if}
       {#if file.unstaged !== "none"}
-        <span class="partial">另有未暂存改动，未包含在内</span>
+        <span class="partial"><Icon name="alert" size={13} />另有未暂存改动，未包含在内</span>
       {/if}
     </div>
-    {#if !checking && queue.remaining === 0}
-      <p class="version-warning ok" role="status">本次提交的文件已全部审阅</p>
-    {:else if !checking && atEnd}
-      <p class="version-warning" role="status">已到末尾，还有 {queue.remaining} 个文件未审阅。可用「下一未审阅」从头继续。</p>
+    {#if !checking && atEnd && queue.remaining > 0}
+      <p class="version-warning" role="status">已到末尾，前面还有未审阅的文件。可用「下一未审阅」从头继续。</p>
     {/if}
     {#if diff && !loading && blocked && (!source.marks || incomplete)}
       <p class="version-warning warn" role="status">{blocked}</p>
@@ -328,7 +326,7 @@
     flex-wrap: wrap;
     padding: var(--space-6) var(--space-12);
     background: var(--surface-2);
-    border-block: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
     font-size: var(--text-xs);
   }
   .review-body {
@@ -342,17 +340,12 @@
     color: var(--fg-muted);
     font-weight: var(--weight-medium);
     font-variant-numeric: tabular-nums;
-  }
-  .kind {
     display: inline-flex;
     align-items: center;
-    height: var(--control-pill);
-    padding: 0 var(--space-8);
-    border-radius: var(--radius-pill);
-    background: var(--surface-3);
-    color: var(--fg-muted);
-    font-weight: var(--weight-medium);
+    gap: var(--space-4);
   }
+  .status.done { color: var(--success-text); }
+  .kind { color: var(--fg-muted); }
   .rename {
     max-width: 46%;
     color: var(--fg-muted);
@@ -364,11 +357,8 @@
   .partial {
     display: inline-flex;
     align-items: center;
-    height: var(--control-pill);
-    padding: 0 var(--space-8);
-    border-radius: var(--radius-pill);
-    background: var(--accent-soft);
-    color: var(--accent-text);
+    gap: var(--space-4);
+    color: var(--warning-text);
     font-weight: var(--weight-medium);
   }
   .version-warning {
@@ -379,10 +369,6 @@
     font-size: var(--text-xs);
     line-height: var(--leading-normal);
     color: var(--fg-muted);
-  }
-  .version-warning.ok {
-    background: var(--success-soft);
-    color: var(--success-text);
   }
   .version-warning.warn {
     background: var(--warning-soft);

@@ -10,7 +10,7 @@
  *   这些颜色由 --<名>-sat / --<名>-light 在元素上与 --hue 合成。
  * - 交互对（ui）阈值 3:1：既包含标示交互状态的语义色（焦点环、强调、危险/
  *   信息/警告），也包含可交互控件的自身边界令牌 --control-border /
- *   --control-border-hover——表单控件、次级按钮与可点击的 bordered 行只靠这条
+ *   --control-border-hover——表单控件与可点击的 bordered 行只靠这条
  *   1px 边界与所在表面区分，因此它们是 R14「交互元素边界」的验收对象。
  *   --accent 同时承担「已选中/正在编辑」控件的状态边界（如合并方式卡片的
  *   aria-checked 态），所以它不只对 --surface/--bg 校验，也对 --surface-2 /
@@ -198,7 +198,7 @@ const UI_PAIRS = [
 ];
 
 /**
- * 控件边界（R20）：输入框、次级按钮与可点击的 bordered 行只靠 --control-border 这条 1px 线
+ * 控件边界（R20）：输入框与可点击的 bordered 行只靠 --control-border 这条 1px 线
  * 与所在表面区分，按 WCAG 1.4.11 非文本对比度对各级表面都要求 ≥ 3:1。
  * 悬停态边界必须比静止态对所在表面更明显。
  */
@@ -227,6 +227,28 @@ const SELECTED_ROW_BADGES = [
   ["add-fg", "add-bg"],
   ["del-fg", "del-bg"],
 ];
+
+/**
+ * 共享控件的浅底（components.css）：次级按钮的半透明底、普通计数的灰字和文件状态字母。
+ * 按钮不描边，靠浅底与文字识别，因此静止、悬停与不可用三档文字都按正文阈值判定；
+ * 它们会落在任意一级表面上，逐个表面合成。状态字母另外判定悬停行与选中行。
+ */
+const CONTROL_BASES = ["bg", "surface", "surface-2", "surface-3", ...WORKBENCH_SURFACES];
+const CONTROL_STACKS = [
+  { fg: "fg", layers: ["control-fill"], site: ".btn-secondary" },
+  { fg: "fg", layers: ["control-fill-hover"], site: ".btn-secondary:hover" },
+  { fg: "fg-subtle", layers: ["hover"], site: ".btn-secondary:disabled" },
+  { fg: "fg-subtle", layers: ["hover"], site: ".count（悬停行）" },
+];
+const STATUS_MARKS = [
+  ["add-fg", "success", ".st-add"],
+  ["warning-text", "warning", ".st-mod"],
+  ["del-fg", "danger", ".st-del"],
+  ["purple", "purple", ".st-ren"],
+  ["info-text", "info", ".st-new"],
+  ["fg-muted", "fg-subtle", ".st"],
+];
+const STATUS_ROW_LAYERS = [[], ["hover"], [SELECTED_ROW_LAYER]];
 
 /** 代码文字的前景：全部语法色、无高亮时的 --fg，以及 .tk-inserted/.tk-deleted/.tk-changed。 */
 const SYNTAX_FOREGROUNDS = ["keyword", "string", "string-expression", "constant", "function", "parameter", "comment", "punctuation", "link"].map(
@@ -343,6 +365,12 @@ const REVIEW_STACKS = [
 /** 叠层比例的唯一来源：这些声明必须引用令牌，写死百分比门禁就和渲染脱节了。 */
 const LAYER_SOURCE_RULES = [
   { file: "base.css", selector: "::selection", pattern: /var\(--accent\) var\(--selection-mix\)/ },
+  { file: "components.css", selector: ".btn-secondary", pattern: /background:\s*var\(--control-fill\)[\s\S]*color:\s*var\(--fg\)/ },
+  { file: "components.css", selector: ".btn-secondary:disabled", pattern: /background:\s*var\(--hover\)[\s\S]*color:\s*var\(--fg-subtle\)/ },
+  { file: "components.css", selector: ".count", pattern: /color:\s*var\(--fg-subtle\)/ },
+  ...[["st-add", "success"], ["st-mod", "warning"], ["st-del", "danger"], ["st-ren", "purple"], ["st-new", "info"]].map(([mark, token]) => (
+    { file: "components.css", selector: `.${mark}`, pattern: new RegExp(`var\\(--${token}\\) var\\(--status-mix\\)`) }
+  )),
   { file: "components.css", selector: ".code ::selection", pattern: /color:\s*var\(--fg\)/ },
   { file: "components.css", selector: ".cr-half.ours .mk", pattern: /var\(--info\) var\(--mark-mix\)/ },
   { file: "components.css", selector: ".cr-half.theirs .mk", pattern: /var\(--purple\) var\(--mark-mix\)/ },
@@ -845,6 +873,19 @@ function main() {
       }
       for (const [fgName, badge] of SELECTED_ROW_BADGES) {
         judgeStack(`${theme}/selected --${fgName} on --${badge}`, fgName, [base, SELECTED_ROW_LAYER, badge], MIN_TEXT, "selected");
+      }
+    }
+    for (const base of CONTROL_BASES) {
+      for (const { site, fg, layers } of CONTROL_STACKS) {
+        judgeStack(`${theme}/control ${site} --${fg}`, fg, [base, ...layers], MIN_TEXT, "control");
+      }
+    }
+    judgeStack(`${theme}/control .segmented 选中项的 .count --fg-subtle`, "fg-subtle", ["segmented-active-bg"], MIN_TEXT, "control");
+    for (const base of SELECTED_ROW_BASES) {
+      for (const row of STATUS_ROW_LAYERS) {
+        for (const [fg, token, site] of STATUS_MARKS) {
+          judgeStack(`${theme}/control ${site} --${fg}`, fg, [base, ...row, { token, mix: "status-mix" }], MIN_TEXT, "control");
+        }
       }
     }
     for (const { site, layers } of CODE_STACKS) {

@@ -28,7 +28,7 @@
 .review-progress.done { color: var(--success-text); }
 .review-progress.done .review-progress-bar > span { background: var(--success); }
 .review-head .task-tag.warn { display: inline-flex; align-items: center; gap: var(--space-2); background: var(--warning-soft); color: var(--warning-text); }
-.review-comments-toggle .count { height: var(--control-h-16); min-width: 16px; padding: 0 var(--space-4); font-size: var(--text-xs); }
+.review-comments-toggle .count { height: var(--control-h-16); }
 .review-comments-toggle[aria-expanded="true"] { background: var(--active); color: var(--fg); }
 
 /* 详情浮层：头部（任务范围 + 来源身份）与完成栏（全部状态 + 说明）共用。只读信息，点开才看。 */
@@ -305,7 +305,7 @@
   color: var(--fg-muted); font-size: var(--text-xs); font-weight: var(--weight-semibold);
 }
 .review-comment-group-head > .truncate { flex: 1; min-width: 0; font-family: var(--mono); }
-.review-comment-group-head > .count { flex: none; padding: 0 var(--space-4); border-radius: var(--radius-xs); background: var(--surface-3); font-variant-numeric: tabular-nums; }
+.review-comment-group-head > .count { flex: none; }
 .review-comment-card { background: var(--surface); }
 .review-comment-card:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 .review-comment-card.focused { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }

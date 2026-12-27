@@ -25,6 +25,10 @@ if (has("--help") || has("-h")) {
     "  --shots-only       只生成和检查截图",
     "  --projects         限定到项目管理场景和截图",
     "  --workbench        多仓工作台交互、双主题和双尺寸图集",
+    "  --pages            经典布局与工作台的全部页面、弹窗截图（只截图，不跑场景）",
+    "  --views <片段,…>   只采名称包含这些片段的页面，配合 --pages",
+    "  --targets <组合,…> 只采这些主题与尺寸，例如 dark:900x600，配合 --pages",
+    "  --layout-report    工具栏折行与内部溢出只记录不判失败，用于采集改动前基线",
     "  --full             生成完整的截图矩阵",
     "  --out <目录>       指定报告与截图目录",
     "  --workflow <id>    指定验证批次",
@@ -45,13 +49,14 @@ const readArg = (name, fallback) => {
  * 不要借某个实现 task 的名义归档。
  */
 const workbench = has("--workbench");
-if (workbench && has("--projects")) throw new Error("请选择 --workbench 或 --projects 中的一种图集");
+const pages = has("--pages");
+if ([workbench, pages, has("--projects")].filter(Boolean).length > 1) throw new Error("请选择 --workbench、--projects 或 --pages 中的一种图集");
 const IDENTITY = {
   workflow: readArg(
     "--workflow",
-    workbench ? "2026-12-26-workbench-polish" : has("--projects") ? "2026-11-20-project-ui-ux-optimization" : "2026-11-13-modern-ui-ux-redesign",
+    pages ? "2026-12-27-ui-simplification" : workbench ? "2026-12-26-workbench-polish" : has("--projects") ? "2026-11-20-project-ui-ux-optimization" : "2026-11-13-modern-ui-ux-redesign",
   ),
-  task: readArg("--task", workbench || has("--projects") ? "delivery" : "T6"),
+  task: readArg("--task", workbench || pages || has("--projects") ? "delivery" : "T6"),
 };
 let base = readArg("--base", null);
 const explicitOut = has("--out");
@@ -61,7 +66,7 @@ const outDir = explicitOut
   : fs.mkdtempSync(path.join(os.tmpdir(), "twiglane-ui-verification-"));
 const only = readArg("--only", workbench ? "工作台：" : has("--projects") ? "项目：" : null);
 const skipShots = has("--skip-shots");
-const shotsOnly = has("--shots-only");
+const shotsOnly = has("--shots-only") || pages;
 if (skipShots && shotsOnly) throw new Error("--skip-shots 和 --shots-only 只能选一个");
 const startedAt = new Date();
 /** 终端与 report 里展示路径：仓库内的写相对路径，临时目录写绝对路径。 */
@@ -120,7 +125,7 @@ const report = {
   scenarios: { skipped: shotsOnly, total: 0, passed: 0, failed: 0, failures: [], exitCode: null, output: "" },
   shots: { manifest: null, workflow: null, task: null, nature: null, capturedAt: null, fresh: false, groups: {}, files: 0, exitCode: null },
   // 截图时逐张做的布局与可达性检查：页面级横向溢出、关键操作裁切、按 Tab 时焦点是否可见。
-  checks: { overflow: null, clipped: null, focus: null },
+  checks: { overflow: null, clipped: null, layout: null, focus: null },
   limits: [
     "浏览器 + mock 数据：不代表真实 Git 行为、桌面 WebView、安装包或其它平台。",
     has("--projects") ? "项目模式只验证项目导航、草稿和关联快照；不验证审查协议或系统深链往返。" : "审查场景的 Cliora 深链、回执、意见交接与返回都由 scripts/ui-preview/mock-deep-link.ts 与 mock-api.ts 模拟（只写 window.__clioraPreviewEvidence），只证明界面接线、状态与文案；系统 scheme 路由、原生协议与两端实机联动不在这里验证，由 tests/cliora-integration.spec.ts、Rust 测试与实机记录覆盖。",
@@ -185,7 +190,7 @@ try {
       try {
         const previous = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
         if (previous.workflow === IDENTITY.workflow && previous.task === IDENTITY.task) previousFiles = previous.shots
-          .filter((shot) => (workbench ? shot.group === "workbench" : shot.group !== "workbench" && (!has("--projects") || shot.group === "projects")) && /^after\/(dark|light)-\d+x\d+-[a-z0-9-]+\.png$/.test(shot.file))
+          .filter((shot) => (pages ? !has("--views") && !has("--targets") : workbench ? shot.group === "workbench" : shot.group !== "workbench" && (!has("--projects") || shot.group === "projects")) && /^after\/(dark|light)-\d+x\d+-[a-z0-9-]+\.png$/.test(shot.file))
           .map((shot) => shot.file);
       } catch { /* An incomplete prior gallery has no file list to clean up. */ }
     }
@@ -195,6 +200,7 @@ try {
       "scripts/ui-preview/baseline-shots.mjs",
       ...(has("--projects") ? ["--projects"] : []),
       ...(workbench ? ["--workbench"] : []),
+      ...(pages ? ["--pages", "--views", readArg("--views", ""), "--targets", readArg("--targets", "")] : []),
       "--base", base,
       // 身份只由 runner 提供：截图脚本没有默认工作流，manifest 不允许出现别的批次。
       "--workflow", IDENTITY.workflow,
@@ -230,6 +236,13 @@ try {
       const clipMeasured = shotList.filter((shot) => Array.isArray(shot.clippedActions));
       const clipped = clipMeasured.filter((shot) => shot.clippedActions.length > 0).map((shot) => shot.file + "：" + shot.clippedActions.join(" / "));
       report.checks.clipped = { measured: clipMeasured.length, of: shotList.length, clipped };
+      // 工具栏折行与内部溢出：--pages 判失败，其余图集只写进报告，不改变它们原有的通过条件。
+      const layout = shotList.flatMap((shot) => (shot.layoutIssues ?? []).map((issue) => `${shot.file}：${issue.kind} ${issue.where} ${issue.detail}`));
+      report.checks.layout = { measured: shotList.filter((shot) => Array.isArray(shot.layoutIssues)).length, of: shotList.length, gated: pages && !has("--layout-report"), issues: layout };
+      if (layout.length > 0) console.log("布局问题 " + layout.length + " 项：\n" + layout.join("\n"));
+      if (report.checks.layout.gated && layout.length > 0) failures.push("工具栏折行或内部溢出 " + layout.length + " 项，见 checks.layout");
+      report.shots.skipped = manifest.skipped ?? [];
+      if (pages && report.shots.skipped.length > 0) failures.push("有页面没有采到：" + report.shots.skipped.map((item) => `${item.target} ${item.view}（${item.reason}）`).join("；"));
       if (!has("--projects")) {
         if (measured.length !== shotList.length) failures.push("有截图没有记录横向溢出检查");
         if (overflowing.length > 0) failures.push("页面级横向溢出：" + overflowing.join("；"));
@@ -237,7 +250,7 @@ try {
         if (clipped.length > 0) failures.push("关键操作被裁切：" + clipped.join("；"));
         const focusChecks = Array.isArray(manifest.focusChecks) ? manifest.focusChecks : [];
         report.checks.focus = focusChecks;
-        if (focusChecks.length === 0) failures.push("manifest 没有焦点可见性检查记录");
+        if (!pages && focusChecks.length === 0) failures.push("manifest 没有焦点可见性检查记录");
         for (const check of focusChecks) {
           if (check.focused === 0) failures.push(`焦点检查没有拿到任何焦点：${check.theme}-${check.size} ${check.surface}`);
           if (check.hidden.length > 0) failures.push(`焦点不可见：${check.theme}-${check.size} ${check.surface}：${check.hidden.join(" / ")}`);

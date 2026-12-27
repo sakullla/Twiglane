@@ -20,6 +20,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { LAYOUT_PROBE, SETTLED, pageViews } from "./page-shots.mjs";
 
 const args = process.argv.slice(2);
 const readArg = (name, fallback) => {
@@ -28,6 +29,10 @@ const readArg = (name, fallback) => {
 };
 const projectsOnly = args.includes("--projects");
 const workbench = args.includes("--workbench");
+const pagesOnly = args.includes("--pages");
+/** 只对 --pages 生效：按 view 名片段和「主题:尺寸」缩小范围，便于改动后快速复采。 */
+const viewFilter = readArg("--views", "").split(",").map((item) => item.trim()).filter(Boolean);
+const targetFilter = readArg("--targets", "").split(",").map((item) => item.trim()).filter(Boolean);
 const full = args.includes("--full");
 /** 批次身份只能由调用方给：这里没有默认工作流，也不会替调用方猜。 */
 const workflowId = readArg("--workflow", "").trim();
@@ -309,7 +314,7 @@ async function openRepository(cdp, sessionId, ready, label) {
  * 真实指针点击（CDP Input）：截图前的视图切换用它，输入方式按指针算，
  * 应用随后自动聚焦的列表不会因为沿用键盘模式而在图里画出焦点环。只点可见、在活动视图里的那个元素。
  */
-async function pointerClick(cdp, sessionId, selector) {
+async function pointerClick(cdp, sessionId, selector, button = "left") {
   const point = await evaluate(cdp, sessionId, `(() => {
     const el = [...document.querySelectorAll(${JSON.stringify(selector)})].find((item) => !item.closest('[inert]') && item.getBoundingClientRect().width > 0);
     if (!el) return null;
@@ -320,7 +325,7 @@ async function pointerClick(cdp, sessionId, selector) {
   if (!point) throw new Error("找不到可点击的元素：" + selector);
   await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: point.x, y: point.y }, sessionId);
   for (const type of ["mousePressed", "mouseReleased"]) {
-    await cdp.send("Input.dispatchMouseEvent", { type, x: point.x, y: point.y, button: "left", clickCount: 1 }, sessionId);
+    await cdp.send("Input.dispatchMouseEvent", { type, x: point.x, y: point.y, button, clickCount: 1 }, sessionId);
   }
 }
 
@@ -640,6 +645,46 @@ async function captureWorkbench(cdp, sessionId, shot, focusCheck) {
   await focusCheck("overview");
 }
 
+/** 经典布局与工作台的全部页面和弹窗。单页打不开时记入 skipped 并继续，最后由 runner 判失败。 */
+async function capturePages(cdp, sessionId, theme, target, shot, manifest) {
+  await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `try { localStorage.clear(); localStorage.setItem("preview-theme", ${JSON.stringify(theme)}); } catch (error) {}`,
+  }, sessionId);
+  const ready = (condition, label) => waitFor(cdp, sessionId, condition, label);
+  const run = (expression) => evaluate(cdp, sessionId, expression);
+  const context = {
+    ready,
+    evaluate: run,
+    pointer: (selector) => pointerClick(cdp, sessionId, selector),
+    rightClick: (selector) => pointerClick(cdp, sessionId, selector, "right"),
+    command: (text, selector) => openCommand(cdp, sessionId, text, selector),
+    menuItem: async (text) => {
+      const found = await run(`(() => { const item = [...document.querySelectorAll('.context-item')].find((el) => el.textContent.includes(${JSON.stringify(text)})); item?.setAttribute('data-shot-item', ''); return !!item; })()`);
+      if (!found) throw new Error("菜单里没有：" + text);
+      await pointerClick(cdp, sessionId, "[data-shot-item]");
+    },
+  };
+  // 首次访问要等 Vite 转换全部模块，机器繁忙时会超过单页等待上限，先预热一次。
+  await navigate(cdp, sessionId, base + "/");
+  await waitFor(cdp, sessionId, "!!document.querySelector('.welcome')", "预览首次加载", 90_000);
+  for (const item of pageViews(context)) {
+    if (viewFilter.length && !viewFilter.some((part) => item.view.includes(part))) continue;
+    const query = [item.params, item.layout === "workbench" ? "experimentalWorkbench=on" : ""].filter(Boolean).join("&");
+    try {
+      cdp.events = [];
+      await navigate(cdp, sessionId, base + "/?" + query);
+      await item.run();
+      // 指针停在按钮上会带出悬停样式和提示，截图前移到左上角。
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1 }, sessionId);
+      await waitFor(cdp, sessionId, SETTLED, "加载提示消失", 15_000);
+      await shot(item.view, item.layout, item.state);
+    } catch (error) {
+      manifest.skipped.push({ view: item.view, group: item.layout, target, reason: error.message });
+      console.log("跳过", target, item.view, error.message);
+    }
+  }
+}
+
 async function main() {
   // 身份只许成套给：只有一半的 workflow/task 说明调用方拼错了参数，不能拿它生成一份半新半空的 manifest。
   if (identity.source === "cli" && (!identity.workflow || !identity.task)) {
@@ -689,7 +734,10 @@ async function main() {
       data: workbench ? "多仓工作台、三个标签、60 个项目成员与 70 个变更文件" : projectsOnly ? "?projects=1/missing：60 个项目成员、长名称、同名路径、收藏、外机/缺源快照与项目外仓库" : "scripts/ui-preview/mock-api.ts + mock-files.ts + samples.ts（与 01 基线同一组数据）",
       worker: "预览页的 Markdown 解析在工作线程里进行；失败态由 ?remote= / ?commit= / ?doc= / ?search= 参数进入",
     },
-    groups: workbench ? { workbench: "改动、历史、总览和快进明细在两种主题和两种窗口下分别采集" } : {
+    groups: pagesOnly ? {
+      classic: "经典布局的页面、弹层与弹窗",
+      workbench: "多仓工作台的总览、页面与主要弹窗",
+    } : workbench ? { workbench: "改动、历史、总览和快进明细在两种主题和两种窗口下分别采集" } : {
       ...(projectsOnly || !full ? { projects: "桌面展示项目管理和项目外仓库，窄窗口展示候选选择和来源失效；每个状态采集一次" } : {}),
       baseline: "changes/history/files/settings/merge 在深浅 × 1280×840/900×600 四种组合都采；start/worktree/composer 按代表组合分摊",
       review: "review/review-comment/review-sources：顶级「审查」视图（mock 深链进入），深浅主题 × 1280×840 与 900×600 各一张",
@@ -698,7 +746,7 @@ async function main() {
         "关键失败/未知状态：sync-unchecked/sync-stale/commit-error/commit-push-error/doc-error/doc-large/" +
         "search-error/filter-error/find-error/review-error/review-feedback-error/review-return-unknown/history-final-error，逐张对应需求",
     },
-    profile: workbench ? "workbench" : full && !projectsOnly ? "full" : "curated",
+    profile: pagesOnly ? "pages" : workbench ? "workbench" : full && !projectsOnly ? "full" : "curated",
     shots: [],
     // 键盘焦点可见性：每种主题 × 尺寸在工作区与审查工作台里真实按 Tab，逐个记录拿到焦点的控件是否画出了焦点指示。
     focusChecks: [],
@@ -730,6 +778,10 @@ async function main() {
           sessionId,
         );
         const target = `${theme}:${size.label}`;
+        if (targetFilter.length && !targetFilter.includes(target)) {
+          await cdp.send("Target.closeTarget", { targetId });
+          continue;
+        }
         const wants = (view) => full || representative[target].includes(view);
         const shouldCaptureFailure = (view) => full || customFailureTargets ? failureTargets.has(target) : wants(view);
         const skipped = manifest.skipped;
@@ -749,9 +801,10 @@ async function main() {
             throw new Error(`${view}: paint not ready ${JSON.stringify(paint)}`);
           }
           const overflow = await evaluate(cdp, sessionId, "Math.max(0, document.documentElement.scrollWidth - innerWidth)");
-          if ((projectsOnly || !full) && overflow > 1) throw new Error(`${view}: horizontal overflow ${overflow}px`);
+          if ((projectsOnly || !full) && !pagesOnly && overflow > 1) throw new Error(`${view}: horizontal overflow ${overflow}px`);
           const clipped = await evaluate(cdp, sessionId, CLIPPED_ACTIONS);
-          if (!projectsOnly && !full && clipped.length > 0) throw new Error(`${view}: 关键操作被裁切 ${JSON.stringify(clipped)}`);
+          const layoutIssues = await evaluate(cdp, sessionId, LAYOUT_PROBE);
+          if (!projectsOnly && !pagesOnly && !full && clipped.length > 0) throw new Error(`${view}: 关键操作被裁切 ${JSON.stringify(clipped)}`);
           const image = await cdp.send("Page.captureScreenshot", { format: "png" }, sessionId);
           const buffer = Buffer.from(image.data, "base64");
           const file = `${theme}-${size.label}-${view}.png`;
@@ -768,11 +821,12 @@ async function main() {
             ...(projectsOnly ? { paint } : {}),
             horizontalOverflow: overflow,
             clippedActions: clipped,
+            layoutIssues,
             bytes: buffer.length,
             sha256: crypto.createHash("sha256").update(buffer).digest("hex"),
           });
           const errors = [...consoleErrors(cdp, sessionId), ...runtimeExceptions(cdp, sessionId)];
-          if ((projectsOnly || workbench) && errors.length) throw new Error(`${view}: ${JSON.stringify(errors)}`);
+          if ((projectsOnly || workbench || pagesOnly) && errors.length) throw new Error(`${view}: ${JSON.stringify(errors)}`);
           console.log("captured", file, `group=${group}`, errors.length > 0 ? `控制台错误 ${errors.length} 条` : "");
         };
 
@@ -863,8 +917,9 @@ async function main() {
             }
           }
         };
-        if (projectsOnly || workbench) {
-          if (workbench) await captureWorkbench(cdp, sessionId, shot, focusCheck);
+        if (projectsOnly || workbench || pagesOnly) {
+          if (pagesOnly) await capturePages(cdp, sessionId, theme, target, shot, manifest);
+          else if (workbench) await captureWorkbench(cdp, sessionId, shot, focusCheck);
           else await captureProjects();
           await cdp.send("Target.closeTarget", { targetId });
           continue;

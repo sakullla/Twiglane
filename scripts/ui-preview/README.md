@@ -29,6 +29,7 @@ curl -s http://127.0.0.1:1430/__ui-preview/health
   - `?recent=many`、`?recent=empty`、`?git=missing`、`?merge=conflict`、`?filter=truncated`、`?filter=error`、`?search=error` 等按异常状态展开。`?filter=error` 让树过滤的全仓补齐整体失败（说明里给「重试补齐」），`?search=error` 让全仓库文本搜索与文件内查找都失败（各自给出「重试搜索 / 重新读取目录」与「重试查找 / 重新读取文件」）。
 - `mock-files.ts` / `samples.ts`：目录、文档与差异样例。`README.md` 覆盖中文标题、同名重复标题、GFM 表格、只读任务列表、相对/缺失/外链、本地图片与远程图片占位。
 - `baseline-shots.mjs` 驱动 Chrome 截取精选图集，包含起始页、改动、历史、审查工作台、工作区、提交、合并、设置、Markdown、项目与关键失败状态。改动、历史、文件、设置、合并，审查组（`review`：工作台、原位意见编辑展开态、多来源菜单）与审查失败态（`review-error`、`review-feedback-error`）在深浅 × 1280×840/900×600 四种组合里都采。每张图都记录页面级横向溢出（`horizontalOverflow`）与关键操作裁切（`clippedActions`）；每种组合还在工作区与审查工作台里真实按 Tab，把焦点是否可见写进 manifest 的 `focusChecks`。命令面板走标题栏搜索框（品牌标识只是标识，不再打开命令面板）。覆盖深浅主题和 1280×840、900×600 两种窗口。加 `--full` 复跑原来的主题尺寸矩阵，或用 `--failure-targets dark:1280x840,light:900x600` 指定失败态组合。输出 `index.html` 与逐图记录尺寸和 SHA-256 的 `manifest.json`。
+- `page-shots.mjs`：`--pages` 的页面清单，以及工具栏折行与内部溢出检查。
 - 审查（cliora）来源：`?cliora=1` 由 `mock-deep-link.ts` 模拟一条带起点的审查深链，`?cliora=nobase` 不带起点，
   `?cliora=multi` 先后给出两条（附属 worktree 与主检出），用来看来源菜单与切换。`?feedback=fail` 让意见交接准备失败，
   `?return=unknown` 让返回时工作区状态为 unknown。来源快照带 `acceptedAt`；提交成功后按当前来源记一个待复核的提交结果。
@@ -111,6 +112,25 @@ node scripts/run-ui-verification.mjs --shots-only
    runner 还把逐张的横向溢出、关键操作裁切与焦点可见检查汇总进 report 的 `checks`，缺记录或有问题都判为 failed。
 
 用 `--help` 查看参数。`--skip-shots` 只跑场景，`--full` 展开截图矩阵，`--only <场景名片段>` 只跑匹配的场景、`--base` 换地址、`--out <目录>` 归档证据（例如 `--out /tmp/twiglane-ai-coding-ui`）、`--workflow <id>`/`--task <id>` 覆盖 manifest 身份（跨 task 的交付图集用 `--task delivery`）。runner 会核对场景与截图两个子进程的退出码、本次新写出的 `capturedAt`、manifest 的 workflow 身份与逐张截图文件；零场景、子失败或沿用旧 manifest 都判为 failed 并非 0 退出。
+
+### 全页面图集（改动前后对照）
+
+```bash
+node scripts/run-ui-verification.mjs --pages --out /tmp/twiglane-pages
+node scripts/run-ui-verification.mjs --pages --views dialog-reset,overview --targets dark:900x600 --out /tmp/twiglane-sample
+```
+
+`--pages` 只截图，不跑场景。它在深浅主题与 1280×840、900×600 下采集经典布局和工作台的起始页（有无最近仓库）、改动、历史、
+文件、标签、审查、合并、设置、终端、命令面板、分支弹层，以及总览、项目管理、活动日志和主要弹窗，共 216 张。
+页面清单在 `page-shots.mjs`，每一项都从空的 localStorage 开始，可以单独复采。有页面打不开时判失败，并写明是哪一页。
+
+三套图集都把以下布局问题逐张写进 manifest 的 `layoutIssues` 和 report 的 `checks.layout`：
+
+- `toolbar-rows`：登记的工具栏折成多行；
+- `clipped-control`：控件被 `overflow: hidden` 的容器裁掉超过 4px；
+- `inner-scroll`：不该横向滚动的容器出现横向滚动。
+
+`--pages` 遇到这些问题判失败，其他图集只记录。采集改动前基线时加 `--layout-report`，同样只记录。
 
 ### 采集不到时的写法
 

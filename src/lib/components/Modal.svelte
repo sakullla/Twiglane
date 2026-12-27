@@ -45,6 +45,7 @@
   interface Props {
     title: string;
     titleId: string;
+    /** 只在 danger / warning 弹窗的标题前显示；普通弹窗只用文字标题。 */
     icon?: IconName;
     tone?: "default" | "danger" | "warning";
     size?: "sm" | "md" | "lg" | "xl";
@@ -233,7 +234,7 @@
     bind:this={card}
   >
     <header class="modal-head">
-      {#if icon}
+      {#if icon && tone !== "default"}
         <span class={`modal-icon tone-${tone}`}><Icon name={icon} size={18} /></span>
       {/if}
       <div class="modal-titles">

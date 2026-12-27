@@ -1,6 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { describe, expect, it, vi } from "vitest";
-import { ICONS } from "../src/lib/icons";
 import type { FileEntryRequest, FileEntryResult } from "../src/lib/types";
 
 import FileOperationDialog, {
@@ -35,11 +34,6 @@ function submitButton(): HTMLButtonElement {
 
 async function type(inputSelector: string, value: string) {
   await fireEvent.input(document.querySelector(inputSelector)!, { target: { value } });
-}
-
-/** 标题行的图标语义：新建文件与新建目录不能共用同一个图标。 */
-function modalIconPaths(): string[] {
-  return [...document.querySelectorAll(".modal-icon svg path")].map((path) => path.getAttribute("d") ?? "");
 }
 
 describe("文件操作表单的纯校验", () => {
@@ -97,13 +91,13 @@ describe("新建文件与目录", () => {
     await waitFor(() => expect(p.onClose).toHaveBeenCalled());
   });
 
-  it("目录行上新建文件：说明、图标、占位符与提交参数都按文件", async () => {
+  it("目录行上新建文件：说明、占位符与提交参数都按文件", async () => {
     const p = props({ action: "createFile", path: "src/lib", kind: "directory" });
     render(FileOperationDialog, { props: p as never });
     const dialog = screen.getByRole("dialog", { name: "新建文件" });
     expect(dialog.textContent).toContain("在 src/lib 下新建空文件");
     expect(dialog.textContent).not.toContain("新建空目录");
-    expect(modalIconPaths()).toEqual(ICONS.file);
+    expect(document.querySelector(".modal-icon"), "普通弹窗靠标题区分，不带装饰图标").toBeNull();
     const input = document.querySelector<HTMLInputElement>("[data-entry-input='name']")!;
     expect(input.placeholder).toBe("例如 notes.md");
 
@@ -118,13 +112,12 @@ describe("新建文件与目录", () => {
     }));
   });
 
-  it("目录行上新建目录：说明、图标与提交参数都按目录", async () => {
+  it("目录行上新建目录：说明与提交参数都按目录", async () => {
     const p = props({ action: "createDirectory", path: "src/lib", kind: "directory" });
     render(FileOperationDialog, { props: p as never });
     const dialog = screen.getByRole("dialog", { name: "新建目录" });
     expect(dialog.textContent).toContain("在 src/lib 下新建空目录");
     expect(dialog.textContent).not.toContain("新建空文件");
-    expect(modalIconPaths()).toEqual(ICONS["folder-plus"]);
     const input = document.querySelector<HTMLInputElement>("[data-entry-input='name']")!;
     expect(input.placeholder).toBe("例如 components");
 

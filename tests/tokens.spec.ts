@@ -167,6 +167,32 @@ describe("主题与无障碍契约", () => {
     expect(layout).toMatch(/@media \(max-width:\s*960px\)\s*\{[^}]*\.shell-workbench \.titlebar-context \.project-chip \.select-menu-trigger\s*\{[^}]*max-width:/);
   });
 
+  it("次级按钮不描边，普通计数不带底色，文件状态只留淡底", () => {
+    const secondary = rule(components, ".btn-secondary");
+    expect(secondary).toMatch(/background:\s*var\(--control-fill\)/);
+    expect(secondary).toMatch(/border-color:\s*var\(--control-fill-edge\)/);
+    expect(secondary).not.toMatch(/box-shadow/);
+    for (const pattern of [/:root,\s*\[data-theme="light"\]\s*\{([^}]*)\}/, /\[data-theme="dark"\]\s*\{([^}]*)\}/]) {
+      expect(theme(pattern).get("--control-fill-edge")).toBe("transparent");
+    }
+    expect(clean(tokens), "增强对比度时恢复边线").toMatch(/prefers-contrast: more[\s\S]*--control-fill-edge:\s*var\(--control-border\)/);
+
+    const review = read("review.css");
+    for (const [sheet, selector] of [
+      [components, "\n.count"], [components, ".file-group .count"], [components, ".file-dir .count"],
+      [components, ".view-switcher .count"], [components, "\n.stash-count-badge"], [components, "\n.fp-count"], [components, "\n.search-count"], [review, ".review-comment-group-head > .count"],
+    ] as const) {
+      expect(rule(sheet, selector), selector).not.toMatch(/background/);
+    }
+    for (const tone of ["danger", "warning"]) {
+      expect(clean(components)).toMatch(new RegExp(`\\.count\\.${tone} \\{ background: var\\(--${tone}-soft\\)`));
+    }
+    for (const mark of ["st-add", "st-mod", "st-del", "st-ren", "st-new"]) {
+      expect(rule(components, `\n.${mark}`), mark).toMatch(/var\(--status-mix\), transparent/);
+    }
+    expect(rule(components, "\n.st-con"), "冲突保持实底").toMatch(/background:\s*var\(--danger\)/);
+  });
+
   it("pin 图标、禁用按钮边线与状态栏等宽数字契约完备", () => {
     expect(ICONS.pin.length).toBeGreaterThan(0);
     expect(rule(components, '.btn[aria-disabled="true"], .btn:disabled')).toMatch(/border-color:\s*var\(--border-strong\)/);

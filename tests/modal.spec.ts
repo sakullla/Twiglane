@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/sv
 import { createRawSnippet, tick } from "svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import CommandPalette from "../src/lib/components/CommandPalette.svelte";
+import ConfirmDialog from "../src/lib/components/ConfirmDialog.svelte";
 import Modal, { openModalCount } from "../src/lib/components/Modal.svelte";
 import PublishModal from "../src/lib/components/PublishModal.svelte";
 import SettingsModal from "../src/lib/components/SettingsModal.svelte";
@@ -222,9 +223,9 @@ describe("关闭后的焦点去处", () => {
 });
 
 /**
- * 任务弹窗共用同一个 Modal 外壳：头部（图标 + 标题 + 关闭）与底部（次要动作 → 取消 → 主操作）
+ * 任务弹窗共用同一个 Modal 外壳：头部（标题 + 关闭，警告与危险弹窗另有图标）与底部（次要动作 → 取消 → 主操作）
  * 的层级对所有弹窗一致。这里用两个真实任务弹窗把 T5 的两处统一钉住：
- * 设置弹窗原来没有头部图标，标题比其他弹窗左移 46px；发布弹窗原来把「取消」放在最左。
+ * 普通弹窗标题都不带装饰图标、从同一列开始；发布弹窗原来把「取消」放在最左。
  */
 describe("命令面板与任务弹层的键盘关闭", () => {
   afterEach(() => cleanup());
@@ -252,7 +253,7 @@ describe("任务弹窗共用外壳", () => {
     expect(openModalCount()).toBe(0);
   });
 
-  it("设置弹窗有头部图标，标题与其他任务弹窗同一列", async () => {
+  it("普通弹窗标题不带装饰图标，与其他任务弹窗同一列", async () => {
     render(SettingsModal, {
       props: {
         theme: "dark" as const,
@@ -269,8 +270,17 @@ describe("任务弹窗共用外壳", () => {
     expect(dialog.getAttribute("data-task-modal")).toBe("settings");
     expect(dialog.getAttribute("aria-labelledby")).toBe("settings-modal-title");
     const head = dialog.querySelector(".modal-head")!;
-    expect(head.children[0].classList.contains("modal-icon"), "图标位在标题之前").toBe(true);
-    expect(head.querySelector(".modal-icon + .modal-titles h2")?.textContent).toBe("设置");
+    expect(head.querySelector(".modal-icon")).toBeNull();
+    expect(head.children[0].matches(".modal-titles"), "标题从最左开始").toBe(true);
+    expect(head.querySelector(".modal-titles h2")?.textContent).toBe("设置");
+  });
+
+  it.each(["danger", "warning"] as const)("%s 确认框保留标题前的提示图标", async (tone) => {
+    render(ConfirmDialog, {
+      props: { title: "放弃修改", titleId: "tone-title", icon: "alert", tone, message: "无法撤销", confirmLabel: "放弃", onConfirm: vi.fn(), onCancel: vi.fn() },
+    });
+    const head = (await screen.findByRole("dialog")).querySelector(".modal-head")!;
+    expect(head.querySelector(`.modal-icon.tone-${tone} + .modal-titles h2`)?.textContent).toBe("放弃修改");
   });
 
   it("发布弹窗底部：次要动作 → 取消 → 主操作，取消不再单独占最左", async () => {

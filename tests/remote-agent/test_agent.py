@@ -6,12 +6,14 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import uuid
 from pathlib import Path
 
 AGENT = Path(__file__).resolve().parents[2] / "remote-agent" / "agent"
+REPLY_TIMEOUT = 30
 
 
 class Client:
@@ -28,7 +30,13 @@ class Client:
         return message["id"]
 
     def receive(self):
-        return json.loads(self.process.stdout.readline())
+        # agent 不再回答时结束它，让步骤失败而不是一直等待。
+        watchdog = threading.Timer(REPLY_TIMEOUT, self.process.kill)
+        watchdog.start()
+        try:
+            return json.loads(self.process.stdout.readline())
+        finally:
+            watchdog.cancel()
 
     def call(self, op, **fields):
         request_id = self.send(op, **fields)
@@ -48,7 +56,57 @@ class Client:
 
 
 class AgentTests(unittest.TestCase):
-    def setUp(self):
+    def run_steps(self, *steps):
+        """依次运行同一场景的步骤。每步重建临时仓库、状态目录与 agent 进程，失败时报告步骤名。"""
+        for step in steps:
+            with self.subTest(step=step.__name__):
+                try:
+                    self.prepare()
+                    step()
+                finally:
+                    self.doCleanups()
+
+    def test_receipts_are_durable_and_never_replayed(self):
+        """写入回执在断线、崩溃和关闭 reflog 后仍可核对，重发不会重复写入。"""
+        self.run_steps(
+            self.write_receipt_reconnect_and_external_changes,
+            self.reflog_disabled_still_confirms_original_commit,
+            self.agent_killed_after_ref_update_can_recover_without_reflog,
+            self.precommit_hook_failure_leaves_original_index_and_head,
+        )
+
+    def test_concurrent_and_external_changes_stop_the_commit(self):
+        """并发写入只有一个成功，校验后的外部改动不会被提交。"""
+        self.run_steps(
+            self.concurrent_clients_only_one_can_use_original_generation,
+            self.external_add_after_validation_is_not_committed,
+            self.external_branch_switch_does_not_write_either_branch,
+        )
+
+    def test_index_writes_touch_only_the_selected_entry(self):
+        """同一路径既有删除又有新内容时，只写入所选的一侧。"""
+        self.run_steps(
+            self.file_replaced_by_directory_stages_only_selected_deletion,
+            self.staged_deletion_with_recreated_file_can_be_reset_or_committed,
+        )
+
+    def test_worktrees_are_identified_exactly(self):
+        """空仓库、附属工作区和特殊路径各自识别，无效目标被拒绝。"""
+        self.run_steps(
+            self.unborn_linked_and_invalid_worktrees,
+            self.worktree_paths_with_literal_newlines,
+        )
+
+    def test_diffs_match_the_selection_and_expire(self):
+        """差异与任务基线一致，越界路径被拒绝，切换选择或外部改动后旧分页失效。"""
+        self.run_steps(
+            self.snapshot_task_net_diff_and_literal_paths,
+            self.baseline_compares_recreated_untracked_file_to_its_original_blob,
+            self.new_selection_supersedes_diff_while_git_is_computing,
+            self.paged_diff_invalidated_on_switch_or_external_change,
+        )
+
+    def prepare(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()
@@ -79,7 +137,7 @@ class AgentTests(unittest.TestCase):
         snapshot = (client or self.client).result("open", path=str(self.root))
         return {key: snapshot[key] for key in ("repo", "generation")}
 
-    def test_unborn_linked_and_invalid_worktrees(self):
+    def unborn_linked_and_invalid_worktrees(self):
         empty = self.tmp / "empty"
         subprocess.run(["git", "init", "-q", str(empty)], check=True)
         state = self.client.result("open", path=str(empty))
@@ -101,7 +159,7 @@ class AgentTests(unittest.TestCase):
         self.assertFalse(self.client.call("open", path=str(self.tmp))["ok"])
         self.assertEqual(self.client.call("status", repo=linked_state["repo"])["error"]["code"], "no_worktree")
 
-    def test_worktree_paths_with_literal_newlines(self):
+    def worktree_paths_with_literal_newlines(self):
         renamed = self.tmp / "repo\nwith newline"
         self.root.rename(renamed)
         self.root = renamed
@@ -109,7 +167,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(state["root"], str(renamed))
         self.assertEqual(self.client.result("status", repo=state["repo"])["generation"], state["generation"])
 
-    def test_snapshot_task_net_diff_and_literal_paths(self):
+    def snapshot_task_net_diff_and_literal_paths(self):
         initial = self.git("rev-parse", "HEAD")
         path = "file :[a]* 空.txt"
         (self.root / path).write_text("selected only\n")
@@ -126,7 +184,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(bad["error"]["code"], "invalid_path")
         self.assertFalse(self.client.call("open", path=str(self.root), baseline="HEAD:tracked")["ok"])
 
-    def test_baseline_compares_recreated_untracked_file_to_its_original_blob(self):
+    def baseline_compares_recreated_untracked_file_to_its_original_blob(self):
         initial = self.git("rev-parse", "HEAD")
         self.git("rm", "--quiet", "tracked")
         self.git("commit", "-qm", "remove")
@@ -141,7 +199,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(self.open(baseline=initial)["reviewFiles"], [])
         self.assertEqual(self.git("status", "--porcelain"), "?? tracked")
 
-    def test_new_selection_supersedes_diff_while_git_is_computing(self):
+    def new_selection_supersedes_diff_while_git_is_computing(self):
         tools = self.tmp / "tools"
         tools.mkdir()
         git_path = shutil.which("git")
@@ -172,7 +230,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(second["id"], fast)
         self.assertIn(b"+fast diff", base64.b64decode(second["result"]["data"]))
 
-    def test_paged_diff_invalidated_on_switch_or_external_change(self):
+    def paged_diff_invalidated_on_switch_or_external_change(self):
         (self.root / "large").write_text("a line of output\n" * 5000)
         (self.root / "small").write_text("tiny\n")
         current = self.meta()
@@ -188,7 +246,7 @@ class AgentTests(unittest.TestCase):
         (self.root / "large").write_text("replacement\n")
         self.assertEqual(self.client.call("diff", **args, cursor=first["nextCursor"])["error"]["code"], "stale_state")
 
-    def test_write_receipt_reconnect_and_external_changes(self):
+    def write_receipt_reconnect_and_external_changes(self):
         (self.root / "tracked").write_text("committed\n")
         (self.root / ":*[odd]").write_text("unstaged\n")
         snap = self.meta()
@@ -225,7 +283,7 @@ class AgentTests(unittest.TestCase):
         self.git("commit", "--allow-empty", "-qm", "external")
         self.assertEqual(fresh.result("receipt", repo=reopened["repo"], operationId=operation)["state"], "unknown")
 
-    def test_concurrent_clients_only_one_can_use_original_generation(self):
+    def concurrent_clients_only_one_can_use_original_generation(self):
         (self.root / "tracked").write_text("pending\n")
         self.git("add", "--", "tracked")
         other = self.connect()
@@ -239,7 +297,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(next(r for r in results if not r["ok"])["error"]["code"], "stale_state")
         self.assertEqual(self.git("rev-list", "--count", "HEAD"), "2")
 
-    def test_file_replaced_by_directory_stages_only_selected_deletion(self):
+    def file_replaced_by_directory_stages_only_selected_deletion(self):
         target = self.root / "tracked"
         target.unlink()
         target.mkdir()
@@ -250,7 +308,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(self.git("diff", "--cached", "--name-status"), "D\ttracked")
         self.assertEqual(self.git("ls-files", "--others", "--exclude-standard"), "tracked/child")
 
-    def test_staged_deletion_with_recreated_file_can_be_reset_or_committed(self):
+    def staged_deletion_with_recreated_file_can_be_reset_or_committed(self):
         self.git("rm", "-q", "--", "tracked")
         (self.root / "tracked").write_text("recreated")
         status = self.open()
@@ -292,7 +350,7 @@ class AgentTests(unittest.TestCase):
         self.assertTrue(marker.exists())
         return client, release
 
-    def test_external_add_after_validation_is_not_committed(self):
+    def external_add_after_validation_is_not_committed(self):
         (self.root / "outside").write_text("external")
         old_head = self.git("rev-parse", "HEAD")
         client, release = self.commit_barrier()
@@ -302,7 +360,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD"), old_head)
         self.assertEqual(set(self.git("diff", "--cached", "--name-only").splitlines()), {"tracked","outside"})
 
-    def test_external_branch_switch_does_not_write_either_branch(self):
+    def external_branch_switch_does_not_write_either_branch(self):
         original = self.git("symbolic-ref", "HEAD")
         old_head = self.git("rev-parse", "HEAD")
         self.git("branch", "other")
@@ -313,7 +371,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD"), old_head)
         self.assertEqual(self.git("rev-parse", original), old_head)
 
-    def test_agent_killed_after_ref_update_can_recover_without_reflog(self):
+    def agent_killed_after_ref_update_can_recover_without_reflog(self):
         self.git("config", "core.logAllRefUpdates", "false")
         shutil.rmtree(self.root / ".git" / "logs")
         started, release = self.tmp / "post-start", self.tmp / "post-stop"
@@ -344,7 +402,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(new_client.result("commit", **meta, message="one", operationId=operation), result)
         self.assertEqual(self.git("rev-list", "--count", "HEAD"), "2")
 
-    def test_precommit_hook_failure_leaves_original_index_and_head(self):
+    def precommit_hook_failure_leaves_original_index_and_head(self):
         hook = self.root / ".git" / "hooks" / "pre-commit"
         hook.write_text("#!/bin/sh\nexit 1\n")
         hook.chmod(0o755)
@@ -358,7 +416,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(self.git("rev-list", "--count", "HEAD"), "1")
         self.assertEqual(self.git("diff", "--cached", "--name-only"), "tracked")
 
-    def test_reflog_disabled_still_confirms_original_commit(self):
+    def reflog_disabled_still_confirms_original_commit(self):
         (self.root / "tracked").write_text("new\n")
         self.git("add", "--", "tracked")
         self.git("config", "core.logAllRefUpdates", "false")

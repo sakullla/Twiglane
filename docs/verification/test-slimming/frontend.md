@@ -56,7 +56,7 @@
 | B8 | 后台自动获取：默认关闭、按间隔、让行写入、失败标记与切仓 | auto-fetch（7） |
 | B9 | 远程管理：重命名、推送地址、删除确认 | auto-fetch（3） |
 | B10 | 清理未跟踪文件：只删勾选项，筛选外的勾选项有提示 | clean-untracked（1） |
-| B11 | 清理未跟踪文件的失败路径：命中草稿时拦截，预览失败与过期代次 | clean-untracked（2） |
+| B11 | 清理未跟踪文件的失败路径：命中草稿时拦截，预览失败与过期代次 | clean-untracked（2），T4 另补“勾选的文件本身有未保存草稿” |
 | B12 | 恢复最近放弃：整次、单文件、逐个选择，旧清单与旧选择不生效 | discard-backups（6） |
 | B13 | 放弃确认：列出不备份文件，清单变化再确认，不虚假承诺恢复 | discard-backups（4） |
 | B14 | 储藏单文件恢复：旧范围只读，过期不自动写，覆盖警示 | stash-file-restore-ui（4） |
@@ -78,7 +78,7 @@
 | R6 | 完成栏已写明时不弹提示，未写明的仍提示 | cliora-integration（1） |
 | R7 | 离开审查后，未知用警告、失败用错误提示 | cliora-integration（1） |
 | R8 | 准备送回：不声称已发送，代次前进后失效，失败可重试 | cliora-integration（4） |
-| R9 | 关闭来源：未送回意见与草稿先确认，准备后新增仍拦截 | review-sources-close（5） |
+| R9 | 关闭来源：未送回意见与草稿先确认，准备后新增仍拦截 | review-sources-close（5）、review-workbench-state（1，T4 补回） |
 | R10 | 失败只在完成栏说一次，不在眼前的另一项失败仍弹出 | review-sources-close（1） |
 | R11 | 离开审查后送审失败仍提示 | review-sources-close（1） |
 | R12 | 工作区结果未知不报成功，离开后用警告 | review-sources-close（1） |
@@ -237,7 +237,7 @@
 | remote-browse | 18 | 便利功能或缓存，不涉及不可逆操作 |
 | remote-diff-inflight | 8 | 便利功能或缓存，不涉及不可逆操作 |
 | review-diff | 24 | 阅读与渲染的展示 |
-| review-workbench-state | 9 | 主要风险已由保留用例覆盖（R8、R9、R13），准备期间新增意见的竞态除外 |
+| review-workbench-state | 9 | 主要风险已由保留用例覆盖（R8、R9、R13）。准备送回期间新增或改过意见的竞态由 T4 补回为 R9 的步骤 |
 | select-scope | 5 | 展示、样式或源码字符串 |
 | settings-layout | 14 | 展示、样式或源码字符串 |
 | settings-shortcuts | 5 | 便利功能或缓存，不涉及不可逆操作 |
@@ -268,7 +268,7 @@
 - **忽略规则**　保存冲突、取消跟踪、未保存修改的关闭确认。
 - **引用与标签**　引用对比、上游修改、快进更新非当前分支、标签检出、编辑附注、签名、系列、分页与变更日志导出。
 - **任务与总览**　克隆任务的取消与迟到进度、多仓总览的读取与详情竞态、活动日志的清空与迟到响应。
-- **审查**　等待准备送回期间新增或修改的意见仍算未送回；来源数量上限；关闭来源后迟到的原生快照；本地独立审阅的 Markdown 导出。
+- **审查**　来源数量上限；关闭来源后迟到的原生快照；本地独立审阅的 Markdown 导出。
 - **远端**　目录浏览、差异在途共享、连接测试与取消、子模块、逐行追溯、操作记录与交互式变基的转发，多分支推送关联的后续步骤。
 - **由 Rust 测试兜底**　二分、askpass、命令登记与权限、产物选择、SSH 命令行为。
 
@@ -323,9 +323,9 @@
 ## 产品缺陷与遗留
 
 - 没有发现产品缺陷，没有修改产品源码。
-- 注释或文档仍提到已删除的测试：`scripts/check-contrast.mjs`、`src/styles/tokens.css` 提到 tokens.spec，`docs/integrations/remote-worktree.md` 提到 remote-ssh-native.spec。这些文件不在本任务范围，留给后续任务更新。
+- 注释或文档里提到已删除测试的地方（`scripts/check-contrast.mjs`、`src/styles/tokens.css`、`src/styles/review.css`、`docs/integrations/remote-worktree.md`）已由 T4 更新。
 - D1 仍直接读取 Rust 源码 `src-tauri/src/remote_worktree.rs` 与 `remote-agent/v2/src/server.rs`，拆包时需要更新路径。
-- 现有共用辅助与夹具没有改动，由 T4 清理。
+- 共用辅助与夹具已由 T4 清理，见 [汇总](README.md)。
 
 ## 复现
 

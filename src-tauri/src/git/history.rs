@@ -5913,6 +5913,16 @@ pub(crate) mod tests {
 
     use crate::git::command::HISTORY_PAGE_SIZE;
 
+    pub(crate) fn revision_input_rejects_options_and_whitespace() {
+        for bad in ["--all", " --all ", "-n1", "", "HEAD --all", "HEAD\n--all"] {
+            let error = validate_revision_input(bad).expect_err(bad);
+            assert_eq!(error.code, "invalid_revision", "{bad:?}");
+        }
+        for good in ["HEAD~1", "branch-b", " abc1234 "] {
+            assert_eq!(validate_revision_input(good).unwrap(), good.trim(), "{good:?}");
+        }
+    }
+
     fn git(dir: &Path, args: &[&str]) {
         git_env(dir, &[], args);
     }

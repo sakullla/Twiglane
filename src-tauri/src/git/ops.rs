@@ -1525,6 +1525,8 @@ pub(crate) mod tests {
         let backend = fixture.backend_with_extra_env(extra_env(&[
             ("LC_ALL", "zh_CN.UTF-8"),
             ("LANG", "zh_CN.UTF-8"),
+            // 默认的 LANGUAGE=en 会盖过上面两项，要一并指定才能得到中文提示。
+            ("LANGUAGE", "zh_CN"),
         ]));
         let plain = fixture.path().join("plain-dir");
         fs::create_dir(&plain).unwrap();
@@ -1554,6 +1556,8 @@ pub(crate) mod tests {
         let ownership = fixture.backend_with_extra_env(extra_env(&[
             ("LC_ALL", "zh_CN.UTF-8"),
             ("LANG", "zh_CN.UTF-8"),
+            // 默认的 LANGUAGE=en 会盖过上面两项，要一并指定才能得到中文提示。
+            ("LANGUAGE", "zh_CN"),
             ("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1"),
         ]));
         let child = owned.join("child");

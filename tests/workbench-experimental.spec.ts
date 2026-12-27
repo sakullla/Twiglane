@@ -1,5 +1,4 @@
 import { BackgroundTabs } from "../src/lib/background-tabs";
-import path from "node:path";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {

@@ -186,6 +186,18 @@
 | `workspaces.rs` | 项目发现时跳过不同大小写的 Git 目录 | `discovery_ignores_metadata_with_the_volumes_actual_casing`（1174） |
 | `workspaces.rs` | 重复打开已关联项目的链接时直接续接 | `workspace_link_reports_a_linked_project_once_and_keeps_membership_untouched`（1531） |
 
+上表的概括没有写出其中的拒绝断言。以下输入现在没有用例验证会被拒绝，改动对应代码后需要人工核对：
+
+| 基线文件 | 不再验证的拒绝 | 原用例 |
+| --- | --- | --- |
+| `git/sync.rs` | 设置上游时拒绝以 `-` 开头的名称（`-origin/x`，`upstream_invalid`）和不存在的远程分支（`upstream_missing`） | `set_upstream_to_differently_named_branch_and_push_reaches_it`（6915） |
+| `external_tools.rs` | 计算启动目录时拒绝 `../escape`（`invalid_path`） | `launch_dir_resolves_file_parent_directory_and_missing_paths`（1849） |
+| `external_tools.rs` | 保存配置时拒绝类别不符的默认项、指向不存在工具的默认项和重复的工具标识（`external_tool_invalid_config`） | `validation_saves_new_structure_and_checks_default_kinds`（1635） |
+| `git/history.rs` | `range:` 范围拒绝非完整提交号（`range:HEAD~1`，`invalid_revision`） | `range_scope_lists_only_commits_after_the_baseline`（6728） |
+| `git/history.rs` | 对比文件清单和单文件差异拒绝非完整提交号（`HEAD`，`invalid_revision`），起点不存在时报 `commit_missing` | `containing_branches_and_range_diffs_answer_where_a_commit_lives`（6670）、`resolve_revision_and_compare_validate_base_and_as_text`（8377） |
+
+解析版本时拒绝 `--all` 原在 `resolve_revision_and_compare_validate_base_and_as_text` 中，T4 已补回为 `git_arguments_cannot_be_injected` 的步骤 `revision_input_rejects_options_and_whitespace`，直接核对 `validate_revision_input`。
+
 ## 平台与待确认项
 
 - Windows 专有步骤（写入绑定、回收站、SSH 默认配置、子进程窗口）与 Linux 专有步骤（不支持原子交换时的回退、XDG 回收站）未在本机运行，**待 CI 确认**。
@@ -204,7 +216,7 @@
 
 用时为单次结果，不作为提速依据。补回步骤前桌面测试为 62.0 秒，两次的机器负载不同，没有单独测量差异来源。
 
-`scripts/remote-worktree/verify-desktop-parity.mjs` 按名称运行真机用例，用例改为忽略后，它的参数需要加 `--ignored`。该脚本不在本任务范围，尚未修改。
+`scripts/remote-worktree/verify-desktop-parity.mjs` 按名称运行真机用例，用例改为忽略后需要 `--ignored`，T4 已加上。
 
 ## 逐文件去向
 

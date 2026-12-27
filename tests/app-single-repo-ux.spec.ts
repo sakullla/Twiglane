@@ -1,4 +1,3 @@
-import path from "node:path";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { openComposerMenu } from "./helpers/composer";
 import { tick } from "svelte";

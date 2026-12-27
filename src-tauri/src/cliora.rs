@@ -1173,9 +1173,18 @@ mod tests {
         fields[3] = ("worktreePath", format!("{}/{}", temp_worktree(), "a".repeat(1200)));
         assert_eq!(code_of(&url_of(&fields)), INVALID_PATH);
 
-        let long = url_of(&good_fields());
-        let padded = format!("{long}&pad={}", "a".repeat(MAX_URL_LEN));
-        assert_eq!(code_of(&padded), MALFORMED_REQUEST);
+        // 每个汉字编码后占 9 字节：路径字符数合法，只有链接长度超限。
+        let with_path = |count: usize| {
+            let mut fields = good_fields();
+            fields[3] = ("worktreePath", format!("{}/{}", temp_worktree(), "长".repeat(count)));
+            url_of(&fields)
+        };
+        let accepted = with_path(100);
+        assert!(accepted.len() <= MAX_URL_LEN);
+        parse_review_url(&accepted).expect("长度以内的同类链接应当接受");
+        let oversized = with_path(300);
+        assert!(oversized.len() > MAX_URL_LEN);
+        assert_eq!(code_of(&oversized), MALFORMED_REQUEST);
     }
 
     pub(crate) fn refuses_incomplete_results() {

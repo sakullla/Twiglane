@@ -1,7 +1,7 @@
 /* ---------- 审查工作台（cliora 审查，R2–R5） ----------
    顶级「审查」视图：左栏 = 视图切换 + 目录（搜索 + 已看勾选）；主区 = 一行头部 + 单一提示槽位
    + 连续差异 + 一行完成栏；意见抽屉是右侧覆盖层，不挤压代码。
-   只用主题令牌，不写颜色字面量（tokens.spec 检查）。状态除颜色外都配图标或文字。 */
+   只用主题令牌，不写颜色字面量（没有自动检查，修改时人工核对）。状态除颜色外都配图标或文字。 */
 
 .review-view { flex: 1; min-height: 0; display: flex; flex-direction: column; container-type: inline-size; container-name: review; }
 .review-view > .review-workbench { flex: 1; }

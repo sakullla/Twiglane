@@ -16,8 +16,8 @@
  *   aria-checked 态），所以它不只对 --surface/--bg 校验，也对 --surface-2 /
  *   --surface-3 以及导航与文件列表的独立底色校验。
  *   装饰性发丝线 --border / --border-strong 只做面板外框、分隔线与卡片框架，
- *   不承担控件边界，故不计入门禁；tests/tokens.spec.ts 用「默认拒绝 + 装饰白名单」
- *   的结构性断言保证没有任何 border 声明偷偷引用它们。
+ *   不承担控件边界，故不计入门禁。没有自动检查拦截控件误用这两个令牌，
+ *   新增或修改 border 声明时需要人工核对。
  *
  * 半透明令牌（如 --accent-soft）也会叠在导航、列表和面板等底色上。
  * 深色里表面越亮、合成后的底越亮，只按 --bg 算会高估对比度。因此半透明底逐个表面
@@ -41,8 +41,8 @@
  * 逐个拦下：样式层（base/components/layout）里任何 `color:` 声明只要带 color-mix 的
  * transparent 混合或引用半透明令牌，就必须出现在 COLOR_MIX_ALPHA_SITES 里、写明淡化
  * 比例、所在表面与理由，并按合成结果达标（文字 4.5:1 / 非文本字形 3:1），否则失败。
- * 注意字面色（rgba(...) 字面量、#aabbcc80）不在这里审——tests/tokens.spec.ts 已禁止
- * 令牌层以外出现颜色字面量，因此上面这条是样式层唯一的 alpha 通道。
+ * 注意字面色（rgba(...) 字面量、#aabbcc80）不在这里审：按 tokens.css 文件头的约束，
+ * 令牌层以外不写颜色字面量。这条约束没有自动检查，修改样式时需要人工核对。
  *
  * 用法：node scripts/check-contrast.mjs [--verbose]
  */
@@ -138,7 +138,7 @@ const HUE_SAMPLES = Array.from({ length: 24 }, (_, index) => index * 15);
  * 结果；不登记的淡化位点不受本层保护，所以新增任何用 opacity 淡化文字的地方，
  * 必须在这里补一行。清单里的 α 取自被取代的写法（整行淡化 0.75、来源路径淡化
  * 0.85）：弱化令牌的取值即按这些 α 标定，因此即使同类淡化重新出现也不会跌破 4.5:1；
- * 同时 tests/tokens.spec.ts 断言这两个弱化位点不再使用元素级 opacity。
+ * 弱化位点不使用元素级 opacity 是 tokens.css 文件头的约束，没有自动检查。
  */
 const COMPOSITE_TEXT_PAIRS = [
   { fg: "fg-dimmed", bg: "surface", opacity: 0.75 },
@@ -342,7 +342,7 @@ const CODE_CHROME_STACKS = [
 /**
  * 审查工作台（review.css）的文字叠层：完成栏落在 --surface-2；来源菜单的当前行是 --accent-softer，
  * 行内的标签再叠一层 --accent-soft；意见草稿提示、失效分区与队列说明各有自己的浅底。
- * 状态除颜色外都配图标或文字（tests/ui-polish.spec.ts），这里只管文字可读。
+ * 状态除颜色外都配图标或文字（review.css 文件头的约束，没有自动检查），这里只管文字可读。
  */
 const REVIEW_STACKS = [
   { fg: "fg-muted", layers: ["surface-2"], site: ".review-completion-item" },
@@ -615,7 +615,7 @@ function sideLabel(side) {
 }
 
 /**
- * 极简 CSS 规则扫描（与 tests/tokens.spec.ts 同一套最小实现）：取规则前导与声明体，
+ * 极简 CSS 规则扫描：取规则前导与声明体，
  * 进入 @media/@container 继续扫描，跳过 @keyframes 内的关键帧块。规则体内不嵌套花括号。
  */
 function parseRules(css) {

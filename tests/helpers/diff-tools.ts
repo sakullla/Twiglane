@@ -16,7 +16,7 @@ function trigger(root: ParentNode): HTMLButtonElement {
 const panel = (): HTMLElement | null =>
   screen.queryByRole("dialog", { name: "差异工具" }) ?? screen.queryByRole("menu", { name: "更多差异工具" });
 
-export async function openDiffTools(root: ParentNode = document): Promise<HTMLElement> {
+async function openDiffTools(root: ParentNode = document): Promise<HTMLElement> {
   await waitFor(() => expect(trigger(root)).toBeTruthy());
   // 菜单刚关闭的短时间内按钮会忽略点击（防止同一次点击关了又开），这里等到真正打开。
   await waitFor(async () => {

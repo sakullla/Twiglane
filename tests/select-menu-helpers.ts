@@ -10,15 +10,3 @@ export async function pickMenu(name: string, value: string, container?: HTMLElem
   });
   await fireEvent.click(option);
 }
-
-/** 展开下拉读出全部选项的值，再按 Esc 收起。 */
-export async function menuValues(name: string): Promise<string[]> {
-  await fireEvent.click(screen.getByRole("button", { name }));
-  const values = await waitFor(() => {
-    const nodes = [...document.querySelectorAll<HTMLElement>(".popover [role=option]")];
-    if (nodes.length === 0) throw new Error(`下拉 ${name} 没有打开`);
-    return nodes.map((node) => node.dataset.value ?? "");
-  });
-  await fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
-  return values;
-}

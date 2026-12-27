@@ -3285,6 +3285,7 @@ mod tests {
             remote_management_commands_separate_options_from_names,
             t2_core_git_commands_preserve_safety_invariants,
             crate::git::stream::tests::revisions_reject_options_and_ranges,
+            crate::git::history::tests::revision_input_rejects_options_and_whitespace,
             history_log_defaults_to_head_and_keeps_author_out_of_grep,
             history_log_supports_pickaxe_regex_case_and_topology_flags,
             git_config_and_commit_template_commands_use_parameter_arrays,

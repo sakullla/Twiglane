@@ -206,6 +206,30 @@ it("清理未跟踪文件的失败路径：命中草稿时拦截，预览失败�
       expect(submitBtn.disabled).toBe(false);
       expect(submitBtn.textContent).toContain("永久删除 1 项");
     }],
+    ["勾选的文件本身有未保存草稿时拦截删除；只有同名前缀的草稿不拦截", async () => {
+      api.cleanPreview.mockResolvedValueOnce(makePreview());
+      render(CleanModal, {
+        opened: makeOpened(),
+        disabled: false,
+        draftPaths: ["scratch.txt", ".env.local.bak"],
+        nextId: () => 1,
+        onClose: vi.fn(),
+        onDone: vi.fn(),
+      });
+
+      await screen.findByRole("list", { name: "待清理路径列表" });
+      const conflicts = document.querySelector("[data-clean-draft-conflicts]")?.textContent ?? "";
+      expect(conflicts).toContain("scratch.txt");
+      expect(conflicts).not.toContain(".env.local");
+      const submitBtn = document.querySelector("[data-clean-submit]") as HTMLButtonElement;
+      expect(submitBtn.disabled).toBe(true);
+      await fireEvent.click(submitBtn);
+      expect(api.cleanUntracked).not.toHaveBeenCalled();
+
+      await fireEvent.click(document.querySelector('[data-clean-entry="scratch.txt"] input[type="checkbox"]')!);
+      expect(document.querySelector("[data-clean-draft-conflicts]")).toBeNull();
+      expect(submitBtn.disabled).toBe(false);
+    }],
     ["预览失败不冒充为空、提供重试；过期代次拒绝删除并重新预览；取消不删除", async () => {
       api.cleanPreview
         .mockRejectedValueOnce({ code: "clean_failed", message: "无法读取工作区目录" })
@@ -240,4 +264,4 @@ it("清理未跟踪文件的失败路径：命中草稿时拦截，预览失败�
       expect(onClose).toHaveBeenCalledTimes(1);
     }],
   ]);
-}, 2 * STEP_TIMEOUT);
+}, 3 * STEP_TIMEOUT);

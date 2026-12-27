@@ -320,7 +320,7 @@ it("重连核对：核对前禁写，未知、未执行、部分完成与再次�
     ].map(([state, receipt, message]): Step => [
       `回执落定为 ${state} 后刷新又断开：下一次重连成功仍报告该结果，交出后清除`,
       async () => {
-        const repository = await openAndDisconnect();
+        await openAndDisconnect();
         port.reconnect.mockResolvedValueOnce({
           kind: "open", sessionId: "session-a", snapshot: snapshot({ generation: "g2" }),
           pendingWrite: { operationId: "op-6", op: "commit" }, events: false,

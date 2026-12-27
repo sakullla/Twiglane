@@ -460,8 +460,38 @@ it("关闭来源：未送回意见与草稿先确认，准备后新增仍拦截"
       const dialog = await screen.findByRole("dialog", { name: "关闭审查来源" });
       expect(dialog.textContent).toContain("1 条未送回的意见");
     }],
+    ["等待准备送回期间新增或改过的意见仍算未送回，关闭前要确认", async () => {
+      await coldStart();
+      await composeComment("第一条");
+      await composeComment("第二条");
+      let resolve!: (value: unknown) => void;
+      mocks.api.prepareReviewFeedback.mockReturnValueOnce(new Promise((done) => (resolve = done)));
+      await waitFor(() => expect(completionAction("feedback")).toBeTruthy());
+      await fireEvent.click(completionAction("feedback")!);
+      await waitFor(() => expect(mocks.api.prepareReviewFeedback).toHaveBeenCalledTimes(1));
+      expect(mocks.api.prepareReviewFeedback.mock.calls[0][0].comments).toHaveLength(2);
+
+      // 准备尚未返回：新增一条，再改动已送出的第二条。
+      await composeComment("第三条（准备期间新增）");
+      await fireEvent.click(workbench()!.querySelector<HTMLButtonElement>("[data-comment-line]")!);
+      const thread = await screen.findByRole("region", { name: "这一行的意见" });
+      await fireEvent.click(within(thread).getAllByRole("button", { name: "编辑" })[1]);
+      const form = await screen.findByRole("form", { name: "编辑这条意见" });
+      const box = within(form).getByRole("textbox", { name: "意见正文" }) as HTMLTextAreaElement;
+      expect(box.value).toBe("第二条");
+      await fireEvent.input(box, { target: { value: "第二条（准备期间改过）" } });
+      await fireEvent.click(within(form).getByRole("button", { name: /^保存/ }));
+
+      resolve({ feedbackId: "8b7c6d5e-4f30-4121-8394-a5b6c7d8e9f1", digest: "a".repeat(64), commentCount: 2, url: "cliora://x" });
+      await waitFor(async () => expect(await completionStatus("comments")).toContain("2 条未送回"));
+
+      await fireEvent.click(await closeControl(REVIEW_A));
+      const dialog = await screen.findByRole("dialog", { name: "关闭审查来源" });
+      expect(dialog.textContent).toContain("2 条未送回的意见");
+      expect(mocks.api.clioraReviewForget).not.toHaveBeenCalled();
+    }],
   ]);
-}, 5 * STEP_TIMEOUT);
+}, 6 * STEP_TIMEOUT);
 
 it("送审或返回失败：完成栏可见时原因只在完成栏出现一处，不再弹出", async () => {
   await coldStart();

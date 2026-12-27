@@ -10,7 +10,7 @@ export const testName = "real_v2_opens_native_and_cliora_task";
 export const testSource = "src-tauri/src/remote_worktree/live.rs";
 const cargoArgs = [
   "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml",
-  "--lib", testName, "--", "--nocapture",
+  "--lib", testName, "--", "--ignored", "--nocapture",
 ];
 export const command = ["cargo", ...cargoArgs].join(" ");
 export const sourcePaths = {

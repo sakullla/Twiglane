@@ -169,7 +169,7 @@
       event.preventDefault();
       cards[next].focus();
     } else if (event.key === "ArrowRight" || event.key === "ArrowDown") {
-      const target = search ?? rows()[0] ?? document.querySelector<HTMLButtonElement>(".welcome-empty:not(:disabled)");
+      const target = search ?? rows()[0] ;
       if (!target) return;
       event.preventDefault();
       lastAction = cards[index];
@@ -222,7 +222,7 @@
 </script>
 
 <div class="welcome">
-  <div class="welcome-inner">
+  <div class="welcome-inner" class:no-recent={items.length === 0}>
     <div class="welcome-start">
       <div class="welcome-brand"><BrandMark /></div>
 
@@ -230,44 +230,36 @@
         <button type="button" class="action-card primary" {disabled} title={actionTitle} onclick={onAdd} onkeydown={onActionKey}>
           <Icon name="folder-open" size={20} />
           <span class="ac-copy"><strong>打开本地仓库</strong><span>选择或拖入文件夹</span></span>
-          <Icon name="arrow-right" size={16} />
         </button>
         <button type="button" class="action-card" {disabled} title={actionTitle} onclick={onClone} onkeydown={onActionKey}>
-          <Icon name="cloud-download" size={19} />
-          <span class="ac-copy"><strong>克隆远程仓库</strong><span>从远程地址克隆到本机</span></span>
+          <Icon name="cloud-download" size={16} />
+          <span>克隆远程仓库</span>
         </button>
         <button type="button" class="action-card" {disabled} title={actionTitle} onclick={onCreate} onkeydown={onActionKey}>
-          <Icon name="folder-plus" size={19} />
-          <span class="ac-copy"><strong>新建仓库</strong><span>在本地目录初始化 Git</span></span>
+          <Icon name="folder-plus" size={16} />
+          <span>新建仓库</span>
         </button>
         {#if onOpenRemote}
           <button type="button" class="action-card" {disabled} title={actionTitle} onclick={onOpenRemote} onkeydown={onActionKey}>
-            <Icon name="terminal" size={19} />
-            <span class="ac-copy"><strong>打开远端仓库</strong><span>连接 Cliora SSH 主机</span></span>
+            <Icon name="terminal" size={16} />
+            <span>打开远端仓库</span>
           </button>
         {/if}
       </section>
 
       {#if !experimentalWorkbench && onEnableWorkbench}
         <div class="welcome-workbench-card" role="region" aria-label="多仓工作台" data-welcome-workbench-card>
-          <span class="welcome-workbench-icon" aria-hidden="true">
-            <Icon name="overview" size={16} />
-          </span>
-          <div class="welcome-workbench-copy">
-            <strong>多仓工作台</strong>
-            <span>多标签切换仓库、项目总览与安全批量同步</span>
-          </div>
+          <span>同时处理多个仓库？</span>
           <button
             type="button"
-            class="btn btn-secondary btn-sm welcome-workbench-btn"
+            class="link-btn"
             data-welcome-enable-workbench
             {disabled}
-            title={actionTitle ?? "一键开启多仓工作台，立即生效并保留当前记录"}
+            title={actionTitle ?? "用标签切换仓库、查看项目总览并批量同步。立即生效并保留当前记录"}
             aria-label="开启多仓工作台"
             onclick={onEnableWorkbench}
           >
-            <span>立即开启</span>
-            <Icon name="arrow-right" size={12} />
+            开启多仓工作台
           </button>
         </div>
       {/if}
@@ -319,14 +311,9 @@
         </div>
       {/if}
       {#if items.length === 0}
-        <button type="button" class="welcome-empty" data-welcome-empty
-          aria-label={projectName ? "管理项目中的仓库" : "选择仓库文件夹"}
-          title={actionTitle ?? (projectName ? "管理项目中的仓库" : "点击选择或拖入仓库文件夹")}
-          disabled={disabled || Boolean(projectName && !onProjects)}
-          onclick={projectName ? onProjects : onAdd}>
-          <Icon name={projectName ? "layers" : "folder-open"} size={30} />
-          <span>{projectName ? "此项目在本机还没有可用仓库，可在「业务项目」中纳入或重新关联目录。" : "还没有最近仓库，先打开或克隆一个。"}</span>
-        </button>
+        <p class="welcome-empty" data-welcome-empty>
+          {projectName ? "此项目在本机还没有可用仓库，可在「业务项目」中纳入或重新关联目录。" : "还没有最近仓库，打开过的会列在这里。"}
+        </p>
       {:else}
         <div class="welcome-recent" bind:this={list} class:searchable>
           {#if shown.length === 0}
@@ -372,8 +359,8 @@
             </button>
           {/each}
         </div>
-        <footer class="welcome-list-foot">
-          {#if searchable}
+        {#if searchable}
+          <footer class="welcome-list-foot">
             <div class="welcome-count" role="status" data-welcome-count>
               {#if searching}
                 {#if matches.length > LIMIT && page === 0}
@@ -399,11 +386,8 @@
                 </button>
               </div>
             {/if}
-          {:else if onContextMenu}
-            <span>右键查看更多操作</span>
-            <span class="welcome-keys"><Icon name="arrow-up" size={12} /><Icon name="arrow-down" size={12} />选择，回车打开</span>
-          {/if}
-        </footer>
+          </footer>
+        {/if}
       {/if}
     </section>
   </div>
@@ -413,53 +397,10 @@
   .welcome-workbench-card {
     display: flex;
     align-items: center;
-    gap: var(--space-10);
-    padding: var(--space-10) var(--space-12);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    background: var(--surface);
-    min-width: 0;
-  }
-  .welcome-workbench-icon {
-    display: grid;
-    place-items: center;
-    flex: none;
-    width: var(--control-h-30);
-    height: var(--control-h-30);
-    border-radius: var(--radius);
-    background: var(--accent-soft);
-    color: var(--accent-text);
-  }
-  .welcome-workbench-copy {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    flex: 1 1 auto;
-    min-width: 0;
-  }
-  .welcome-workbench-copy strong {
-    font-size: var(--text-sm);
-    font-weight: var(--weight-semibold);
-    color: var(--fg);
-    line-height: var(--leading-tight);
-  }
-  .welcome-workbench-copy span {
-    font-size: var(--text-xs);
+    flex-wrap: wrap;
+    gap: var(--space-4) var(--space-8);
+    padding-inline: var(--space-16);
     color: var(--fg-muted);
-    line-height: var(--leading-normal);
-  }
-  .welcome-workbench-btn {
-    flex: none;
-    color: var(--accent-text);
-    border-color: color-mix(in srgb, var(--accent) 30%, var(--control-border));
-    background: var(--accent-softer);
-  }
-  .welcome-workbench-btn:hover:not(:disabled) {
-    background: var(--accent-soft);
-    border-color: color-mix(in srgb, var(--accent) 48%, var(--control-border));
-  }
-  .welcome-workbench-btn:focus-visible {
-    outline: 2px solid var(--focus);
-    outline-offset: 2px;
+    font-size: var(--text-sm);
   }
 </style>

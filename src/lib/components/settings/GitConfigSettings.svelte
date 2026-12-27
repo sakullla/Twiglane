@@ -766,7 +766,7 @@
                 <span class="chip-row">
                   {#if dirty}<span class="chip save" data-git-config-dirty>未保存</span>{/if}
                   <span
-                    class={`chip ${entry?.source === "local" ? "ok" : entry?.source === "global" ? "save" : "skip"}`}
+                    class="gc-source"
                     data-git-config-source={entry?.source ?? "unset"}
                   >{gitConfigSourceLabel(entry?.source)}</span>
                 </span>
@@ -917,13 +917,13 @@
                 <code class="gc-all-key">{entry.key}</code>
                 {#if entry.redacted}
                   <span class="gc-all-value redacted" title="凭据类配置值已隐藏">••••</span>
-                  <span class="chip skip">已隐藏</span>
+                  <span class="gc-source">已隐藏</span>
                 {:else}
                   <code class="gc-all-value">{entry.value === "" ? "（空值）" : entry.value}</code>
                 {/if}
               </span>
               <span class="gc-all-meta">
-                <span class="chip skip">{SCOPE_LABELS[entry.scope] ?? entry.scope}</span>
+                <span class="gc-source">{SCOPE_LABELS[entry.scope] ?? entry.scope}</span>
                 {#if entry.origin}<span class="gc-all-origin" title={entry.origin}>{shortenConfigOrigin(entry.origin)}</span>{/if}
                 {#if editable}
                   <button
@@ -981,6 +981,11 @@
     gap: var(--space-8);
     width: 100%;
   }
+  .gc-source {
+    flex: none;
+    color: var(--fg-muted);
+    font-size: var(--text-xs);
+  }
   .gc-title {
     display: inline-flex;
     align-items: center;
@@ -989,9 +994,6 @@
   }
   .gc-head code,
   .gc-all-key {
-    padding: var(--space-2) var(--space-6);
-    border-radius: var(--radius-sm);
-    background: var(--surface-3);
     color: var(--fg-muted);
     font-family: var(--mono);
     font-size: var(--text-xs);
@@ -1021,6 +1023,8 @@
     min-width: 0;
   }
   .gc-row.dirty {
+    margin-left: calc(-1 * var(--space-10));
+    padding-left: var(--space-10);
     box-shadow: inset 2px 0 0 var(--accent);
   }
   .gc-row.flash {
@@ -1061,7 +1065,7 @@
     padding: var(--space-8) var(--space-12);
     border-radius: var(--radius);
     background: var(--surface-2);
-    box-shadow: inset 0 0 0 1px var(--accent-soft), var(--shadow-sm);
+    box-shadow: var(--shadow-sm);
     font-size: var(--text-sm);
   }
   .gc-savebar-text,
@@ -1095,16 +1099,13 @@
     margin: 0;
     padding: 0;
     list-style: none;
-    border-radius: var(--radius-lg);
-    background: var(--surface-2);
-    box-shadow: inset 0 0 0 1px var(--border);
   }
   .gc-all-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: var(--space-12);
-    padding: var(--space-8) var(--space-12);
+    padding: var(--space-8) 0;
     min-width: 0;
   }
   .gc-all-row + .gc-all-row {

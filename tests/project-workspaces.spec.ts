@@ -280,6 +280,21 @@ describe("项目管理实际交互", () => {
     expect(locations[1].path).toBe("/work/linked");
   });
 
+  it("重新关联时已选目录被筛掉，直接说明并禁止确认", async () => {
+    mount(project(1));
+    mocks.candidates.mockResolvedValue(["/work/new", "/work/other"].map((path) => ({
+      path, name: path.split("/").at(-1), commonDirectory: `${path}/.git`, repositoryId: null, error: null,
+    })));
+    await fireEvent.click(screen.getByRole("button", { name: "重新关联目录" }));
+    const panel = within(await screen.findByRole("region", { name: "候选仓库" }));
+    const choices = document.querySelectorAll<HTMLInputElement>('.candidate-panel input:is([type="radio"], [type="checkbox"])');
+    if (![...choices].some((item) => item.checked)) await fireEvent.click(choices[0]);
+    expect(panel.queryByText(/已选目录在筛选外/)).toBeNull();
+    await fireEvent.input(panel.getByRole("textbox", { name: "搜索候选仓库" }), { target: { value: "没有匹配" } });
+    expect(panel.getByText(/已选目录在筛选外/)).toBeTruthy();
+    expect(panel.getByRole("button", { name: "确认重新关联" }).hasAttribute("disabled")).toBe(true);
+  });
+
   it("候选按主机路径去重，搜索保留选择，明确清理筛选外后仅纳入可见项", async () => {
     const { data } = mount(project(1));
     mocks.update.mockResolvedValue(data);
@@ -489,7 +504,7 @@ describe("项目管理生命周期、筛选、打开与深链预览一次性消�
     const filters = screen.getByRole("group", { name: "筛选项目成员" });
     await fireEvent.click(within(filters).getByRole("button", { name: /待处理 1/ }));
     expect([...document.querySelectorAll(".project-member strong")].map((el) => el.textContent)).toEqual(["beta-missing"]);
-    await fireEvent.click(within(filters).getByRole("button", { name: /全部 3/ }));
+    await fireEvent.click(within(filters).getByRole("button", { name: "全部" }));
 
     // 多词跨名称与路径匹配 + 清空按钮。
     const search = screen.getByRole("textbox", { name: "搜索项目仓库" }) as HTMLInputElement;
@@ -613,7 +628,12 @@ describe("项目管理生命周期、筛选、打开与深链预览一次性消�
       onClose: vi.fn(),
     });
 
-    await fireEvent.click(screen.getByRole("button", { name: "取消关联清单" }));
+    await fireEvent.click(screen.getByRole("button", { name: "更多项目操作" }));
+    await screen.findByRole("menuitem", { name: "取消关联清单…" });
+    await fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "更多项目操作" })));
+    await fireEvent.click(screen.getByRole("button", { name: "更多项目操作" }));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "取消关联清单…" }));
     const confirmRegion = screen.getByRole("region", { name: "确认取消关联清单" });
     expect(confirmRegion.textContent).toContain(".dev-workspace.json");
     expect(mocks.remove).not.toHaveBeenCalled();
@@ -651,6 +671,18 @@ describe("管理项目页：项目列表、右键与浏览不改范围", () => {
     return { hostId: host, projects: [a, b] };
   }
 
+  it("搜索筛掉当前查看的项目时，右侧写出名称、数量和当前范围", async () => {
+    mocks.repoHeads.mockResolvedValue([]);
+    const data = two();
+    render(ProjectManager, { data, selectedId: data.projects[0].manifest.workspaceId, nextId: () => 1, onData: vi.fn(), onSelect: vi.fn(), onClose: vi.fn() });
+    const heading = screen.getByRole("heading", { name: "业务项目" });
+    expect(heading.classList.contains("sr-only"), "左侧已列出时不重复").toBe(true);
+    await fireEvent.input(screen.getByRole("textbox", { name: "搜索项目" }), { target: { value: "端到" } });
+    expect(heading.classList.contains("sr-only")).toBe(false);
+    expect(heading.parentElement?.parentElement?.textContent).toContain("3 个仓库");
+    expect(heading.parentElement?.parentElement?.textContent).toContain("当前范围");
+  });
+
   it("左侧列出全部项目并可搜索；点选只切换查看，不改标题栏范围，「设为当前范围」才改", async () => {
     mocks.repoHeads.mockResolvedValue([]);
     const data = two();
@@ -679,7 +711,7 @@ describe("管理项目页：项目列表、右键与浏览不改范围", () => {
     expect(event.defaultPrevented).toBe(true);
     let menu = await screen.findByRole("menu", { name: "端到端 的操作" });
     expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent?.trim())).toEqual(
-      expect.arrayContaining(["设为当前范围", "重命名…", "编辑成员…", "刷新清单", "删除项目…"]),
+      expect.arrayContaining(["设为当前范围", "重命名…", "编辑成员…", "刷新清单", "移除本地项目…"]),
     );
     await fireEvent.click(within(menu).getByRole("menuitem", { name: "重命名…" }));
     const field = await screen.findByRole("textbox", { name: "项目显示名称" });

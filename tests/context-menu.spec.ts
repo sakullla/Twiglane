@@ -863,7 +863,7 @@ describe("起始页的最近仓库菜单", () => {
     expect(mocks.openRepository, "右键不会打开仓库").not.toHaveBeenCalled();
     await fireEvent.click(within(menu).getByRole("menuitem", { name: "从最近列表移除" }));
     await waitFor(() => expect(mocks.forgetRecent).toHaveBeenCalledWith(repoPath));
-    await waitFor(() => expect(screen.getByText("还没有最近仓库，先打开或克隆一个。")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("还没有最近仓库，打开过的会列在这里。")).toBeTruthy());
   });
 
   it("键盘菜单键同样打开菜单", async () => {

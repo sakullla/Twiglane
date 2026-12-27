@@ -210,29 +210,32 @@ html.is-resizing-col, html.is-resizing-col * { cursor: col-resize !important; -w
 .welcome-brand .brand-logo { width: 50px; height: 50px; border-radius: var(--radius-xl); box-shadow: var(--shadow-md); }
 .welcome-brand .brand-text strong { font-size: 28px; font-weight: var(--weight-bold); letter-spacing: -0.04em; line-height: 1.12; }
 .welcome-brand .brand-text span { margin-top: var(--space-4); color: var(--fg-muted); font-size: var(--text-base); }
-.welcome-actions { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-6); }
+.welcome-actions { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
+/* 没有可列出的仓库：收成一列，以打开入口为中心。 */
+.welcome-inner.no-recent { grid-template-columns: minmax(0, 360px); justify-content: center; }
+.welcome-inner.no-recent .welcome-section { grid-area: auto; padding: 0; background: transparent; }
 .action-card {
   display: flex;
   align-items: center;
-  gap: var(--space-16);
+  gap: var(--space-12);
   min-width: 0;
-  min-height: 60px;
-  padding: var(--space-10) var(--space-16);
-  border: 1px solid transparent;
+  min-height: var(--control-h-36);
+  padding: var(--space-6) var(--space-16);
   border-radius: var(--radius-lg);
-  color: var(--fg);
+  color: var(--fg-muted);
+  font-size: var(--text-base);
   text-align: left;
   transition: background var(--duration-fast) var(--ease), border-color var(--duration-fast) var(--ease), box-shadow var(--duration-fast) var(--ease);
 }
-.action-card:hover:not(:disabled) { background: var(--surface); border-color: var(--border); }
+.action-card:hover:not(:disabled) { background: var(--hover); color: var(--fg); }
 .action-card:active:not(:disabled) { background: var(--active); }
 .action-card > .icon { flex: none; color: var(--fg-muted); }
 .action-card:hover:not(:disabled) > .icon { color: var(--accent-text); }
 .ac-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .ac-copy strong { font-size: var(--text-md); font-weight: var(--weight-semibold); line-height: 1.4; }
 .ac-copy > span { color: var(--fg-muted); font-size: var(--text-sm); line-height: 1.4; }
-.action-card.primary { margin-bottom: var(--space-6); background: var(--accent); color: var(--accent-fg); box-shadow: var(--shadow-sm); }
-.action-card.primary:hover:not(:disabled) { background: var(--accent-hover); box-shadow: var(--shadow-md); }
+.action-card.primary { min-height: 60px; margin-bottom: var(--space-6); background: var(--accent); color: var(--accent-fg); box-shadow: var(--shadow-sm); }
+.action-card.primary:hover:not(:disabled) { background: var(--accent-hover); color: var(--accent-fg); box-shadow: var(--shadow-md); }
 .action-card.primary > .icon, .action-card.primary:hover:not(:disabled) > .icon, .action-card.primary .ac-copy > span { color: inherit; }
 .action-card.primary .ac-copy > span { opacity: .94; }
 .action-card:disabled, .action-card.primary:disabled { background: var(--surface-2); color: var(--fg-subtle); cursor: not-allowed; box-shadow: none; }
@@ -246,8 +249,6 @@ html.is-resizing-col, html.is-resizing-col * { cursor: col-resize !important; -w
   flex-direction: column;
   border-radius: var(--radius-xl);
   background: var(--surface);
-  border: 1px solid var(--border);
-  box-shadow: var(--shadow-md);
   padding: var(--space-8);
 }
 .welcome-section-head {
@@ -312,21 +313,18 @@ html.is-resizing-col, html.is-resizing-col * { cursor: col-resize !important; -w
   align-items: center;
   justify-content: space-between;
   padding: var(--space-8) var(--space-10) 0;
-  border-top: 1px solid var(--border);
   margin-top: var(--space-6);
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
   min-height: 38px;
   font-size: var(--text-sm);
   font-variant-numeric: tabular-nums;
 }
-.welcome-count, .welcome-pager, .welcome-keys { display: inline-flex; align-items: center; }
+.welcome-count, .welcome-pager { display: inline-flex; align-items: center; }
 .welcome-count { flex-wrap: wrap; column-gap: var(--space-8); }
 .welcome-pager { flex: none; gap: var(--space-6); }
-.welcome-pager .icon-btn { border: 1px solid var(--border); color: var(--fg-muted); }
+.welcome-pager .icon-btn { color: var(--fg-muted); }
 .welcome-pager span { text-align: center; min-width: 4.2em; }
 .welcome-pager .icon-btn[aria-disabled="true"] { opacity: var(--opacity-disabled); cursor: default; background: transparent; }
-.welcome-keys .icon:last-child { margin-right: var(--space-6); }
-.welcome-list-foot:empty { display: none; }
 .welcome-empty, .welcome-no-match {
   flex: 1;
   display: flex;
@@ -340,11 +338,8 @@ html.is-resizing-col, html.is-resizing-col * { cursor: col-resize !important; -w
   padding: var(--space-24) var(--space-16);
   margin: 0;
 }
-.welcome-empty { min-height: 232px; border: 1px dashed var(--border-strong); border-radius: var(--radius-lg); margin: var(--space-8); }
-.welcome-empty > .icon, .welcome-no-match > .icon { color: var(--fg-subtle); }
-.welcome-empty:is(:hover, :focus-visible):not(:disabled) { background: var(--accent-softer); color: var(--accent-text); border-color: var(--accent); }
-.welcome-empty:is(:hover, :focus-visible):not(:disabled) > .icon { color: inherit; }
-.welcome-empty > span { margin: 0; max-width: 22em; line-height: var(--leading-normal); }
+.welcome-empty { flex: none; align-items: flex-start; padding: var(--space-4) var(--space-12); text-align: left; font-size: var(--text-sm); line-height: var(--leading-normal); }
+.welcome-no-match > .icon { color: var(--fg-subtle); }
 .welcome-diagnostic, .welcome-reason { grid-column: 1 / -1; }
 .welcome-diagnostic { display: flex; align-items: center; gap: var(--space-8); width: 100%; padding: var(--space-8) var(--space-12); border-radius: var(--radius-lg); background: var(--danger-soft); color: var(--danger-text); font-size: var(--text-sm); font-weight: var(--weight-medium); text-align: left; }
 .welcome-diagnostic > span { flex: 1; min-width: 0; }
@@ -363,7 +358,7 @@ button.welcome-diagnostic:hover { background: color-mix(in srgb, var(--danger) 1
   .welcome-inner { grid-template-columns: minmax(0, 1fr); max-width: 520px; }
   .welcome-section { grid-area: auto; }
   .welcome-start { gap: var(--space-16); }
-  .action-card { min-height: 48px; padding-block: var(--space-6); }
+  .action-card.primary { min-height: 48px; }
 }
 
 /* ---------- 业务项目标签（标题栏） ----------

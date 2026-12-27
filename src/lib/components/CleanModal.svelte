@@ -91,6 +91,8 @@
     return entries.filter((entry) => entry.path.toLowerCase().includes(q));
   });
   let selectedPaths = $derived(entries.filter((entry) => !excluded.has(entry.path)).map((entry) => entry.path));
+  /** 被筛选隐藏、但仍会一并删除的勾选项。 */
+  let hiddenSelected = $derived(selectedPaths.length - filteredEntries.filter((entry) => !excluded.has(entry.path)).length);
   let conflictingDrafts = $derived(findCleanDraftConflicts(selectedPaths, draftPaths));
   let draftConflictSet = $derived.by(() => {
     const set = new Set<string>();
@@ -322,7 +324,7 @@
             <span class="spinner"></span>正在刷新预览…
           {:else}
             共预览 <strong>{entries.length}</strong> 项，已勾选 <strong>{selectedPaths.length}</strong> 项
-            {#if query.trim()}（筛选显示 {filteredEntries.length} 项）{/if}
+            {#if query.trim()}（筛选显示 {filteredEntries.length} 项）{/if}{#if hiddenSelected > 0}<strong class="clean-hidden-selected" data-clean-hidden-selected>，其中 {hiddenSelected} 项在筛选外，仍会删除</strong>{/if}
           {/if}
         </span>
         <span class="clean-safe-hint">不触碰已跟踪文件，自动跳过嵌套 Git 仓库</span>
@@ -362,8 +364,8 @@
                 <Icon name={entry.isDir ? "folder" : "file"} size={14} />
                 <code class="clean-path truncate" title={entry.path}>{entry.path}</code>
                 <span class="clean-badges">
-                  {#if entry.isDir}<span class="clean-pill dir">目录</span>{/if}
-                  {#if entry.ignored}<span class="clean-pill ignored">已忽略</span>{/if}
+                  {#if entry.isDir}<span class="clean-note">目录</span>{/if}
+                  {#if entry.ignored}<span class="clean-note">已忽略</span>{/if}
                   {#if hasDraft}<span class="clean-pill draft">未保存草稿</span>{/if}
                 </span>
               </label>
@@ -481,8 +483,7 @@
     max-height: 250px;
     overflow: auto;
     border-radius: var(--radius);
-    box-shadow: inset 0 0 0 1px var(--border);
-    background: var(--surface);
+    border: 1px solid var(--border);
   }
   .clean-row + .clean-row {
     border-top: 1px solid var(--border);
@@ -523,13 +524,12 @@
     line-height: 18px;
     font-weight: var(--weight-medium);
   }
-  .clean-pill.dir {
-    background: var(--info-soft);
-    color: var(--info-text);
-  }
-  .clean-pill.ignored {
-    background: var(--surface-3);
+  .clean-note {
     color: var(--fg-muted);
+    font-size: var(--text-xs);
+  }
+  .clean-hidden-selected {
+    color: var(--danger-text);
   }
   .clean-pill.draft {
     background: var(--danger-soft);

@@ -330,7 +330,7 @@
               <div class="bisect-commit-actions">
                 <button
                   type="button"
-                  class={`btn btn-xs ${isBad ? "btn-danger" : "btn-ghost"}`}
+                  class={`btn btn-xs ${isBad ? "btn-secondary bisect-picked-bad" : "btn-ghost"}`}
                   aria-pressed={isBad}
                   disabled={working || Boolean(blocker)}
                   title={working ? BUSY_REASON : blocker ?? `将 ${shortOid(commit.oid)} 设为有问题提交`}
@@ -338,7 +338,7 @@
                 >有问题</button>
                 <button
                   type="button"
-                  class={`btn btn-xs ${isGood ? "btn-primary" : "btn-secondary"}`}
+                  class={`btn btn-xs ${isGood ? "btn-secondary bisect-picked-good" : "btn-ghost"}`}
                   aria-pressed={isGood}
                   disabled={working || Boolean(blocker)}
                   title={working ? BUSY_REASON : blocker ?? `将 ${shortOid(commit.oid)} 设为正常提交`}
@@ -366,6 +366,7 @@
   {/if}
 
   {#snippet footer()}
+    <span class="spacer"></span>
     <button type="button" class="btn btn-secondary" disabled={working} title={working ? BUSY_REASON : "取消并关闭"} onclick={onClose}>取消</button>
     <button
       type="button"
@@ -410,18 +411,16 @@
   .bisect-tag {
     display: inline-flex;
     align-items: center;
-    padding: 0 var(--space-6);
-    border-radius: var(--radius-xs);
     font-size: var(--text-xs);
     font-weight: var(--weight-medium);
     line-height: 20px;
   }
+  .bisect-commit-actions .bisect-picked-bad,
   .bisect-tag.bad {
-    background: var(--danger-soft);
     color: var(--danger-text);
   }
+  .bisect-commit-actions .bisect-picked-good,
   .bisect-tag.good {
-    background: var(--success-soft);
     color: var(--success-text);
   }
   .bisect-swap {
@@ -472,8 +471,7 @@
     max-height: 240px;
     overflow: auto;
     border-radius: var(--radius);
-    box-shadow: inset 0 0 0 1px var(--border);
-    background: var(--surface);
+    border: 1px solid var(--border);
   }
   .bisect-commit-row {
     display: flex;

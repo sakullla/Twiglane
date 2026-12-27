@@ -818,11 +818,12 @@ describe("单仓库高频体验增强与短板补齐 — App 外壳集成（T7�
     await fireEvent.click(stashBtn);
 
     const exportBtn = await waitFor(() => {
-      const el = document.querySelector<HTMLButtonElement>(`[data-stash-export-patch="${STASH_OID}"]`);
+      const el = document.querySelector<HTMLButtonElement>(`[data-stash-more="${STASH_OID}"]`);
       expect(el).toBeTruthy();
       return el!;
     });
     await fireEvent.click(exportBtn);
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "导出为 .patch 补丁…" }));
 
     const previewBtn = await screen.findByRole("button", { name: /生成补丁预览/ });
     await fireEvent.click(previewBtn);

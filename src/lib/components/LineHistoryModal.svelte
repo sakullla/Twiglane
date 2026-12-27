@@ -165,7 +165,7 @@
         <span class="truncate">{filePath}</span>
       </span>
       {#if rev}
-        <span class="chip" title={rev}>版本 {shortOid(rev)}</span>
+        <span class="hint" title={rev}>版本 {shortOid(rev)}</span>
       {/if}
       <span class="spacer"></span>
       <label class="lh-range-field">
@@ -246,7 +246,7 @@
                     <span>·</span>
                     <time title={formatAuthoredAt(entry.commit.authoredAt)}>{relativeTime(entry.commit.authoredAt)}</time>
                     {#if entry.filePath && entry.filePath !== filePath}
-                      <span class="chip" title={`当时路径：${entry.filePath}`}>路径 {entry.filePath}</span>
+                      <span class="hint" title={`当时路径：${entry.filePath}`}>路径 {entry.filePath}</span>
                     {/if}
                   </span>
                 </div>

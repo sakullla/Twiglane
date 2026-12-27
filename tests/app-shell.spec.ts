@@ -1700,7 +1700,8 @@ describe("应用外壳", () => {
     await openRepo();
     const localButton = screen.getByRole("button", { name: "提交到本地" });
     expect(localButton.getAttribute("aria-disabled")).toBe("true");
-    expect(document.getElementById(localButton.getAttribute("aria-describedby") ?? "")?.textContent).toContain("填写提交说明后即可提交");
+    const describedBy = (localButton.getAttribute("aria-describedby") ?? "").split(/\s+/);
+    expect(describedBy.map((id) => document.getElementById(id)?.textContent ?? "").join(" ")).toContain("填写提交说明后即可提交");
     expect(document.querySelector("[data-commit-blocker]")?.textContent).toContain("填写提交说明后即可提交");
 
     const palette = await openPalette();

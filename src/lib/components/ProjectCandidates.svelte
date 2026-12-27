@@ -10,12 +10,14 @@
     review: MembershipReview;
     busyReason?: string;
     staleReason?: string;
+    /** 同屏已有清单预览的主按钮时，这里的确认降为次要样式。 */
+    secondary?: boolean;
     missing: (path: string) => boolean;
     onApply: (paths: ReadonlySet<string>, oldPath: string | null) => void;
     onCancel: () => void;
   }
 
-  let { review, busyReason, staleReason, missing, onApply, onCancel }: Props = $props();
+  let { review, busyReason, staleReason, secondary = false, missing, onApply, onCancel }: Props = $props();
   const pageSize = 100;
   let page = $state(0);
   let query = $state("");
@@ -105,7 +107,7 @@
   <header>
     <strong>{repair ? `重新关联 · ${review.memberName}` : "选择要纳入的仓库"}</strong>
     <span class="spacer"></span>
-    <span class="hint" role="status">匹配 {filtered.length} / {candidates.length} · 已选 {chosen.size}{outside ? ` · 筛选外 ${outside}` : ""}</span>
+    <span class="hint" role="status">匹配 {filtered.length} / {candidates.length} {outside && repair ? " · 已选目录在筛选外" : ""}</span>
   </header>
   {#if staleReason}
     <div class="callout warn" role="alert">{staleReason}</div>
@@ -191,9 +193,9 @@
       </nav>
     {/if}
     <span class="spacer"></span>
-    <button class="btn btn-secondary" disabled={!!busyReason} title={busyReason} onclick={onCancel}>取消</button>
+    <button class="btn btn-ghost" disabled={!!busyReason} title={busyReason} onclick={onCancel}>取消</button>
     <button
-      class="btn btn-primary" disabled={!!disabledReason} title={disabledReason}
+      class="btn {secondary ? 'btn-secondary' : 'btn-primary'}" disabled={!!disabledReason} title={disabledReason}
       onclick={() => onApply(new Set(chosen), oldPath || null)}
     >确认{repair ? "重新关联" : `纳入 ${chosen.size} 个位置`}</button>
   </footer>
@@ -237,8 +239,6 @@
     min-height: 80px;
     overflow: auto;
     overscroll-behavior: contain;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
   }
   .candidate-results p { color: var(--fg-muted); padding: var(--space-16); text-align: center; }
   .candidate {

@@ -1372,7 +1372,8 @@ describe("R4 / R7 / R8：内联储藏差异预览（StashInlineView.svelte）", 
       snapshot: makeSnapshot({ generation: 5 }),
     };
     mocks.stashBranch.mockResolvedValue(branchResult);
-    await fireEvent.click(document.querySelector("[data-stash-inline-branch]")!);
+    await fireEvent.click(screen.getByRole("button", { name: "更多储藏操作" }));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "从储藏新建分支…" }));
     await fireEvent.click(screen.getByRole("button", { name: "创建并应用" }));
     expect(await screen.findByText("请先填写合法的分支名称。")).toBeTruthy();
     expect(mocks.stashBranch).not.toHaveBeenCalled();
@@ -1385,7 +1386,8 @@ describe("R4 / R7 / R8：内联储藏差异预览（StashInlineView.svelte）", 
 
     // 删除储藏必须经 ConfirmDialog 二次确认：后台代次刷新不会关闭确认弹窗，取消不删除，确认才删除
     mocks.deleteStash.mockResolvedValue({ generation: 6, preview: {} as never, records: [], snapshot: makeSnapshot({ generation: 6 }) });
-    await fireEvent.click(document.querySelector("[data-stash-inline-delete]")!);
+    await fireEvent.click(screen.getByRole("button", { name: "更多储藏操作" }));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "删除储藏…" }));
     const dialog = await screen.findByRole("dialog", { name: "删除这条储藏记录？" });
     await view.rerender({
       opened: { ...currentOpened, generation: 99 },
@@ -1404,7 +1406,8 @@ describe("R4 / R7 / R8：内联储藏差异预览（StashInlineView.svelte）", 
     await fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
     expect(mocks.deleteStash).not.toHaveBeenCalled();
 
-    await fireEvent.click(document.querySelector("[data-stash-inline-delete]")!);
+    await fireEvent.click(screen.getByRole("button", { name: "更多储藏操作" }));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "删除储藏…" }));
     const confirmModal = await screen.findByRole("dialog", { name: "删除这条储藏记录？" });
     await fireEvent.click(within(confirmModal).getByRole("button", { name: "确认删除" }));
     await waitFor(() =>

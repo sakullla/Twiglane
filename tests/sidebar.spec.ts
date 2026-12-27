@@ -1512,7 +1512,7 @@ describe("起始页", () => {
         onDiagnose,
       } as never,
     });
-    expect(screen.getByText("还没有最近仓库，先打开或克隆一个。")).toBeTruthy();
+    expect(screen.getByText("还没有最近仓库，打开过的会列在这里。")).toBeTruthy();
     await fireEvent.click(screen.getByRole("button", { name: /Git 不可用/ }));
     expect(onDiagnose).toHaveBeenCalled();
   });

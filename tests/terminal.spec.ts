@@ -669,6 +669,22 @@ describe("终端面板", () => {
     await waitFor(() => expect(mocks.api.terminalAttach).toHaveBeenCalledWith("b"));
   });
 
+  it("后台标签页的终端退出后，标签上直接写明；切过去后由右侧状态写全", async () => {
+    backend.set("a", snapshot({ sessionId: "a", label: "PowerShell", output: "a-out" }));
+    backend.set("b", snapshot({ sessionId: "b", profile: "cmd", label: "命令提示符", output: "b-out" }));
+    await renderPanel();
+    await waitFor(() => expect(tabs()).toHaveLength(2));
+    await waitFor(() => expect(mocks.api.terminalAttach).toHaveBeenCalledWith("b"));
+    await waitFor(() => expect(stateOf()).toBe("running"));
+    expect(document.querySelector(".terminal-tab-state")).toBeNull();
+
+    emit(TERMINAL_EXIT_EVENT, { sessionId: "b", seq: 9, exitCode: 2, signal: null });
+    await waitFor(() => expect(tabs()[1].querySelector(".terminal-tab-state")?.textContent).toBe("已退出"));
+    await fireEvent.click(tabs()[1]);
+    await waitFor(() => expect(document.querySelector("[data-terminal-state]")?.textContent).toContain("退出码 2"));
+    expect(document.querySelector("[data-terminal-state]")?.classList.contains("sr-only")).toBe(false);
+  });
+
   it("附着和重新启动后都把 xterm 的真实行列同步给会话，不停留在后端默认 24×80", async () => {
     await renderPanel();
     const term = await waitForTerminal();

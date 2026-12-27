@@ -21,7 +21,7 @@
     </div>
   </Modal>
 {:catch}
-  <Modal title={`无法打开${panel.title}`} titleId="failed-task-title" icon="alert-circle" size="sm" {returnFocus} {onClose}>
+  <Modal title={`无法打开${panel.title}`} titleId="failed-task-title" icon="alert-circle" tone="danger" size="sm" {returnFocus} {onClose}>
     <p role="alert">界面资源加载失败。可以重新加载，或关闭窗口返回原来的位置。</p>
     {#snippet footer()}
       <span class="spacer"></span>

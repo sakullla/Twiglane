@@ -103,17 +103,8 @@
   border-radius: var(--radius-xs);
   outline: none;
 }
-/* 状态点：运行中 success、已退出 warning、失败 danger、启动中弱化。 */
-.terminal-tab-dot {
-  width: 6px;
-  height: 6px;
-  flex: none;
-  border-radius: 50%;
-  background: var(--success);
-}
-.terminal-tab[data-state="exited"] .terminal-tab-dot { background: var(--warning-text); }
-.terminal-tab[data-state="failed"] .terminal-tab-dot { background: var(--danger-text); }
-.terminal-tab[data-state="starting"] .terminal-tab-dot { background: var(--fg-subtle); }
+.terminal-tab-state { flex: none; color: var(--warning-text); }
+.terminal-tab[data-state="failed"] .terminal-tab-state { color: var(--danger-text); }
 .terminal-tab-count {
   display: inline-flex;
   align-items: center;

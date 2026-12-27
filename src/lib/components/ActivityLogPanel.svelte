@@ -332,7 +332,7 @@
     <div class="activity-title">
       <Icon name="activity-log" size={13} />
       <strong>活动日志</strong>
-      <span class="activity-total" title={`当前仓库共 ${entries.length} 条记录`} role="status">{filteredEntries.length === entries.length ? entries.length : `${filteredEntries.length}/${entries.length}`}</span>
+      <span class="activity-total" title={`当前仓库共 ${entries.length} 条记录`} role="status">{filteredEntries.length === entries.length ? "" : `${filteredEntries.length}/${entries.length}`}</span>
     </div>
 
     <div class="segmented activity-filters" role="group" aria-label="活动日志筛选">
@@ -347,13 +347,13 @@
         data-activity-filter="write"
         aria-pressed={filter === "write"}
         onclick={() => (filter = "write")}
-      >写入 {writeCount}</button>
+      >写入{writeCount ? ` ${writeCount}` : ""}</button>
       <button
         type="button"
         data-activity-filter="error"
         aria-pressed={filter === "error"}
         onclick={() => (filter = "error")}
-      >失败 {errorCount}</button>
+      >失败{errorCount ? ` ${errorCount}` : ""}</button>
     </div>
 
     <label class="activity-search">
@@ -475,11 +475,11 @@
               >
                 <Icon name={expanded ? "chevron-down" : "chevron-right"} size={12} />
                 <span class="activity-time">{formatActivityTime(entry.timestampMs)}</span>
-                <span class={`activity-tag source ${entry.source}`}>{entry.source === "remote" ? "远端 SSH" : "本地"}</span>
+                {#if entry.source === "remote"}<span class="activity-tag source remote">远端 SSH</span>{/if}
                 <span class={`activity-tag kind ${entry.kind}`}>{entry.kind === "write" ? "写入" : "读取"}</span>
                 <code class="activity-cmd" title={`git ${entry.args.join(" ")}`}>git {entry.args.join(" ")}</code>
                 <span class="activity-duration">{formatActivityDuration(entry.durationMs)}</span>
-                <span class={`activity-tag status ${entry.status}`}>{formatActivityStatus(entry)}</span>
+                <span class={`activity-tag status ${entry.status}`} class:sr-only={entry.status === "ok"}>{formatActivityStatus(entry)}</span>
               </button>
               <button
                 type="button"
@@ -582,14 +582,6 @@
     white-space: nowrap;
   }
   .activity-total {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 18px;
-    height: 18px;
-    padding: 0 var(--space-6);
-    border-radius: var(--radius-pill);
-    background: var(--surface-3);
     color: var(--fg-muted);
     font-size: var(--text-xs);
     font-variant-numeric: tabular-nums;
@@ -709,34 +701,19 @@
   .activity-tag {
     display: inline-flex;
     align-items: center;
-    height: var(--control-pill-sm);
-    padding: 0 var(--space-6);
-    border-radius: var(--radius-pill);
     font-size: var(--text-xs);
     font-weight: var(--weight-medium);
     flex: none;
     white-space: nowrap;
-    background: var(--surface-3);
     color: var(--fg-muted);
   }
-  .activity-tag.source.remote {
-    background: var(--info-soft);
-    color: var(--info-text);
-  }
   .activity-tag.kind.write {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-  }
-  .activity-tag.status.ok {
-    background: var(--success-soft);
-    color: var(--success-text);
+    color: var(--fg);
   }
   .activity-tag.status.error {
-    background: var(--danger-soft);
     color: var(--danger-text);
   }
   .activity-tag.status.cancelled {
-    background: var(--warning-soft);
     color: var(--warning-text);
   }
   .activity-detail {

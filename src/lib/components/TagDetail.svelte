@@ -681,26 +681,23 @@
       ? { tone: "ok", label: `${branchLabel} 已包含`, title: `当前分支 ${branchLabel} 的历史包含此标签` }
       : { tone: "muted", label: `不在 ${branchLabel} 中`, title: `当前分支 ${branchLabel} 的历史不包含此标签` };
   });
-  let showRemoteNote = $derived(Boolean(remoteSelect) || status.tone === "danger" || status.tone === "ignore");
+  /** 列表行已标出远程状态。详情只为不一致和未知补充原因，标签信息收起时改在标题旁显示。 */
+  let remoteAttention = $derived(status.tone === "danger" || status.tone === "ignore");
+  let showRemoteNote = $derived(Boolean(remoteSelect) || remoteAttention);
+  let verifyDetailShown = $derived(Boolean(factsExpanded && verification && (verification.verified || verifying)));
 </script>
 
 <div class="tag-detail-body">
   <header class="tag-detail-head">
     <h2 class="tag-detail-title">
-      <span class="tag-hero-icon" aria-hidden="true"><Icon name="tag" size={16} /></span>
       <span class="tag-detail-name" title={tag.name}>{tag.name}</span>
       <span class="tag-hero-badges">
-        {#if isHead}<span class="tag-head-badge" data-tag-head title="当前工作区 HEAD 正指向此标签">HEAD</span>{/if}
-        {#if tagIdentity.prerelease}<span class="tag-pre-badge" data-tag-prerelease title={`预发布版本：${tagIdentity.prerelease}`}>预发布</span>{/if}
-        <span class="tag-kind-badge" data-tag-kind={kind}>{kind === "annotated" ? "附注标签" : kind === "lightweight" ? "轻量标签" : "类型未知"}</span>
-        {#if verification}
+        {#if verification && !verifyDetailShown}
           <span class={`chip ${verification.tone === "neutral" ? "" : verification.tone}`} data-tag-signed data-tag-verify={verification.verified ? verification.tone : "unverified"} title={verification.title}>
             {#if verification.tone === "ok"}<Icon name="check" size={11} />{:else if verification.tone !== "neutral"}<Icon name="alert-circle" size={11} />{/if}{verification.label}
           </span>
         {/if}
-        <span class={`chip ${status.tone}`} data-remote-status title={status.title}>
-          {status.label}{#if status.tone === "ok" && !remoteSelect}<span class="tag-remote-pill-name">· {remote}</span>{/if}
-        </span>
+        {#if remoteAttention && !factsExpanded}<span class={`chip ${status.tone}`} data-remote-status title={status.title}>{status.label}</span>{/if}
       </span>
     </h2>
     <div class="tag-detail-actions" role="toolbar" aria-label={`标签 ${tag.name} 的主要操作`}>
@@ -753,7 +750,6 @@
   <section class="tag-spotlight" aria-label="目标提交与标签信息">
     <div class="tag-spotlight-main">
       <div class="tag-spotlight-commit">
-        <span class="tag-spotlight-icon" aria-hidden="true"><Icon name="commit" size={15} /></span>
         <div class="tag-spotlight-copy">
           {#if kind === "lightweight"}<span class="tag-commit-prefix">提交</span>{/if}
           <span class="tag-commit-subject" data-tag-commit-subject>{#if tag.commitSubject}<AutolinkText text={tag.commitSubject} rules={autolinkRules} />{:else}{kind === "unknown" ? "—（旧版本数据，缺少提交摘要）" : "—"}{/if}</span>
@@ -787,6 +783,7 @@
 
     {#if factsExpanded}
       <div class="tag-meta-strip">
+        <span class="tag-meta-item" data-tag-kind={kind}>{kind === "annotated" ? "附注标签" : kind === "lightweight" ? "轻量标签" : "类型未知"}</span>
         {#if tag.commitAuthor}
           <span class="tag-meta-item" title="提交作者">
             <Icon name="user" size={12} />
@@ -818,8 +815,8 @@
       </div>
 
       <!-- R5 签名验证结果以可见文字给出：状态、签名者、原因；远端仓库注明按远端主机的密钥环境验证。 -->
-      {#if verification && (verification.verified || verifying)}
-        <p class={`tag-verify-detail ${verification.verified ? verification.tone : ""}`} data-tag-verify-detail={verification.verified ? verification.tone : "verifying"} role="status">
+      {#if verification && verifyDetailShown}
+        <p class={`tag-verify-detail ${verification.verified ? verification.tone : ""}`} data-tag-signed title={verification.title} data-tag-verify-detail={verification.verified ? verification.tone : "verifying"} role="status">
           {#if verifying && !verification.verified}
             <span class="spinner" aria-hidden="true"></span><span>正在验证签名…</span>
           {:else}
@@ -881,10 +878,10 @@
       <div class="tag-changes-controls">
         <div class="segmented tag-changes-tabs" role="tablist" aria-label="变更内容">
           <button type="button" role="tab" id="tag-tab-commits" tabindex={tab === "commits" ? 0 : -1} onkeydown={onTabKey} aria-controls="tag-tabpanel" aria-selected={tab === "commits"} onclick={() => (tab = "commits")}>
-            提交{#if currentRange}<span class="count">{currentRange.total}</span>{/if}
+            提交
           </button>
           <button type="button" role="tab" id="tag-tab-files" tabindex={tab === "files" ? 0 : -1} onkeydown={onTabKey} aria-controls="tag-tabpanel" aria-selected={tab === "files"} onclick={() => (tab = "files")}>
-            文件{#if currentFiles}<span class="count">{currentFiles.total}</span>{/if}
+            文件
           </button>
         </div>
         {#if onCompare}

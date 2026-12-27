@@ -637,10 +637,7 @@
           />
         </div>
       {:else}
-        <div class="callout info">
-          <Icon name="info" size={15} />
-          <span>HTTP(S) 地址需要登录时会在这里提示输入用户名和密码；SSH 地址使用 SSH agent。不要把令牌写进地址。</span>
-        </div>
+        <p class="hint">HTTP(S) 地址需要登录时会在这里提示输入用户名和密码；SSH 地址使用 SSH agent。不要把令牌写进地址。</p>
       {/if}
       {#if cloneError}
         <div class="callout error" role="alert" data-clone-error>
@@ -706,7 +703,6 @@
               openRowMenu(remote, pointFor(event.currentTarget), moreBtn);
             }}
           >
-            <Icon name="cloud" />
             <div class="lr-main">
               <span class="lr-title">
                 {#if renaming?.from === remote.name}
@@ -728,7 +724,7 @@
                       }
                     }}
                   />
-                  <button type="button" class="btn btn-primary btn-sm" data-remote-rename-save title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={() => void submitRename()}>重命名</button>
+                  <button type="button" class="btn btn-secondary btn-sm" data-remote-rename-save title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={() => void submitRename()}>重命名</button>
                   <button type="button" class="btn btn-ghost btn-sm" onclick={() => (renaming = null)}>取消</button>
                 {:else}
                 <span>{remote.name}</span>
@@ -759,7 +755,7 @@
                       }
                     }}
                   />
-                  <button type="button" class="btn btn-primary btn-sm" data-remote-push-save title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={() => void submitPushUrl(false)}>保存</button>
+                  <button type="button" class="btn btn-secondary btn-sm" data-remote-push-save title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={() => void submitPushUrl(false)}>保存</button>
                   {#if remote.pushUrl}
                     <button type="button" class="btn btn-secondary btn-sm" data-remote-push-clear title={blocked ? BUSY_REASON : "推送回到获取地址"} disabled={blocked} onclick={() => void submitPushUrl(true)}>清除推送地址</button>
                   {/if}

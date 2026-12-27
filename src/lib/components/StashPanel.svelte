@@ -1387,30 +1387,16 @@
                   }}
                 >
                   <span class="sr-chevron"><Icon name="chevron-right" size={13} class={isExpanded ? "rot90" : ""} /></span>
-                  <span class="sr-icon"><Icon name="archive" size={14} /></span>
                   <div class="sr-main">
                     <strong class:untitled={!record.message}>{record.message || "未填写说明"}</strong>
                     <span class="hint" title={`${record.oid}${record.parentOid ? `\n基线提交：${shortOid(record.parentOid)}` : ""}\n${formatAuthoredAt(record.committedAt)}`}>
-                      <span class="mono">{shortOid(record.oid)}</span> · {relativeTime(record.committedAt)}{#if record.parentOid} · 基线 <span class="mono">{shortOid(record.parentOid)}</span>{/if}
+                      <span class="mono">{shortOid(record.oid)}</span> · {relativeTime(record.committedAt)}
                     </span>
                   </div>
                 </button>
-                <!-- 行尾只留最高频直达动作「恢复并删除」与「⋯」更多菜单，其余动作（恢复并保留、新建分支、复制、删除）
+                <!-- 行尾只留最高频直达动作「恢复并删除」与「⋯」更多菜单，其余动作（恢复并保留、新建分支、导出、复制、删除）
                      统一收进 ContextMenu，右键整行与点「⋯」打开同一份菜单。 -->
                 <div class="stash-record-actions">
-                  {#if onExportStashPatch}
-                    <button
-                      type="button"
-                      class="btn btn-ghost btn-sm"
-                      data-stash-export-patch={record.oid}
-                      aria-label="导出为 .patch 补丁…"
-                      title={exportStashPatchDisabledReason ?? "将这条临时保存导出为 .patch 补丁文件"}
-                      disabled={Boolean(exportStashPatchDisabledReason)}
-                      onclick={() => onExportStashPatch?.(record)}
-                    >
-                      <Icon name="file-diff" size={13} />导出 .patch…
-                    </button>
-                  {/if}
                   <button
                     type="button"
                     class="btn btn-secondary btn-sm"
@@ -1425,7 +1411,7 @@
                     data-stash-more={record.oid}
                     aria-label={`临时保存 ${shortOid(record.oid)} 的更多操作`}
                     aria-haspopup="menu"
-                    title="更多操作：恢复并保留、新建分支、预览内容、复制哈希、删除"
+                    title="更多操作：恢复并保留、新建分支、导出补丁、复制哈希、删除"
                     onclick={(event) => {
                       event.stopPropagation();
                       const rect = event.currentTarget.getBoundingClientRect();
@@ -1459,35 +1445,19 @@
                         {/if}
                       </span>
                       <span class="spacer"></span>
-                      <div class="stash-preview-quick-actions" role="group" aria-label="储藏快捷操作">
-                        <button
-                          type="button"
-                          class="btn btn-ghost btn-sm"
-                          disabled={disabled || busy}
-                          title={disabled || busy ? BUSY_REASON : "恢复到工作区并保留此临时保存记录"}
-                          onclick={() => restore(record.oid)}
-                        >
-                          <Icon name="download" size={12} /><span>恢复并保留</span>
-                        </button>
-                        <button
-                          type="button"
-                          class="btn btn-ghost btn-sm"
-                          disabled={disabled || busy}
-                          title={disabled || busy ? BUSY_REASON : "从这条记录原始基线新建分支并应用"}
-                          onclick={() => void openBranchPrompt(record)}
-                        >
-                          <Icon name="branch" size={12} /><span>新建分支…</span>
-                        </button>
-                        <button
-                          type="button"
-                          class="btn btn-ghost btn-sm stash-preview-danger"
-                          disabled={disabled || busy}
-                          title={disabled || busy ? BUSY_REASON : "删除此临时保存记录（需二次确认）"}
-                          onclick={() => askDelete(record)}
-                        >
-                          <Icon name="trash" size={12} /><span>删除…</span>
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        class="btn btn-secondary btn-sm"
+                        data-stash-restore-file
+                        disabled={!selectedFile || Boolean(restoreStashFileDisabledReason) || restoreLoading}
+                        title={restoreStashFileDisabledReason ?? (selectedFile ? `仅将 ${selectedFile.path} 从临时保存恢复到工作区，保留原临时保存记录` : "先选择一个文件")}
+                        onclick={() => {
+                          if (expandedOid && selectedFile) void requestRestoreFile(expandedOid, selectedFile);
+                        }}
+                      >
+                        {#if restoreLoading}<span class="spinner"></span>{:else}<Icon name="rotate-ccw" size={13} />{/if}
+                        恢复此文件到工作区…
+                      </button>
                     </div>
                     <div class="stash-preview-split">
                       <div class="stash-preview-sidebar">
@@ -1548,7 +1518,6 @@
                                 <span class={`st ${mark.tone}`} title={mark.label} aria-label={mark.label}>{mark.letter}</span>
                                 <span class="stash-preview-file-name">{parts.name}</span>
                                 {#if parts.dir}<span class="stash-preview-file-dir"><bdi>{parts.dir}</bdi></span>{/if}
-                                {#if file.untracked}<span class="stash-untracked-tag">未跟踪</span>{/if}
                                 <LineCounts
                                   stat={file.binary
                                     ? { additions: null, deletions: null, oldSize: file.oldSize, newSize: file.newSize }
@@ -1563,26 +1532,6 @@
                         </ul>
                       </div>
                       <div class="stash-preview-diff">
-                        {#if selectedFile}
-                          <div class="stash-preview-diff-bar" data-stash-preview-toolbar>
-                            <span class="mono truncate stash-preview-diff-path" title={selectedFile.path}>{selectedFile.path}</span>
-                            {#if selectedFile.untracked}<span class="stash-untracked-tag">未跟踪</span>{/if}
-                            <span class="spacer"></span>
-                            <button
-                              type="button"
-                              class="btn btn-secondary btn-sm"
-                              data-stash-restore-file
-                              disabled={Boolean(restoreStashFileDisabledReason) || restoreLoading}
-                              title={restoreStashFileDisabledReason ?? "仅将此文件从临时保存恢复到工作区，保留原临时保存记录"}
-                              onclick={() => {
-                                if (expandedOid && selectedFile) void requestRestoreFile(expandedOid, selectedFile);
-                              }}
-                            >
-                              {#if restoreLoading}<span class="spinner"></span>{:else}<Icon name="rotate-ccw" size={13} />{/if}
-                              恢复此文件到工作区…
-                            </button>
-                          </div>
-                        {/if}
                         {#if diffOptionsDegraded}
                           <p class="hint stash-diff-options-hint" role="status" data-stash-diff-options-hint>
                             <Icon name="info" size={12} />远端组件版本过旧，当前差异已回退为默认算法与 3 行上下文，请升级后使用。
@@ -1781,7 +1730,6 @@
     background: var(--accent-softer);
     color: var(--fg);
     font-size: var(--text-xs);
-    box-shadow: inset 0 0 0 1px var(--border);
   }
   .stash-branch-form {
     display: flex;
@@ -1792,20 +1740,6 @@
     display: flex;
     justify-content: flex-end;
     gap: var(--space-8);
-  }
-  .stash-preview-diff-bar {
-    display: flex;
-    align-items: center;
-    gap: var(--space-8);
-    padding: var(--space-6) var(--space-8);
-    border-bottom: 1px solid var(--border);
-    background: var(--surface-2);
-    min-width: 0;
-  }
-  .stash-preview-diff-path {
-    font-size: var(--text-xs);
-    color: var(--fg);
-    min-width: 0;
   }
   .stash-diff-options-hint {
     margin: 0;
@@ -1822,10 +1756,6 @@
     align-items: center;
     flex-wrap: wrap;
     gap: var(--space-6);
-    padding: var(--space-6) var(--space-8);
-    border-radius: var(--radius-sm);
-    background: var(--surface);
-    border: 1px solid var(--border);
     font-size: var(--text-xs);
   }
   .stash-preview-stats {
@@ -1844,19 +1774,6 @@
   }
   .stash-preview-delta.del {
     color: var(--del-fg);
-  }
-  .stash-preview-quick-actions {
-    display: inline-flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: var(--space-4);
-  }
-  .stash-preview-danger {
-    color: var(--danger-text);
-  }
-  .stash-preview-danger:hover:not(:disabled) {
-    background: var(--danger-soft);
-    color: var(--danger-text);
   }
   .stash-preview-sidebar {
     display: flex;

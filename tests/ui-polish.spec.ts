@@ -66,7 +66,7 @@ afterEach(() => {
 });
 
 describe("UI/UX 交互与视觉细节", () => {
-  it("命令面板高亮命中片段、显示底部提示与匹配计数，并支持 Ctrl+N/Ctrl+P 导航", async () => {
+  it("命令面板高亮命中片段，并支持 Ctrl+N/Ctrl+P 导航", async () => {
     const runFirst = vi.fn();
     const runSecond = vi.fn();
     render(CommandPalette, {
@@ -85,7 +85,8 @@ describe("UI/UX 交互与视觉细节", () => {
 
     const marks = [...document.querySelectorAll(".palette-item mark")].map((node) => node.textContent);
     expect(marks).toEqual(["推送", "推送"]);
-    expect(document.querySelector(".palette-foot-count")?.textContent).toBe("共 2 项");
+    expect(document.querySelector(".palette-foot")).toBeNull();
+    expect(screen.getAllByRole("option")).toHaveLength(2);
 
     await fireEvent.keyDown(input, { key: "n", ctrlKey: true });
     expect(screen.getAllByRole("option")[1].getAttribute("aria-selected")).toBe("true");
@@ -288,6 +289,7 @@ describe("UI/UX 交互与视觉细节", () => {
         gitResult: { kind: "committed", oid: "abcdef1234567890" },
         worktree: { state: "unknown" },
         returnState: { state: "returned", revision: 1 },
+        returnedWorktree: { state: "clean" },
         writeLocked: false,
         canFeedback: true,
       });
@@ -506,7 +508,7 @@ describe("UI/UX 交互与视觉细节", () => {
       // 展开预览已跟踪与未跟踪文件及只读 DiffView
       await fireEvent.click(screen.getByRole("button", { name: /预览临时保存 1111111 内容/ }));
       await waitFor(() => expect(detailSpy).toHaveBeenCalledWith("/repo/twiglane", stashStateData.records[0].oid, 5, 1));
-      expect(await screen.findByText("未跟踪")).toBeTruthy();
+      expect(await screen.findByLabelText("未跟踪")).toBeTruthy();
       await waitFor(() => expect(diffSpy).toHaveBeenCalledWith("/repo/twiglane", stashStateData.records[0].oid, "src/app.ts", false, 5, 1, null, 0, 0));
       expect(document.body.textContent).toContain("const ok = true;");
 

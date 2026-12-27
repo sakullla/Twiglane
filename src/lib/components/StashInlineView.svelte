@@ -658,6 +658,31 @@
     };
   }
 
+  function openStashMenu(anchor: HTMLElement) {
+    const reason = actionDisabledReason ?? (actionDisabled ? BUSY_REASON : undefined);
+    const rect = anchor.getBoundingClientRect();
+    fileMenuReturnFocus = anchor;
+    fileMenu = {
+      x: rect.right - 220,
+      y: rect.bottom + 4,
+      label: "储藏操作",
+      entries: [
+        { id: "stash-inline-branch", label: "从储藏新建分支…", icon: "branch", disabledReason: reason, run: () => void openBranchModal() },
+        ...(onExportStashPatch
+          ? [{
+              id: "stash-inline-export",
+              label: "导出为 .patch 补丁…",
+              icon: "file-diff" as const,
+              disabledReason: !canExportStashPatch ? REMOTE_UPGRADE_HINT : reason,
+              run: () => onExportStashPatch?.(stash),
+            }]
+          : []),
+        { separator: true },
+        { id: "stash-inline-delete", label: "删除储藏…", icon: "trash", danger: true, disabledReason: reason, run: () => (confirmDelete = true) },
+      ],
+    };
+  }
+
   let deleteNotes = $derived<ConfirmNote[]>([
     { tone: "warn", text: "删除后这条储藏记录将从储藏列表中永久移除，无法直接恢复。" },
     { tone: "info", text: "当前工作区与暂存区内容不会被修改。" },
@@ -686,9 +711,6 @@
 <section class="stash-inline" aria-label="储藏差异预览" data-stash-inline-view={stash.oid}>
   <header class="stash-inline-header" data-stash-inline-header>
     <div class="stash-inline-title-block">
-      <span class="stash-inline-icon" aria-hidden="true">
-        <Icon name="archive" size={16} />
-      </span>
       <div class="stash-inline-copy">
         <div class="stash-inline-heading">
           <strong class="truncate" title={stash.message || "未命名储藏"}>{stash.message || "未命名储藏"}</strong>
@@ -733,37 +755,14 @@
       </button>
       <button
         type="button"
-        class="btn btn-secondary btn-sm"
-        data-stash-inline-branch
-        disabled={actionDisabled}
-        title={actionDisabledReason ?? "基于此储藏新建分支并应用改动"}
-        onclick={() => void openBranchModal()}
+        class="icon-btn sm"
+        data-stash-inline-more
+        aria-label="更多储藏操作"
+        aria-haspopup="menu"
+        title="新建分支、导出补丁或删除"
+        onclick={(event) => openStashMenu(event.currentTarget)}
       >
-        <Icon name="branch" size={13} />建分支…
-      </button>
-      {#if onExportStashPatch}
-        <button
-          type="button"
-          class="btn btn-ghost btn-sm"
-          data-stash-inline-export
-          aria-label="导出补丁"
-          disabled={actionDisabled || !canExportStashPatch}
-          title={!canExportStashPatch ? REMOTE_UPGRADE_HINT : actionDisabledReason ?? "导出为 .patch 补丁文件"}
-          onclick={() => onExportStashPatch?.(stash)}
-        >
-          <Icon name="file" size={14} /><span>导出补丁</span>
-        </button>
-      {/if}
-      <button
-        type="button"
-        class="btn btn-danger-soft btn-sm"
-        data-stash-inline-delete
-        aria-label="删除储藏…"
-        disabled={actionDisabled}
-        title={actionDisabledReason ?? "删除这条储藏记录（需要确认）"}
-        onclick={() => (confirmDelete = true)}
-      >
-        <Icon name="trash" size={14} /><span>删除…</span>
+        <Icon name="more" size={14} />
       </button>
       {#if onClose}
         <button
@@ -1125,17 +1124,6 @@
     flex: 1 1 160px;
   }
 
-  .stash-inline-icon {
-    display: grid;
-    place-items: center;
-    width: var(--control-h-30);
-    height: var(--control-h-30);
-    border-radius: var(--radius);
-    background: var(--accent-soft);
-    color: var(--accent-text);
-    flex: none;
-  }
-
   .stash-inline-copy {
     display: flex;
     flex-direction: column;
@@ -1157,9 +1145,6 @@
 
   .stash-inline-oid {
     flex: none;
-    padding: var(--space-2) var(--space-6);
-    border-radius: var(--radius-xs);
-    background: var(--surface-3);
     color: var(--fg-muted);
     font-family: var(--mono);
     font-size: var(--text-xs);
@@ -1229,8 +1214,7 @@
   }
 
   .stash-inline-files-head {
-    padding: var(--space-8);
-    border-bottom: 1px solid var(--border);
+    padding: var(--space-8) var(--space-8) var(--space-4);
     flex: none;
   }
 
@@ -1291,7 +1275,6 @@
   .stash-file-action {
     flex: none;
     padding: var(--space-8);
-    border-top: 1px solid var(--border);
   }
   .stash-file-action .btn {
     width: 100%;
@@ -1303,12 +1286,6 @@
     }
     .stash-inline-title-block { gap: var(--space-6); }
     .stash-inline-actions { gap: var(--space-4); }
-    .stash-inline-actions [data-stash-inline-export],
-    .stash-inline-actions [data-stash-inline-delete] {
-      width: var(--control-h-28);
-      padding-inline: 0;
-    }
-    [data-stash-inline-export] span, [data-stash-inline-delete] span { display: none; }
     .stash-inline-file { gap: var(--space-4); padding-inline: var(--space-6); }
   }
 

@@ -421,7 +421,7 @@
 
             {#if exportKind === "worktree"}
               {#if exportPaths.length > 0}
-                <span class="chip" data-patch-export-paths>
+                <span class="patch-range" data-patch-export-paths>
                   已限定 {exportPaths.length} 个文件
                   <button
                     type="button"
@@ -584,7 +584,7 @@
             <div class="patch-check-head">
               <strong>预检结果</strong>
               <span
-                class={`chip ${preview.canApplyClean ? "ok" : preview.canApplyThreeWay ? "warn" : "danger"}`}
+                class={`${preview.canApplyClean ? "patch-check-ok" : "chip"} ${preview.canApplyClean ? "" : preview.canApplyThreeWay ? "warn" : "danger"}`}
                 title={!preview.canApplyClean && preview.canApplyThreeWay ? "可切换为三方合并回退（git apply --3way）" : undefined}
               >
                 {preview.canApplyClean ? "可干净应用" : preview.canApplyThreeWay ? "存在冲突（可尝试三方合并）" : "预检未通过"}
@@ -700,7 +700,7 @@
     {#if tab === "apply"}
       <button
         type="button"
-        class="btn btn-primary"
+        class={`btn ${applyResult?.hasConflicts && onOpenMerge ? "btn-secondary" : "btn-primary"}`}
         data-patch-apply-submit
         title={disabled
           ? BUSY_REASON
@@ -743,6 +743,14 @@
     align-items: center;
     flex-wrap: wrap;
     gap: var(--space-8);
+  }
+  .patch-range {
+    display: inline-flex;
+    align-items: center;
+    font-size: var(--text-sm);
+  }
+  .patch-check-ok {
+    color: var(--fg-muted);
   }
   .patch-chip-clear {
     display: inline-flex;
@@ -802,8 +810,7 @@
     overflow: auto;
     padding: var(--space-8);
     border-radius: var(--radius-sm);
-    background: var(--surface);
-    box-shadow: inset 0 0 0 1px var(--border);
+    background: var(--surface-2);
     font-family: var(--mono);
     font-size: var(--code-font-size);
     color: var(--fg);

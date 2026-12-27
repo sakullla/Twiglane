@@ -406,7 +406,9 @@ describe("ExternalToolsSettings：多工具设置页", () => {
     const editor = document.querySelector<HTMLElement>('[data-external-tool-kind="editor"]')!;
     expect(within(editor).getByDisplayValue("C:/nvim/nvim.exe")).toBeTruthy();
     expect(editor.querySelector('[data-external-tool-retired="nvim"]')?.textContent).toContain("该预设已不推荐");
-    expect(within(editor).getByText("Neovim")).toBeTruthy();
+    // 名称与预设名相同时只在名称输入框里出现一次。
+    expect(within(editor).getByDisplayValue("Neovim")).toBeTruthy();
+    expect(within(editor).queryByText("Neovim")).toBeNull();
     expect(document.querySelector('[data-external-tool-empty="mergeTool"]')).toBeTruthy();
 
     await fireEvent.click(screen.getByRole("button", { name: /自动探测本机工具/ }));

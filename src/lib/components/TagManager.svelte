@@ -2449,7 +2449,7 @@
         disabled={off}
         title={off ? filterDisabledReason : item.title}
         onclick={() => (filter = item.id)}
-      >{item.label}{#if count !== null}<span class="tfp-num">{count}</span>{/if}</button>
+      >{item.label}{#if count}<span class="tfp-num">{count}</span>{/if}</button>
     {/each}
   </div>
 {/snippet}
@@ -2560,8 +2560,9 @@
 
 {#snippet signChip(tag: TagRecord)}
   {@const view = verificationOf(tag)}
-  {#if view}
-    <span class={`chip ${view.tone === "neutral" ? "" : view.tone}`} data-tag-sign-chip={view.verified ? view.tone : "unverified"} title={view.title}>{view.label}{#if view.verified && view.title !== view.label}<span class="sr-only">：{view.title}</span>{/if}</span>
+  <!-- 正常的签名结果只在详情里写，行上只标需要留意的。 -->
+  {#if view?.verified && view.tone !== "ok"}
+    <span class={`chip ${view.tone === "neutral" ? "" : view.tone}`} data-tag-sign-chip={view.tone} title={view.title}>{view.label}{#if view.title !== view.label}<span class="sr-only">：{view.title}</span>{/if}</span>
   {/if}
 {/snippet}
 
@@ -2642,7 +2643,7 @@
   >
     <span class="tag-row-icon"><Icon name={remoteOnlyRow ? "cloud" : "tag"} size={15} /></span>
     <div class="lr-main">
-      <span class="lr-title"><span title={tag.name}>{tag.name}</span>{#if tagKind(tag) === "annotated"}<span class="chip tag">附注</span>{/if}{#if !remoteOnlyRow}{@render signChip(tag)}{/if}<span class={`chip ${status.tone}`} data-remote-status title={status.title}>{status.label}</span></span>
+      <span class="lr-title"><span title={tag.name}>{tag.name}</span>{#if !remoteOnlyRow}{@render signChip(tag)}{/if}{#if status.tone !== "ok"}<span class={`chip ${status.tone}`} data-remote-status title={status.title}>{status.label}</span>{/if}</span>
       <span class="lr-sub tag-target">
         <code>{shortOid(tag.targetOid)}</code>
         <button type="button" tabindex={-1} aria-label={`复制标签 ${tag.name} 的目标哈希`} title="复制完整目标哈希" onclick={() => copyOid(tag.targetOid)}><Icon name={copied === tag.targetOid ? "check" : "copy"} size={11} class={copied === tag.targetOid ? "tag-copied" : ""} /></button>
@@ -2707,9 +2708,7 @@
   <div class="tag-detail-body" data-tag-remote-only-detail>
     <header class="tag-detail-head">
       <h2 class="tag-detail-title">
-        <span class="tag-hero-icon" aria-hidden="true"><Icon name="cloud" size={16} /></span>
         <span class="tag-detail-name" title={tag.name}>{tag.name}</span>
-        <span class="tag-hero-badges"><span class="chip info">仅在 {remote}</span></span>
       </h2>
       <div class="tag-detail-actions" role="toolbar" aria-label={`标签 ${tag.name} 的主要操作`}>
         <button type="button" class="btn btn-primary btn-sm" title={blocked ? BUSY_REASON : `从 ${remote} 拉取到本地，不覆盖本地同名标签`} disabled={blocked} onclick={() => void startBatch("fetch", [tag.name], false)}><Icon name="download" size={13} />拉取到本地</button>
@@ -2730,8 +2729,7 @@
     <section class="tag-spotlight" aria-label="远程标签信息">
       <div class="tag-spotlight-main">
         <div class="tag-spotlight-commit">
-          <span class="tag-spotlight-icon" aria-hidden="true"><Icon name="commit" size={15} /></span>
-          <div class="tag-spotlight-copy"><span class="tag-commit-subject">本地没有这个标签，拉取后才能查看提交与变更。</span></div>
+          <div class="tag-spotlight-copy"><span class="tag-commit-subject">只在 {remote} 上有这个标签，拉取后才能查看提交与变更。</span></div>
         </div>
         <div class="tag-target tag-oid-pill" title={`目标提交完整哈希：${tag.targetOid}`}><code>{shortOid(tag.targetOid)}</code><span class="sr-only">{tag.targetOid}</span></div>
       </div>
@@ -2812,7 +2810,6 @@
           {#if creating}
             <div class="tag-detail-body tag-detail-create">
               <h2 class="tag-detail-title">
-                <span class="tag-create-badge"><Icon name="tag" size={15} /></span>
                 <span>新建标签</span>
                 <span class="tag-create-hint">按 Esc 收起，保留草稿</span>
               </h2>

@@ -146,7 +146,10 @@ describe("R4 CleanModal 预览式清理未跟踪文件", () => {
     const filter = document.querySelector("[data-clean-filter]") as HTMLInputElement;
     await fireEvent.input(filter, { target: { value: "dist" } });
     expect(document.querySelectorAll("[data-clean-entry]").length).toBe(1);
+    // 筛掉的勾选项仍会被删除，必须直接写明。
+    expect(document.querySelector("[data-clean-hidden-selected]")?.textContent).toContain("其中 2 项在筛选外，仍会删除");
     await fireEvent.input(filter, { target: { value: "" } });
+    expect(document.querySelector("[data-clean-hidden-selected]")).toBeNull();
 
     // 执行清理：仅传已勾选的 3 项，不包含已排除的 .env.local
     await fireEvent.click(submitBtn);

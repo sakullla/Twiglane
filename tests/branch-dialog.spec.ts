@@ -111,6 +111,20 @@ function props(overrides: { onClose?: () => void; onSnapshot?: (snapshot: Opened
   };
 }
 
+/** 「清理失效工作区…」在分支工具栏的「更多」菜单里；附属工作区读到之前菜单里没有这一项。 */
+async function openPruneMenuItem() {
+  await waitFor(() => {
+    const more = document.querySelector<HTMLButtonElement>("[data-branch-tools-more]");
+    expect(more).toBeTruthy();
+    if (!screen.queryByRole("menu")) more!.click();
+    const item = screen.queryByRole("menuitem", { name: /清理失效工作区/ });
+    if (!item) screen.queryByRole("menu")?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(item?.getAttribute("aria-disabled")).not.toBe("true");
+    expect(item).toBeTruthy();
+  });
+  await fireEvent.click(screen.getByRole("menuitem", { name: /清理失效工作区/ }));
+}
+
 describe("写锁期间的首次读取", () => {
   const lockedProps = () => ({ ...props(), disabled: true });
 
@@ -1435,6 +1449,22 @@ describe("打开其他工作区、默认徽章与斜杠分组", () => {
   });
 });
 
+describe("当前分支的同步状态", () => {
+  it.each([
+    ["读不到时写明未知", null, null, "同步状态未知"],
+    ["为 0 时不标注", 0, 0, null],
+  ])("%s", async (_name, ahead, behind, text) => {
+    const branch = { ...opened.snapshot.branch, ahead, behind };
+    render(BranchDialog, {
+      props: { ...props(), opened: { ...opened, snapshot: { ...opened.snapshot, branch } } as OpenedRepository, branchGroups: false },
+    });
+    await waitFor(() => expect(document.querySelector("[data-branch-tools-more]")).toBeTruthy());
+    if (text) expect(screen.getByText(text)).toBeTruthy();
+    else expect(screen.queryByText("同步状态未知")).toBeNull();
+    expect(document.querySelector(".branch-status-sync")).toBeNull();
+  });
+});
+
 describe("R6 Worktree 进阶管理（三种创建模式 / prune / lock / unlock）", () => {
   beforeEach(() => {
     branchState.mockReset();
@@ -1537,12 +1567,7 @@ describe("R6 Worktree 进阶管理（三种创建模式 / prune / lock / unlock�
 
     const base = props();
     render(BranchDialog, { props: { ...base, branchGroups: false } });
-    await waitFor(() => {
-      const btn = document.querySelector<HTMLButtonElement>("[data-worktree-prune]");
-      expect(btn && !btn.disabled).toBe(true);
-    });
-
-    await fireEvent.click(document.querySelector("[data-worktree-prune]")!);
+    await openPruneMenuItem();
     await waitFor(() => expect(worktreePrunePreview).toHaveBeenCalledWith("/repo", 4, 9));
     expect(document.querySelector("[data-worktree-prune-dialog]")?.textContent).toContain("/wt/stale");
 
@@ -1691,7 +1716,11 @@ describe("R6 Worktree 进阶管理（三种创建模式 / prune / lock / unlock�
     await waitFor(() => expect(document.querySelectorAll(".branch-row").length).toBe(2));
     await waitFor(() => expect(worktreeOverview).toHaveBeenCalledWith(["/repo"], 9));
     expect(repoHeads).not.toHaveBeenCalled();
-    expect(document.querySelector("[data-worktree-prune]")).toBeNull();
+    await fireEvent.click(document.querySelector("[data-branch-tools-more]")!);
+    expect(await screen.findByRole("menuitem", { name: /清理分支…/ })).toBeTruthy();
+    expect(screen.queryByRole("menuitem", { name: /清理失效工作区/ })).toBeNull();
+    await fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    await waitFor(() => expect(document.activeElement).toBe(document.querySelector("[data-branch-tools-more]")));
     plainView.unmount();
 
     // 仅存在游离 HEAD / 已失效的附属工作区（未绑定任何本地分支）时，仍通过 worktreeOverview 识别并显示「清理失效工作区…」。
@@ -1730,8 +1759,7 @@ describe("R6 Worktree 进阶管理（三种创建模式 / prune / lock / unlock�
     });
 
     const detachedView = render(BranchDialog, { props: { ...props(), branchGroups: false } });
-    await waitFor(() => expect(document.querySelector("[data-worktree-prune]")).toBeTruthy());
-    await fireEvent.click(document.querySelector("[data-worktree-prune]")!);
+    await openPruneMenuItem();
     await waitFor(() => expect(worktreePrunePreview).toHaveBeenCalledWith("/repo", 4, 9));
     expect(document.querySelector("[data-worktree-prune-dialog]")?.textContent).toContain("/wt/detached-stale");
     detachedView.unmount();
@@ -1762,7 +1790,7 @@ describe("R6 Worktree 进阶管理（三种创建模式 / prune / lock / unlock�
       },
     });
     await waitFor(() => expect(linkedWorktreeOverview).toHaveBeenCalledWith(remoteRepo));
-    await waitFor(() => expect(document.querySelector("[data-worktree-prune]")).toBeTruthy());
+    await openPruneMenuItem();
   });
 
   it("R6 游离提交模式去除主标签 --detach 裸参数，并允许输入任意提交 OID 创建工作区", async () => {

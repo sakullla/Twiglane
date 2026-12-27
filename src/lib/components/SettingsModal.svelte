@@ -612,12 +612,6 @@
         return "启动后会自动检查新版本，也可以现在手动检查。";
     }
   });
-  let updateChip = $derived.by(() => {
-    if (!updateOffer) return null;
-    if (updateStage === "failed") return { tone: "danger", label: "更新失败" };
-    if (updateStage === "installed") return { tone: "ok", label: "已安装" };
-    return { tone: "save", label: `新版本 ${updateOffer.version}` };
-  });
   const updateMb = (bytes: number) => `${(bytes / 1048576).toFixed(1)}`;
 
   let sshPanel = $state<RemoteHostsSettings | null>(null);
@@ -867,7 +861,6 @@
 {#snippet sectionHead(id: SectionId, description: string)}
   {@const meta = SECTIONS.find((item) => item.id === id)!}
   <div class="settings-section-head">
-    <span class="settings-section-icon" aria-hidden="true"><Icon name={meta.icon} size={15} /></span>
     <div class="settings-section-titles">
       <h2 id={`settings-${id}-title`}>{meta.label}</h2>
       <p>{description}</p>
@@ -878,7 +871,6 @@
 <Modal
   title="设置"
   titleId="settings-modal-title"
-  icon="settings"
   task="settings"
   {returnFocus}
   locked={savingSettings}
@@ -943,10 +935,6 @@
                     <span class={`st-nav-dot ${gitStatus.tone}`} aria-hidden="true"></span>
                   {:else if dirtySection(item.id)}
                     <span class="st-nav-dot warn" aria-hidden="true" data-settings-nav-dirty></span>
-                  {:else if item.id === "remote" && sshPanel?.enabled()}
-                    <span class="st-nav-meta" aria-hidden="true">开</span>
-                  {:else if item.id === "shortcuts" && anyCustomShortcuts}
-                    <span class="st-nav-dot" aria-hidden="true"></span>
                   {/if}
                 </button>
               {/each}
@@ -965,7 +953,7 @@
       </div>
     </aside>
 
-    <div class="st-content" bind:this={scroller}>
+    <div class="st-content" class:searching={isSearching} bind:this={scroller}>
       {#if isSearching && visibleSections.size > 0}
         <div class="st-search-banner" role="status" data-settings-search-banner>
           <span>匹配 {visibleSections.size} 个分区<span class="st-search-tip"> · 按 ↑ ↓ 切换，回车定位</span></span>
@@ -974,7 +962,7 @@
       {/if}
 
       <section class="settings-section" data-settings-section="appearance" hidden={!isSectionShown("appearance")} aria-labelledby="settings-appearance-title">
-        {@render sectionHead("appearance", "主题、代码显示与实验性工作台架构。")}
+        {@render sectionHead("appearance", "主题、代码显示与多仓工作台。")}
         <div class="settings-group">
           <div data-setting-hit={matches.rows.has("theme")} class="settings-row">
             <span class="settings-label">主题<small>可随系统自动切换浅色和深色外观</small></span>
@@ -1023,13 +1011,9 @@
               ? "切回经典布局前，会检查其他标签里未保存的文件编辑。"
               : "切换后立即生效，保留当前仓库、提交草稿和终端会话。"}</p>
           </div>
-          <span class={`chip ${experimentalWorkbench ? "branch" : "skip"}`} data-experimental-workbench-state>
-            {experimentalWorkbench ? "已开启" : "默认关闭"}
-          </span>
         </div>
         <div
           class="settings-group st-experimental-group"
-          class:enabled={experimentalWorkbench}
           data-setting-hit={section === "workbench" && !isSearching || matches.rows.has("workbench")}
           data-settings-experimental-workbench
         >
@@ -1165,9 +1149,7 @@
                             </span>
                             <small class="st-shortcut-hint">
                               {command.hint}
-                              {#if customized}
-                                · 默认：{defLabel ?? "无"}
-                              {/if}
+                              {#if customized}· 默认：{defLabel ?? "无"}{/if}
                             </small>
                           </div>
                           <div class="st-shortcut-controls">
@@ -1207,7 +1189,7 @@
                               </span>
                               <button
                                 type="button"
-                                class="btn btn-secondary btn-sm"
+                                class="btn btn-ghost btn-sm"
                                 data-shortcut-record={command.id}
                                 disabled={shortcutsSaving}
                                 title={shortcutsSaving ? BUSY_REASON : `点击后按下新组合键以修改「${command.title}」的快捷键`}
@@ -1217,7 +1199,7 @@
                               </button>
                               <button
                                 type="button"
-                                class="btn btn-ghost btn-sm"
+                                class="btn btn-ghost btn-sm st-shortcut-aside"
                                 data-shortcut-clear={command.id}
                                 disabled={currentBinding === null || shortcutsSaving}
                                 title={shortcutsSaving
@@ -1231,7 +1213,7 @@
                               </button>
                               <button
                                 type="button"
-                                class="btn btn-ghost btn-sm"
+                                class="btn btn-ghost btn-sm st-shortcut-aside"
                                 data-shortcut-reset={command.id}
                                 disabled={!customized || shortcutsSaving}
                                 title={shortcutsSaving
@@ -1581,16 +1563,15 @@
           <ul class="settings-list" aria-label="记住的 GitLab 实例">
             {#each instances as entry (entry.host)}
               <li class="settings-list-item" data-instance-host={entry.host}>
-                <span class="settings-list-icon"><Icon name="merge" size={14} /></span>
                 <span class="settings-list-text">
                   <strong>{entry.host}</strong>
                   <code title={entry.url}>{entry.url}</code>
                 </span>
                 <span class="chip-row">
                   {#if entry.tokenConfigured === true}
-                    <span class="chip ok">令牌已保存</span>
+                    <span class="settings-list-meta">令牌已保存</span>
                   {:else if entry.tokenConfigured === false}
-                    <span class="chip skip">未保存令牌</span>
+                    <span class="settings-list-meta">未保存令牌</span>
                   {/if}
                   {#if savedAtText(entry.savedAtMs)}<span class="settings-list-meta">{savedAtText(entry.savedAtMs)}</span>{/if}
                 </span>
@@ -1705,12 +1686,11 @@
         data-autofocus={section === "runtime" ? "" : undefined}
       >
         <div class="settings-section-head">
-          <span class="settings-section-icon" aria-hidden="true"><Icon name="code" size={15} /></span>
           <div class="settings-section-titles">
             <h2 id="settings-runtime-title">运行环境</h2>
             <p>本机 Git 的检测结果与安装说明。</p>
           </div>
-          <span class={`chip ${gitStatus.tone}`}>{gitStatus.label}</span>
+          {#if gitStatus.tone !== "ok"}<span class={`chip ${gitStatus.tone}`} data-git-status>{gitStatus.label}</span>{/if}
         </div>
         <div class="settings-group">
           <div class="settings-row top">
@@ -1751,14 +1731,10 @@
         data-autofocus={section === "update" ? "" : undefined}
       >
         <div class="settings-section-head">
-          <span class="settings-section-icon" aria-hidden="true"><Icon name="download" size={15} /></span>
           <div class="settings-section-titles">
             <h2 id="settings-update-title">应用更新</h2>
             <p>启动时自动检查，安装后重启生效。</p>
           </div>
-          {#if updateChip}
-            <span class={`chip ${updateChip.tone}`}>{updateChip.label}</span>
-          {/if}
         </div>
         <div class="settings-group">
           {#if !updateNative}
@@ -1886,7 +1862,7 @@
     position: relative;
     scroll-margin-block: var(--space-12);
   }
-  [data-setting-hit="true"]:not(.st-experimental-group)::before {
+  [data-setting-hit="true"]::before {
     position: absolute;
     content: "";
     left: -9px;
@@ -1895,9 +1871,6 @@
     height: min(40px, calc(100% - var(--space-20)));
     background: var(--accent);
     border-radius: var(--radius-sm);
-  }
-  .st-experimental-group[data-setting-hit="true"] {
-    box-shadow: inset 0 0 0 1px var(--accent);
   }
   .st-search-tip {
     color: var(--fg-muted);
@@ -1918,7 +1891,6 @@
     padding: var(--space-8) var(--space-12);
     border-radius: var(--radius);
     background: linear-gradient(var(--accent-softer), var(--accent-softer)), var(--surface);
-    box-shadow: inset 0 0 0 1px var(--accent-soft);
     color: var(--fg-muted);
     font-size: var(--text-xs);
   }
@@ -1931,7 +1903,6 @@
     justify-content: space-between;
     gap: var(--space-8);
     padding-top: var(--space-8);
-    border-top: 1px solid var(--border);
   }
   .st-nav-brand {
     font-weight: var(--weight-medium);
@@ -1947,7 +1918,6 @@
     display: flex;
     flex-direction: column;
     gap: var(--space-8);
-    padding: var(--space-12) var(--space-16);
   }
   .st-shortcuts-group > * {
     padding-top: 0;
@@ -1961,8 +1931,6 @@
     align-items: center;
     flex-wrap: wrap;
     gap: var(--space-8);
-    padding-bottom: var(--space-8);
-    box-shadow: inset 0 -1px 0 var(--border);
   }
   .st-shortcuts-search {
     flex: 1 1 200px;
@@ -1989,7 +1957,6 @@
     font-weight: var(--weight-semibold);
     letter-spacing: var(--tracking-eyebrow);
     color: var(--fg-muted);
-    padding: var(--space-2) var(--space-4);
   }
   .st-shortcut-items {
     list-style: none;
@@ -1997,17 +1964,33 @@
     padding: 0;
     display: flex;
     flex-direction: column;
-    gap: var(--space-6);
   }
   .st-shortcut-row {
     display: flex;
     flex-direction: column;
     gap: var(--space-6);
-    padding: var(--space-8) var(--space-12);
+    margin-inline: calc(-1 * var(--space-8));
+    padding: var(--space-6) var(--space-8);
     border-radius: var(--radius);
-    background: var(--surface);
-    box-shadow: inset 0 0 0 1px var(--border);
     transition: var(--transition-colors);
+  }
+  .st-shortcut-row:is(:hover, :focus-within) {
+    background: var(--hover);
+  }
+  /* 透明时仍占位并可用键盘聚焦，出现时行宽不变。 */
+  .st-shortcut-aside {
+    opacity: 0;
+  }
+  .st-shortcut-row:is(:hover, :focus-within) .st-shortcut-aside:not(:disabled) {
+    opacity: 1;
+  }
+  .st-shortcut-row:is(:hover, :focus-within) .st-shortcut-aside:disabled {
+    opacity: var(--opacity-disabled);
+  }
+  @media (hover: none) {
+    .st-shortcut-aside:not(:disabled) {
+      opacity: 1;
+    }
   }
   .st-shortcut-row.recording {
     box-shadow: inset 0 0 0 1px var(--accent), var(--focus-ring);
@@ -2037,15 +2020,8 @@
     color: var(--fg);
   }
   .st-shortcut-custom-tag {
-    display: inline-flex;
-    align-items: center;
-    padding: 0 var(--space-6);
-    height: var(--control-pill-sm);
-    border-radius: var(--radius-pill);
-    background: var(--accent-soft);
     color: var(--accent-text);
     font-size: var(--text-xs);
-    font-weight: var(--weight-medium);
   }
   .st-shortcut-hint {
     font-size: var(--text-xs);
@@ -2115,9 +2091,6 @@
     flex-wrap: wrap;
     gap: var(--space-6);
   }
-  .st-experimental-group.enabled {
-    box-shadow: inset 0 0 0 1px var(--accent-soft);
-  }
   .st-experimental-blocked {
     background: var(--warning-soft);
     color: var(--warning-text);
@@ -2139,7 +2112,6 @@
     }
     .st-nav-group + .st-nav-group {
       padding-top: var(--space-8);
-      box-shadow: inset 0 1px 0 var(--border);
     }
   }
 </style>

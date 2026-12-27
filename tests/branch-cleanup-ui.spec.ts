@@ -238,9 +238,10 @@ describe("R3 BranchDialog：跟踪状态、状态筛选与本地分支安全批�
     });
 
     await waitFor(() => expect(visibleRowNames()).toContain("main"));
-    const cleanupBtn = document.querySelector<HTMLButtonElement>("[data-branch-cleanup-open]")!;
-    expect(cleanupBtn.disabled).toBe(true);
-    expect(cleanupBtn.getAttribute("title")).toContain("rebase");
+    await fireEvent.click(screen.getByRole("button", { name: "更多分支操作" }));
+    const cleanupItem = await screen.findByRole("menuitem", { name: /清理分支…/ });
+    expect(cleanupItem.getAttribute("aria-disabled")).toBe("true");
+    expect(cleanupItem.textContent! + (cleanupItem.getAttribute("title") ?? "")).toContain("rebase");
   });
 
   it("打开清理预览自动排除当前/默认主干/worktree 分支，支持快捷预设与未合入 gone 警示，取消不删任何分支", async () => {
@@ -259,7 +260,8 @@ describe("R3 BranchDialog：跟踪状态、状态筛选与本地分支安全批�
     });
 
     await waitFor(() => expect(visibleRowNames()).toHaveLength(6));
-    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-branch-cleanup-open]")!);
+    await fireEvent.click(screen.getByRole("button", { name: "更多分支操作" }));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: /清理分支…/ }));
 
     const dialog = await screen.findByRole("dialog", { name: "清理本地分支" });
     // 受保护分支明确列出，且不在可选候选清单里
@@ -335,7 +337,8 @@ describe("R3 BranchDialog：跟踪状态、状态筛选与本地分支安全批�
     });
 
     await waitFor(() => expect(visibleRowNames()).toHaveLength(6));
-    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-branch-cleanup-open]")!);
+    await fireEvent.click(screen.getByRole("button", { name: "更多分支操作" }));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: /清理分支…/ }));
 
     const dialog = await screen.findByRole("dialog", { name: "清理本地分支" });
     await fireEvent.click(dialog.querySelector<HTMLButtonElement>('[data-cleanup-preset="gone"]')!);
@@ -394,7 +397,8 @@ describe("R3 BranchDialog：跟踪状态、状态筛选与本地分支安全批�
     });
 
     await waitFor(() => expect(visibleRowNames()).toHaveLength(6));
-    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-branch-cleanup-open]")!);
+    await fireEvent.click(screen.getByRole("button", { name: "更多分支操作" }));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: /清理分支…/ }));
 
     const dialog = await screen.findByRole("dialog", { name: "清理本地分支" });
     await fireEvent.click(dialog.querySelector<HTMLButtonElement>('[data-cleanup-preset="gone"]')!);

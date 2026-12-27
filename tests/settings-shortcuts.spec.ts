@@ -214,7 +214,7 @@ describe("R7：全导航与帮助组件动态读取同一份生效快捷键", ()
       },
     });
     const paletteCard = screen.getByRole("dialog", { name: "命令面板" });
-    expect(paletteCard.querySelector(".palette-search kbd")?.textContent?.trim()).toBe(effectiveShortcutLabel("palette.open"));
+    expect(paletteCard.querySelector(".palette-search kbd")).toBeNull();
     const pullOption = screen.getByRole("option", { name: /拉取/ });
     expect(pullOption.querySelector("kbd")?.textContent?.trim()).toBe(effectiveShortcutLabel("sync.pull"));
     const pushOption = screen.getByRole("option", { name: /推送/ });

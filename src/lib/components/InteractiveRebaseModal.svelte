@@ -108,7 +108,6 @@
   import type { InteractiveRebaseResult, OpenedRepository } from "../types";
   import { BUSY_REASON } from "../ui";
   import Icon from "./Icon.svelte";
-  import Kbd from "./Kbd.svelte";
   import Modal from "./Modal.svelte";
   import { formatShortcutLabel } from "../shortcut-bindings.svelte";
   import SelectMenu, { type SelectMenuOption } from "./SelectMenu.svelte";
@@ -413,9 +412,6 @@
       <div class="irb-editor">
         <div class="irb-col-head">
           <span>应用顺序：最早在上，最新在下</span>
-          <span class="irb-keys" aria-hidden="true">
-            <kbd>P</kbd>保留 <kbd>R</kbd>改说明 <kbd>S</kbd>压缩 <kbd>F</kbd>并入（丢弃说明） <kbd>D</kbd>丢弃 · <Kbd keys="Alt+ArrowUp" /> <Kbd keys="Alt+ArrowDown" />移动
-          </span>
         </div>
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
         <ol
@@ -516,12 +512,9 @@
           <span>变基后（由旧到新）</span><span class="fp-count">{preview.length}</span>
         </h3>
         <div class="irb-tally">
-          {#if !reordered && reworded === 0 && squashed === 0 && dropped === 0}
-            <span class="irb-tag">尚未调整</span>
-          {/if}
-          {#if reordered}<span class="irb-tag info">顺序已调整</span>{/if}
-          {#if reworded > 0}<span class="irb-tag info">改说明 {reworded} 个</span>{/if}
-          {#if squashed > 0}<span class="irb-tag accent">压缩 {squashed} 个</span>{/if}
+          {#if reordered}<span class="irb-tag">顺序已调整</span>{/if}
+          {#if reworded > 0}<span class="irb-tag">改说明 {reworded} 个</span>{/if}
+          {#if squashed > 0}<span class="irb-tag">压缩 {squashed} 个</span>{/if}
           {#if dropped > 0}<span class="irb-tag danger">丢弃 {dropped} 个</span>{/if}
         </div>
         {#if preview.length === 0}

@@ -2134,6 +2134,23 @@
     tab = next;
   }
 
+  function openToolsMenu(anchor: HTMLElement) {
+    // WebKit 点击按钮不聚焦：先聚焦，菜单关闭后才能回到这里。
+    anchor.focus();
+    const rect = anchor.getBoundingClientRect();
+    menu = {
+      x: rect.right - 220,
+      y: rect.bottom + 4,
+      label: "分支清理",
+      entries: [
+        { id: "branch-cleanup", label: "清理分支…", icon: "eraser", title: "预览并批量清理已合并或上游已删除的本地分支", disabledReason: cleanupDisabledReason ?? undefined, run: () => openCleanup() },
+        ...(hasLinkedWorktrees
+          ? [{ id: "worktree-prune", label: "清理失效工作区…", icon: "trash" as const, title: "预览并清理失效的工作区记录（对应 git worktree prune）", disabledReason: blocked ? BUSY_REASON : undefined, run: () => void openPruneWorktrees() }]
+          : []),
+      ],
+    };
+  }
+
   /** 行内按钮的 Enter/空格只属于按钮本身，不能冒泡成切换分支；Esc 等其它键照常上浮到 Modal。 */
   function keepRowKeys(event: KeyboardEvent) {
     if (event.key === "Enter" || event.key === " ") event.stopPropagation();
@@ -2164,8 +2181,9 @@
     <strong title={current.name ?? "游离 HEAD"}>{current.name ?? "游离 HEAD"}</strong>
     <span class="branch-status-upstream" title={current.upstream ?? undefined}>{current.upstream ? `跟踪 ${current.upstream}` : "尚未关联上游分支"}</span>
     {#if current.upstream}
-      <span class="branch-status-sync" title={`待推送 ${current.ahead ?? 0} 个提交`}><Icon name="arrow-up" size={12} />{current.ahead ?? 0}</span>
-      <span class="branch-status-sync" title={`待拉取 ${current.behind ?? 0} 个提交`}><Icon name="arrow-down" size={12} />{current.behind ?? 0}</span>
+      {#if current.ahead == null || current.behind == null}<span>同步状态未知</span>{/if}
+      {#if current.ahead}<span class="branch-status-sync" title={`待推送 ${current.ahead} 个提交`}><Icon name="arrow-up" size={12} />{current.ahead}</span>{/if}
+      {#if current.behind}<span class="branch-status-sync" title={`待拉取 ${current.behind} 个提交`}><Icon name="arrow-down" size={12} />{current.behind}</span>{/if}
     {/if}
     {#if canChangeUpstream && !creating}
       <div class="branch-status-upstream-picker" data-upstream-picker>
@@ -2335,29 +2353,16 @@
         >
           {#if refreshing || (!listReady && !listFailed)}<span class="spinner"></span>{:else}<Icon name="refresh" size={14} />{/if}
         </button>
-        {#if listScope === "local" && hasLinkedWorktrees}
-          <button
-            type="button"
-            class="btn btn-ghost btn-sm"
-            data-worktree-prune
-            disabled={blocked}
-            title={blocked ? BUSY_REASON : "预览并清理失效的工作区记录（对应 git worktree prune）"}
-            onclick={() => void openPruneWorktrees()}
-          >
-            <Icon name="trash" size={13} />清理失效工作区…
-          </button>
-        {/if}
         {#if listScope === "local"}
           <button
             type="button"
-            class="btn btn-secondary btn-sm"
-            data-branch-cleanup-open
-            disabled={Boolean(cleanupDisabledReason)}
-            title={cleanupDisabledReason ?? "预览并批量清理已合并或上游已删除的本地分支"}
-            onclick={() => openCleanup()}
-          >
-            <Icon name="eraser" size={13} />清理分支…
-          </button>
+            class="icon-btn"
+            data-branch-tools-more
+            aria-label="更多分支操作"
+            aria-haspopup="menu"
+            title="清理分支或失效工作区"
+            onclick={(event) => openToolsMenu(event.currentTarget)}
+          ><Icon name="more" size={15} /></button>
         {/if}
         <button
           type="button"
@@ -2398,11 +2403,9 @@
       {/if}
 
       <div class="list-box branch-list" aria-label={listScope === "local" ? "本地分支" : "远程分支"} bind:this={listBox} hidden={prompting}>
-        <div class="list-section">
-          <span>{listScope === "local" ? "本地分支" : "远程分支"}</span>
-          <span class="spacer"></span>
-          {#if listReady}<span>{visibleBranches.length} 个结果</span>{/if}
-        </div>
+        {#if listReady && branchQuery.trim() && visibleBranches.length > 0}
+          <div class="list-section" role="status">匹配 {visibleBranches.length} 个分支</div>
+        {/if}
         {#if listFailed}
           <div class="empty compact branch-empty">
             <span class="empty-icon"><Icon name="alert-circle" size={20} /></span>
@@ -2479,7 +2482,7 @@
                   {#if isDefault(branch)}<span class="chip default-branch" data-default-branch>默认</span>{/if}
                   {#if branch.current}<span class="chip current">当前</span>{/if}
                   {#if track?.gone}<span class="chip warn" data-branch-gone title="配置的上游远程分支已删除">上游已删除</span>{/if}
-                  {#if track && (track.ahead > 0 || track.behind > 0)}
+                  {#if track && !branch.current && (track.ahead > 0 || track.behind > 0)}
                     <span
                       class="branch-row-sync"
                       data-branch-sync
@@ -2500,9 +2503,10 @@
                   {/if}
 
                 </span>
-                <span class="lr-sub">
-                  {#if branch.upstream}上游 {branch.upstream}{:else if branch.worktree}工作区 {branch.worktree}{:else if branch.remote}远程跟踪分支{:else}仅存在于本地{/if}{#if branch.merged}<span class="lr-merged"> · 已合入{branch.remote ? (mergeBases.find((base) => base.includes("/")) ?? mergeBases[0] ?? "主干") : "主干"}</span>{/if}
-                </span>
+                <!-- 当前分支的上游和同步数量在顶部状态行，合入状态见名称旁的标记。 -->
+                {#if !branch.current && !branch.remote}
+                  <span class="lr-sub">{#if branch.upstream}上游 {branch.upstream}{:else if branch.worktree}工作区 {branch.worktree}{:else}仅存在于本地{/if}</span>
+                {/if}
               </div>
               <span class="lr-actions">
                 <button
@@ -3056,7 +3060,6 @@
                 清空选择
               </button>
               <span class="spacer"></span>
-              <span class="hint">已选 {cleanup.selected.length} / {cleanup.candidates.length}</span>
             </div>
 
             <ul class="branch-cleanup-list" aria-label="可清理的本地分支" data-branch-cleanup-candidates>
@@ -3077,7 +3080,7 @@
                           <span class="mono branch-cleanup-oid" title={candidate.targetOid}>{shortOid(candidate.targetOid)}</span>
                         {/if}
                         {#if candidate.merged}
-                          <span class="chip ok">已合入主干</span>
+                          <span class="hint">已合入主干</span>
                         {/if}
                         {#if candidate.gone}
                           <span class="chip warn">上游已删除</span>
@@ -3282,7 +3285,6 @@
     padding: var(--space-8);
     border-radius: var(--radius-sm);
     background: var(--surface-2);
-    box-shadow: inset 0 0 0 1px var(--border);
     font-size: var(--text-xs);
   }
   .branch-stash-switch {
@@ -3292,7 +3294,6 @@
     padding: var(--space-12);
     border-radius: var(--radius);
     background: var(--surface-2);
-    box-shadow: inset 0 0 0 1px var(--border);
     font-size: var(--text-xs);
     color: var(--fg);
   }
@@ -3326,7 +3327,6 @@
     list-style: none;
     border-radius: var(--radius-sm);
     background: var(--surface);
-    box-shadow: inset 0 0 0 1px var(--border);
     display: flex;
     flex-direction: column;
     gap: var(--space-2);
@@ -3457,7 +3457,6 @@
     padding: var(--space-8);
     border-radius: var(--radius-sm);
     background: var(--surface-2);
-    box-shadow: inset 0 0 0 1px var(--border);
     cursor: pointer;
   }
   .branch-cleanup-info {
@@ -3496,7 +3495,6 @@
     padding: var(--space-6) var(--space-8);
     border-radius: var(--radius-sm);
     background: var(--surface-2);
-    box-shadow: inset 0 0 0 1px var(--border);
     font-size: var(--text-xs);
   }
   .branch-cleanup-result[data-status="ok"] {

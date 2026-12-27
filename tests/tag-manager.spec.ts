@@ -148,7 +148,7 @@ describe("标签管理", () => {
         { name: "v3.0.0", oid: "c".repeat(40) },
       ]);
       mountTags();
-      await waitFor(() => expect(statusOf("v2.0.0")).toBe("已推送"));
+      await waitFor(() => expect(statusOf("v2.0.0")).toBeNull());
       expect(tagRemoteState).toHaveBeenCalledWith("/repo", "origin");
       expect(statusOf("v3.0.0")).toBe("远程不同");
       expect(statusOf("v4.0.0")).toBe("未推送");
@@ -165,7 +165,7 @@ describe("标签管理", () => {
       mountTags();
       await waitFor(() => expect(statusOf("v1.0.0")).toBe("未推送"));
       await fireEvent.click(screen.getByRole("button", { name: "推送" }));
-      await waitFor(() => expect(statusOf("v1.0.0")).toBe("已推送"));
+      await waitFor(() => expect(statusOf("v1.0.0")).toBeNull());
       await waitFor(() => expect(tagRemoteState).toHaveBeenCalledTimes(2));
       expect(screen.queryByRole("button", { name: "推送" })).toBeNull();
     });
@@ -199,7 +199,7 @@ describe("标签管理", () => {
 
       tagRemoteState.mockResolvedValue([{ name: "v1.0.0", oid: "a".repeat(40) }]);
       await fireEvent.click(screen.getByRole("button", { name: "刷新远程状态" }));
-      await waitFor(() => expect(statusOf("v1.0.0")).toBe("已推送"));
+      await waitFor(() => expect(statusOf("v1.0.0")).toBeNull());
       expect(tagRemoteState).toHaveBeenCalledTimes(2);
     });
 
@@ -217,7 +217,7 @@ describe("标签管理", () => {
         if (action === "卸载") view.unmount();
         await vi.advanceTimersByTimeAsync(800);
         expect(tagRemoteState).toHaveBeenCalledTimes(action === "卸载" ? 1 : 2);
-        if (action === "保留") expect(statusOf("v1.0.0")).toBe("已推送");
+        if (action === "保留") expect(statusOf("v1.0.0")).toBeNull();
         expect(onFailure).not.toHaveBeenCalled();
       } finally {
         vi.useRealTimers();
@@ -789,7 +789,8 @@ describe("标签视图（pane 布局）", () => {
     const list = await listReady();
     await fireEvent.click(within(list).getAllByRole("option")[1]);
     expect(heading().textContent).toContain("v1.0.0");
-    await waitFor(() => expect(within(detail()).getByText("已推送")).toBeTruthy());
+    // 已推送是正常状态，不再标注；推送按钮随之消失。
+    await waitFor(() => expect(detail().querySelector("[data-remote-status]")).toBeNull());
     expect(within(detail()).queryByRole("button", { name: /推送到/ })).toBeNull();
 
     await fireEvent.keyDown(within(list).getAllByRole("option")[1], { key: "ArrowUp" });
@@ -1169,7 +1170,7 @@ describe("标签视图（pane 布局）", () => {
       await waitFor(() => expect(within(detail()).getByText("main.ts")).toBeTruthy());
       expect(compareFiles).toHaveBeenCalledWith("/repo", "a".repeat(40), "b".repeat(40), 3, 7);
       expect(compareFiles).toHaveBeenCalledTimes(1);
-      expect(within(detail()).getByRole("tab", { name: /文件/ }).textContent).toContain("1");
+      expect(within(detail()).getByRole("tab", { name: /文件/ }).textContent?.trim()).toBe("文件");
     });
 
     it("选中标签后标题行直接显示文件数和增删行合计，不必点击或切到文件页签", async () => {
@@ -2412,7 +2413,7 @@ describe("标签补强（R1–R7）", () => {
       await waitFor(() => expect(detail().querySelector("[data-tag-signed]")?.textContent).toContain("签名有效"));
       expect(tagVerify).toHaveBeenCalledWith("/repo", ["v3.0.0"], 3, 7);
       expect(detail().querySelector<HTMLElement>("[data-tag-signed]")?.title).toContain("Alice <alice@example.com>");
-      expect(rowOf("v3.0.0").querySelector("[data-tag-sign-chip]")?.textContent).toContain("签名有效");
+      expect(rowOf("v3.0.0").querySelector("[data-tag-sign-chip]")).toBeNull();
 
       await fireEvent.click(rowOf("v2.0.0"));
       await fireEvent.click(rowOf("v3.0.0"));
@@ -2436,7 +2437,7 @@ describe("标签补强（R1–R7）", () => {
       expect(line.querySelector("[data-tag-verify-env]")).toBeNull();
     });
 
-    it("有效时详情里可见地列出签名者；列表行的签名状态对读屏也给出完整说明", async () => {
+    it("有效时详情里可见地列出签名者，列表行不标注正常签名", async () => {
       apiMock.tagVerify = vi.fn().mockResolvedValue({
         generation: 3,
         results: [{ name: "v3.0.0", tagOid: "7".repeat(40), status: "valid", signer: "Alice <alice@example.com>", note: "" }],
@@ -2448,7 +2449,6 @@ describe("标签补强（R1–R7）", () => {
       const line = detail().querySelector<HTMLElement>("[data-tag-verify-detail]")!;
       expect(line.textContent).toContain("签名有效");
       expect(line.querySelector("[data-tag-verify-signer]")?.textContent).toBe("签名者：Alice <alice@example.com>");
-      expect(rowOf("v3.0.0").querySelector("[data-tag-sign-chip] .sr-only")?.textContent).toContain("Alice <alice@example.com>");
     });
 
     it("SSH 远端仓库：结果注明按远端主机的密钥环境验证，原因里的「本机」改为远端主机", async () => {
@@ -2487,7 +2487,6 @@ describe("标签补强（R1–R7）", () => {
       expect(compareFilesPage).toHaveBeenCalledWith("/repo", "b".repeat(40), "c".repeat(40), 0, 1000, null, 3, 7);
 
       await fireEvent.click(within(detail()).getByRole("tab", { name: /文件/ }));
-      expect(within(detail()).getByRole("tab", { name: /文件/ }).textContent).toContain("5");
       expect(document.querySelector("[data-tag-files-footer]")?.textContent).toContain("已加载 2 / 共 5 个文件");
       await fireEvent.click(within(detail()).getByRole("button", { name: /加载更多文件/ }));
       await waitFor(() => expect(stats().textContent).toContain("5 个文件"));

@@ -56,7 +56,7 @@
 </section>
 
 <style>
-  .clone-progress { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-md); min-width: 0; }
+  .clone-progress { display: grid; gap: 8px; min-width: 0; }
   .clone-row { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: var(--text-sm); }
   .clone-path, .elapsed { font-size: var(--text-xs); color: var(--fg-muted); }
   .clone-path, strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

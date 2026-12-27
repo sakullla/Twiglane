@@ -448,11 +448,7 @@
             <span>{profile.label}</span>
             <small>{identityDisplay(profile.userName, profile.userEmail)}{#if signing} · {signing}{/if}</small>
             {#if profile.rules.length > 0}
-              <span class="chip-row">
-                {#each profile.rules as rule, index (index)}
-                  <span class="chip skip">{identityRuleLabel(rule)}</span>
-                {/each}
-              </span>
+              <small>匹配 {profile.rules.map(identityRuleLabel).join("、")}</small>
             {/if}
           </span>
           <span class="settings-actions">

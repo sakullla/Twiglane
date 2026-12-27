@@ -394,7 +394,6 @@ describe("外观与代码字号调节", () => {
     const toggle = (await screen.findByRole("checkbox", { name: "实验性新工作台架构" })) as HTMLInputElement;
     expect(toggle.checked).toBe(false);
     expect(toggle.disabled).toBe(false);
-    expect(document.querySelector("[data-experimental-workbench-state]")?.textContent?.trim()).toBe("默认关闭");
     expect(document.querySelector("[data-settings-experimental-workbench]")?.textContent).toContain("多仓库标签栏");
     expect(document.querySelector("[data-settings-experimental-workbench]")?.textContent).toContain("宽画布图谱");
 
@@ -406,7 +405,6 @@ describe("外观与代码字号调节", () => {
     // 宿主持久化并更新 prop 后状态同步为已开启。
     await view.rerender({ experimentalWorkbench: true } as never);
     expect(toggle.checked).toBe(true);
-    expect(document.querySelector("[data-experimental-workbench-state]")?.textContent?.trim()).toBe("已开启");
 
     await fireEvent.click(toggle);
     expect(onExperimentalWorkbench).toHaveBeenCalledWith(false);

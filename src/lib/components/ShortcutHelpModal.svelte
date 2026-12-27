@@ -457,7 +457,7 @@
         {/if}
       </div>
       <span class="shortcut-help-count" aria-live="polite">
-        {query.trim() ? `匹配 ${count} 项` : `共 ${count} 项`}
+        {query.trim() ? `匹配 ${count} 项` : ""}
       </span>
     </div>
     <div class="shortcut-browser">
@@ -507,7 +507,6 @@
   </div>
 
   {#snippet footer()}
-    <span class="hint"><Kbd keys="Esc" /> {query ? "清除搜索" : "关闭"} · <Kbd keys={[modifierLabel, "F"]} /> 搜索</span>
     <span class="spacer"></span>
     {#if onOpenShortcutSettings}
       <button type="button" class="btn btn-ghost" onclick={() => onOpenShortcutSettings?.()}>

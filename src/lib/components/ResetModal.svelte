@@ -301,7 +301,7 @@
               >
                 <div class="modal-choice-head">
                   <strong>{item.label}</strong>
-                  <span class="reset-mode-tag" class:danger={item.id === "hard"}>{item.tag}</span>
+                  {#if item.id === "hard"}<span class="reset-mode-tag">{item.tag}</span>{/if}
                 </div>
                 <span class="reset-mode-summary">{item.summary}</span>
                 <span class="modal-choice-desc">{item.detail}</span>
@@ -493,15 +493,11 @@
     flex: none;
     padding: 0 var(--space-6);
     border-radius: var(--radius-pill);
-    background: var(--surface-3);
-    color: var(--fg-muted);
+    background: var(--danger-soft);
+    color: var(--danger-text);
     font-size: var(--text-xs);
     font-weight: var(--weight-medium);
     line-height: 18px;
-  }
-  .reset-mode-tag.danger {
-    background: var(--danger-soft);
-    color: var(--danger-text);
   }
   .reset-mode-summary {
     font-size: var(--text-xs);
@@ -514,10 +510,7 @@
     gap: var(--space-8);
   }
   .reset-bucket {
-    padding: var(--space-8);
-    border-radius: var(--radius-sm);
-    background: var(--surface-2);
-    box-shadow: inset 0 0 0 1px var(--border);
+    min-width: 0;
   }
   .reset-bucket-head {
     display: block;

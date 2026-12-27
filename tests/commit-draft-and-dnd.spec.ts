@@ -693,14 +693,18 @@ describe("StashPanel 就地逐文件差异浏览、键盘切换与删除确认�
     await fireEvent.keyDown(fileButtons[0], { key: "ArrowDown" });
     await waitFor(() => expect(document.body.textContent).toContain("const beta = 2;"));
 
-    // 通过预览区快捷「删除…」仍必须走 ConfirmDialog 二次确认，取消不删除
-    await fireEvent.click(within(head as HTMLElement).getByRole("button", { name: "删除…" }));
+    // 通过行尾「更多」菜单的删除仍必须走 ConfirmDialog 二次确认，取消不删除
+    const askDelete = async () => {
+      await fireEvent.click(document.querySelector<HTMLButtonElement>(`[data-stash-more="${STASH_OID}"]`)!);
+      await fireEvent.click(await screen.findByRole("menuitem", { name: /^删除/ }));
+    };
+    await askDelete();
     const confirm = await screen.findByRole("dialog", { name: "删除临时保存" });
     await fireEvent.click(within(confirm).getByRole("button", { name: "取消" }));
     expect(apiMocks.deleteStash).not.toHaveBeenCalled();
 
     // 确认后才执行删除
-    await fireEvent.click(within(head as HTMLElement).getByRole("button", { name: "删除…" }));
+    await askDelete();
     const confirm2 = await screen.findByRole("dialog", { name: "删除临时保存" });
     await fireEvent.click(within(confirm2).getByRole("button", { name: "删除记录" }));
     await waitFor(() => expect(apiMocks.deleteStash).toHaveBeenCalledWith("/repo/twiglane", STASH_OID, true, 5, 1));

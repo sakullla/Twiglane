@@ -112,9 +112,6 @@
   .toast-count {
     display: inline-block;
     margin-left: var(--space-6);
-    padding: 0 var(--space-6);
-    border-radius: var(--radius-pill);
-    background: var(--surface-3);
     color: var(--fg-muted);
     font-size: var(--text-xs);
     font-variant-numeric: tabular-nums;

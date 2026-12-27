@@ -254,7 +254,6 @@
     }
   });
 
-  let paletteShortcut = $derived(effectiveShortcutLabel("palette.open"));
 
   function displayShortcut(item: PaletteCommand): string | undefined {
     if (isCustomizedBinding(item.id)) {
@@ -446,7 +445,9 @@
               <Icon name="x" size={12} />
             </button>
           {/if}
-          {#if paletteShortcut}<kbd>{paletteShortcut}</kbd>{/if}
+          {#if active < 0 && filtered.length}
+            <span class="palette-refreshed" role="status">列表已更新，按方向键重新选择</span>
+          {/if}
         </div>
       </div>
       {#if scopes.length}
@@ -481,7 +482,6 @@
               {#if !scope}
                 <div class="palette-group-title">
                   <span>{group.name}</span>
-                  <span class="palette-group-count" aria-hidden="true">{group.items.length}</span>
                 </div>
               {/if}
               {#each group.items as item (item.id)}
@@ -521,19 +521,6 @@
               {/each}
             </div>
           {/each}
-        {/if}
-      </div>
-      <div class="palette-foot">
-        {#if active < 0 && filtered.length}
-          <span role="status">列表已更新，按方向键重新选择</span>
-        {:else}
-          <span aria-hidden="true"><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
-          {#if filtered[active] && enabled(filtered[active])}<span aria-hidden="true"><kbd>↵</kbd> 执行</span>{/if}
-        {/if}
-        <span aria-hidden="true"><kbd>Esc</kbd> 关闭</span>
-        <span class="spacer"></span>
-        {#if filtered.length > 0}
-          <span class="palette-foot-count">共 {filtered.length} 项</span>
         {/if}
       </div>
     </div>
@@ -596,11 +583,11 @@
   .palette-group[data-palette-group-kind="suggested"] .palette-group-title {
     color: var(--accent-text);
   }
-  .palette-group-count {
+  .palette-refreshed {
+    flex: none;
+    color: var(--fg-muted);
     font-size: var(--text-xs);
-    font-weight: var(--weight-normal);
-    font-variant-numeric: tabular-nums;
-    color: var(--fg-subtle);
+    white-space: nowrap;
   }
   .palette-item {
     min-height: var(--control-h-34);
@@ -633,19 +620,6 @@
     background: var(--surface);
     color: var(--accent-text);
   }
-  .palette-search .field > kbd,
-  .palette-foot kbd {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    font-variant-numeric: tabular-nums;
-    line-height: 1;
-    white-space: nowrap;
-  }
-  .palette-foot {
-    min-height: 32px;
-    padding: var(--space-6) var(--space-12);
-  }
   .palette-search .field-clear:focus-visible {
     outline: 2px solid var(--focus);
     outline-offset: -1px;
@@ -653,9 +627,6 @@
   @container palette (max-width: 480px) {
     .palette-detail {
       display: none;
-    }
-    .palette-foot {
-      gap: var(--space-8);
     }
   }
 </style>

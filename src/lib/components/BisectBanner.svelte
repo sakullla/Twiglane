@@ -301,7 +301,6 @@
     padding: var(--space-8) var(--space-12);
     border-radius: var(--radius);
     background: var(--warning-soft);
-    box-shadow: inset 0 0 0 1px var(--border);
     color: var(--fg);
     font-size: var(--text-xs);
     min-width: 0;
@@ -361,18 +360,14 @@
     display: inline-flex;
     align-items: center;
     gap: var(--space-4);
-    padding: 0 var(--space-6);
-    border-radius: var(--radius-pill);
-    background: var(--warning);
-    color: var(--on-danger);
+    color: var(--warning-text);
     font-size: var(--text-xs);
     font-weight: var(--weight-semibold);
     line-height: 20px;
     white-space: nowrap;
   }
   .bisect-badge.converged {
-    background: var(--danger);
-    color: var(--on-danger);
+    color: var(--danger-text);
   }
   .bisect-ref {
     color: var(--fg-muted);
@@ -392,14 +387,7 @@
     display: flex;
     align-items: center;
     gap: var(--space-6);
-    padding: var(--space-4) var(--space-8);
-    border-radius: var(--radius-sm);
-    background: var(--surface);
-    box-shadow: inset 0 0 0 1px var(--border);
     min-width: 0;
-  }
-  .bisect-commit-box.culprit {
-    box-shadow: inset 3px 0 0 var(--danger), inset 0 0 0 1px var(--border);
   }
   .bisect-current-label {
     color: var(--fg-subtle);
@@ -423,22 +411,16 @@
   .bisect-stat {
     display: inline-flex;
     align-items: center;
-    padding: 0 var(--space-6);
-    border-radius: var(--radius-xs);
     font-size: var(--text-xs);
-    font-weight: var(--weight-medium);
     line-height: 18px;
   }
   .bisect-stat.good {
-    background: var(--success-soft);
     color: var(--success-text);
   }
   .bisect-stat.bad {
-    background: var(--danger-soft);
     color: var(--danger-text);
   }
   .bisect-stat.skip {
-    background: var(--surface-3);
     color: var(--fg-muted);
   }
   .bisect-actions {
@@ -492,7 +474,6 @@
     padding: var(--space-8);
     border-radius: var(--radius-sm);
     background: var(--surface);
-    box-shadow: inset 0 0 0 1px var(--border);
   }
   .bisect-dirty-confirm p {
     display: flex;

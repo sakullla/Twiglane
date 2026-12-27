@@ -41,21 +41,6 @@
     other: "其他",
   };
 
-  /** 动作的语义色：新增提交、切换位置、改写历史、合入他处，其余中性。 */
-  const TONES: Record<string, string> = {
-    commit: "commit",
-    amend: "commit",
-    "cherry-pick": "commit",
-    revert: "commit",
-    checkout: "move",
-    branch: "move",
-    clone: "move",
-    rebase: "rewrite",
-    reset: "rewrite",
-    merge: "merge",
-    pull: "merge",
-  };
-
   let listEl = $state<HTMLUListElement | null>(null);
 
   let list = $state<ReflogList | null>(null);
@@ -197,10 +182,6 @@
     return ACTIONS[action] ?? ACTIONS.other;
   }
 
-  function actionTone(action: string): string {
-    return TONES[action] ?? "other";
-  }
-
   /** 按键是否发生在可输入的控件里：那里的方向键留给控件自己。 */
   function isEditable(target: EventTarget | null): boolean {
     if (!(target instanceof HTMLElement)) return false;
@@ -272,7 +253,6 @@
       <div class="reflog-pane reflog-pane-list">
         <div class="reflog-pane-head">
           <span>最近 {list.entries.length} 条{list.truncated ? "（已截断）" : ""}</span>
-          {#if list.entries.length > 1}<span class="reflog-keys" aria-hidden="true"><kbd>↑</kbd><kbd>↓</kbd> 切换</span>{/if}
         </div>
         {#if list.entries.length === 0}
           <div class="modal-state"><p>还没有操作记录。</p></div>
@@ -292,7 +272,7 @@
                     void choose(entry);
                   }}
                 >
-                  <span class={`reflog-action tone-${actionTone(entry.action)}`}>{actionLabel(entry.action)}</span>
+                  <span class="reflog-action">{actionLabel(entry.action)}</span>
                   <span class="reflog-detail truncate">{detailOf(entry) || entry.summary}</span>
                   <span class="reflog-sub">
                     <code class="fp-oid">{shortOid(entry.oid)}</code>
@@ -302,7 +282,6 @@
                 </button>
               </li>
             {/each}
-            {#if list.truncated}<li class="fp-more">只列出最近 {list.entries.length} 条。</li>{/if}
           </ul>
         {/if}
       </div>
@@ -319,7 +298,7 @@
                 <dt>恢复到</dt>
                 <dd title={preview.target}>
                   <code>{shortOid(preview.target)}</code>
-                  <span class={`reflog-action tone-${actionTone(selected.action)}`}>{actionLabel(selected.action)}</span>
+                  <span class="reflog-action">{actionLabel(selected.action)}</span>
                 </dd>
               </div>
             </dl>
@@ -360,7 +339,7 @@
         {/if}
         <p class="reflog-footnote" title="底层使用 git reset --keep 安全移动当前分支">
           <Icon name="info" size={13} />
-          <span>恢复仅安全移动当前分支，不会推送。未提交的内容无法找回：恢复前请先提交或临时保存。</span>
+          <span>未提交的内容无法找回：恢复前请先提交或临时保存。</span>
         </p>
       </div>
     </div>
@@ -439,19 +418,6 @@
     color: var(--fg-subtle);
     font-size: var(--text-xs);
   }
-  .reflog-keys {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-  }
-  .reflog-keys kbd {
-    padding: 0 4px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-xs);
-    font-family: var(--mono);
-    font-size: var(--text-micro);
-    line-height: 14px;
-  }
   .reflog-list {
     flex: 1;
     min-height: 0;
@@ -513,41 +479,18 @@
   .reflog-current {
     grid-column: 3;
     grid-row: 1 / span 2;
-    padding: 0 var(--space-6);
-    border-radius: var(--radius-pill);
-    background: var(--accent);
-    color: var(--accent-fg);
+    color: var(--accent-text);
     font-size: var(--text-xs);
     font-weight: var(--weight-medium);
     line-height: 18px;
   }
   .reflog-action {
     display: inline-block;
-    padding: 0 var(--space-4);
-    border-radius: var(--radius-xs);
-    background: var(--surface-3);
     color: var(--fg-muted);
     font-size: var(--text-xs);
     font-weight: var(--weight-medium);
     line-height: 18px;
-    text-align: center;
     white-space: nowrap;
-  }
-  .reflog-action.tone-commit {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-  }
-  .reflog-action.tone-move {
-    background: var(--info-soft);
-    color: var(--info-text);
-  }
-  .reflog-action.tone-rewrite {
-    background: var(--warning-soft);
-    color: var(--warning-text);
-  }
-  .reflog-action.tone-merge {
-    background: var(--purple-soft);
-    color: var(--purple);
   }
   .reflog-pane-preview {
     overflow: auto;

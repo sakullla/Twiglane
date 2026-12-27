@@ -177,8 +177,7 @@
     display: flex;
     flex-direction: column;
     border-radius: var(--radius-lg);
-    background: var(--surface-2);
-    box-shadow: inset 0 0 0 1px var(--border);
+    border: 1px solid var(--border);
     overflow: hidden;
   }
   .cr-preview-head {
@@ -206,9 +205,6 @@
     flex-wrap: wrap;
     align-items: center;
     gap: var(--space-4);
-    padding: var(--space-2) var(--space-8);
-    border-radius: var(--radius-pill);
-    background: var(--surface-3);
     color: var(--fg-muted);
     font-size: var(--text-xs);
     font-variant-numeric: tabular-nums;

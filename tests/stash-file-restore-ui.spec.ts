@@ -398,10 +398,12 @@ describe("R4 / R2 / R7 StashPanel & StashModal：单文件恢复、导出补丁�
     });
 
     await screen.findByText("实验草稿");
-    // 导出按钮灰显且提示升级
-    const exportBtn = document.querySelector<HTMLButtonElement>(`[data-stash-export-patch="${STASH_OID}"]`)!;
-    expect(exportBtn.disabled).toBe(true);
-    expect(exportBtn.getAttribute("title")).toContain("远端组件版本过旧，请升级后使用");
+    // 菜单里的导出项灰显且提示升级
+    await fireEvent.click(document.querySelector<HTMLButtonElement>(`[data-stash-more="${STASH_OID}"]`)!);
+    const exportItem = await screen.findByRole("menuitem", { name: /导出为 \.patch 补丁…/ });
+    expect(exportItem.getAttribute("aria-disabled")).toBe("true");
+    expect(exportItem.textContent! + (exportItem.getAttribute("title") ?? "")).toContain("远端组件版本过旧，请升级后使用");
+    await fireEvent.keyDown(exportItem, { key: "Escape" });
 
     // 展开预览：差异选项回退 9 参默认调用，并展示升级提示；恢复按钮灰显
     await fireEvent.click(screen.getByRole("button", { name: /预览临时保存 aaaaaaa 内容/ }));
@@ -450,15 +452,12 @@ describe("R4 / R2 / R7 StashPanel & StashModal：单文件恢复、导出补丁�
 
     await screen.findByText("实验草稿");
 
-    // 记录行操作栏触发导出
-    await fireEvent.click(document.querySelector<HTMLButtonElement>(`[data-stash-export-patch="${STASH_OID}"]`)!);
-    expect(onExportStashPatch).toHaveBeenCalledWith(RECORD);
-
-    // 记录行右键菜单也包含「导出为 .patch 补丁…」
+    // 导出只在记录行的「更多」菜单里
     await fireEvent.click(document.querySelector<HTMLButtonElement>(`[data-stash-more="${STASH_OID}"]`)!);
     const menu = await screen.findByRole("menu", { name: "临时保存 aaaaaaa 的操作" });
     await fireEvent.click(within(menu).getByRole("menuitem", { name: "导出为 .patch 补丁…" }));
-    expect(onExportStashPatch).toHaveBeenCalledTimes(2);
+    expect(onExportStashPatch).toHaveBeenCalledTimes(1);
+    expect(onExportStashPatch).toHaveBeenCalledWith(RECORD);
 
     // 展开预览传递 context=6 与 diffAlgorithm="histogram"
     await fireEvent.click(screen.getByRole("button", { name: /预览临时保存 aaaaaaa 内容/ }));

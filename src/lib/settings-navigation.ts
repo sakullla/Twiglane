@@ -24,7 +24,7 @@ export const NAV_GROUPS: readonly { id: NavGroupId; label: string }[] = [
 ];
 
 export const SECTIONS: readonly { id: SectionId; group: NavGroupId; label: string; icon: SettingsIconName; keywords: string }[] = [
-  { id: "appearance", group: "general", label: "外观", icon: "sun", keywords: "外观 主题 浅色 深色 跟随系统 语法高亮 代码 差异 字号 字体 颜色 标题栏 导航 箭头 后退 前进 实验性工作台 新工作台 架构 布局 多仓库 经典 单仓 标签栏 统一侧栏 宽画布 总览 theme font navigation titlebar experimental workbench tabs sidebar" },
+  { id: "appearance", group: "general", label: "外观", icon: "sun", keywords: "外观 主题 浅色 深色 跟随系统 语法高亮 代码 差异 字号 字体 颜色 标题栏 导航 箭头 后退 前进 多仓工作台 实验性工作台 新工作台 架构 布局 多仓库 经典 单仓 标签栏 统一侧栏 宽画布 总览 theme font navigation titlebar experimental workbench tabs sidebar" },
   { id: "shortcuts", group: "general", label: "快捷键", icon: "keyboard", keywords: "快捷键 键盘 热键 按键 绑定 录制 冲突 恢复默认 shortcut keybinding hotkey" },
   { id: "repository", group: "repo", label: "仓库", icon: "folder", keywords: "仓库 拉取 合并 变基 分叉 分支 分组 斜杠 文件视图 标签视图 左栏 pull rebase 同步 后台自动获取 fetch 历史右键菜单模式 右键菜单 折叠 平铺 context menu nested flat diff 算法 差异算法 myers histogram patience minimal 自动链接 autolink issue ticket 编号 外链" },
   { id: "git-config", group: "repo", label: "Git 配置", icon: "sliders", keywords: "git config 配置 身份 作者 user.name user.email 签名 gpg ssh signingkey commit.template autocrlf pull.rebase push fetch prune rebase merge tag init.defaultBranch core.editor hooksPath 全部配置 local global system" },
@@ -53,7 +53,7 @@ const targets = {
   syntax: "语法高亮 代码语言",
   navigation: "标题栏 导航 箭头 后退 前进 navigation titlebar",
   font: "代码 差异 字号 字体 font",
-  workbench: "实验性新工作台 实验性工作台 架构 布局 多仓库 经典 单仓 标签栏 统一侧栏 宽画布 总览 experimental workbench tabs sidebar",
+  workbench: "多仓工作台 实验性新工作台 实验性工作台 架构 布局 多仓库 经典 单仓 标签栏 统一侧栏 宽画布 总览 experimental workbench tabs sidebar",
   pull: "分叉 拉取 合并 变基 rebase pull",
   branches: "斜杠 分组 分支",
   files: "文件视图",

@@ -365,13 +365,13 @@
               oninput={(event) => patchTool(tool.id, { name: (event.currentTarget as HTMLInputElement).value })}
             />
             <span class="ext-chips">
-              {#if friendly}<span class="chip ok" title={`预设：${tool.presetId}`}>{friendly}</span>{/if}
-              {#if tool.version}<span class="chip" data-external-tool-version>{tool.version}</span>{/if}
-              {#if repoDefault === tool.id}<span class="chip current" title={repoKey}>本仓库默认</span>{/if}
+              {#if friendly && friendly !== tool.name.trim()}<span title={`预设：${tool.presetId}`}>{friendly}</span>{/if}
+              {#if tool.version}<span data-external-tool-version>{tool.version}</span>{/if}
+              {#if repoDefault === tool.id}<span class="ext-default" title={repoKey}>本仓库默认</span>{/if}
             </span>
             <span class="spacer"></span>
             {#if isDefault}
-              <span class="chip save" data-external-tool-default>默认</span>
+              <span class="ext-default" data-external-tool-default>默认</span>
             {:else}
               <button
                 type="button"
@@ -471,8 +471,8 @@
               <li data-detected-tool={item.presetId}>
                 <span class="ext-detected-name">
                   <strong>{item.name}</strong>
-                  {#if item.version && !item.name.includes(item.version)}<span class="chip">{item.version}</span>{/if}
-                  {#if item.recommended}<span class="chip ok" data-detected-recommended>推荐</span>{/if}
+                  {#if item.version && !item.name.includes(item.version)}<span class="ext-count">{item.version}</span>{/if}
+                  {#if item.recommended}<span class="ext-count" data-detected-recommended>推荐</span>{/if}
                 </span>
                 <span class="ext-detected-path truncate" title={item.executable}>{item.executable}</span>
                 <button
@@ -504,7 +504,7 @@
       {#each repoDefaultEntries as [key, defaults] (key)}
         <div class="settings-row ext-repo-default" data-repo-default={key}>
           <span class="settings-label">
-            <span title={key}>{repoName(key)}{#if key === repoKey}<span class="chip current">当前仓库</span>{/if}</span>
+            <span title={key}>{repoName(key)}{#if key === repoKey}<span class="ext-count">当前仓库</span>{/if}</span>
             <small>
               {EXTERNAL_TOOL_KINDS.filter((kind) => defaults[kind]).map((kind) => `${EXTERNAL_TOOL_KIND_LABELS[kind]}：${toolName(defaults[kind])}`).join("；")}
             </small>
@@ -549,12 +549,13 @@
 </div>
 
 <style>
-  .ext-tools { display: flex; flex-direction: column; gap: var(--space-12); }
+  .ext-tools { display: flex; flex-direction: column; gap: var(--space-24); }
   .ext-count { margin-left: var(--space-6); color: var(--fg-muted); font-size: var(--text-xs); font-weight: var(--weight-normal); font-variant-numeric: tabular-nums; }
   .ext-empty { margin: 0; font-size: var(--text-sm); color: var(--fg-muted); }
   .ext-tool-head { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-6); width: 100%; min-width: 0; }
   .ext-tool-name { flex: 0 1 220px; min-width: 120px; }
-  .ext-chips { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--space-4); min-width: 0; }
+  .ext-chips { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--space-8); min-width: 0; color: var(--fg-muted); font-size: var(--text-xs); }
+  .ext-default { color: var(--accent-text); font-size: var(--text-xs); font-weight: var(--weight-medium); }
   .ext-tool-controls { display: flex; align-items: center; gap: var(--space-6); width: 100%; flex-wrap: wrap; }
   .ext-tool-exe { flex: 1 1 200px; min-width: 0; }
   .ext-tool-exe.invalid { border-color: var(--danger); }
@@ -571,7 +572,6 @@
   .ext-detected li { display: flex; align-items: center; gap: var(--space-8); min-width: 0; }
   .ext-detected-name { display: inline-flex; align-items: center; gap: var(--space-4); flex: none; font-size: var(--text-sm); }
   .ext-detected-path { flex: 1; min-width: 0; color: var(--fg-muted); font-family: var(--mono); font-size: var(--text-xs); }
-  .ext-repo-default .chip { margin-left: var(--space-6); }
   .ext-foot { padding: var(--space-4) 0; }
   @container modal-body (max-width: 640px) {
     .ext-detected li { flex-wrap: wrap; }

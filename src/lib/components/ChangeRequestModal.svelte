@@ -648,7 +648,6 @@
       {#each phase.choices as choice (choice.remote)}
         <li>
           <button type="button" class="cr-choice" onclick={() => void start(choice.remote)}>
-            <span class="cr-choice-icon"><Icon name="cloud" size={15} /></span>
             <span class="cr-choice-text">
               <span class="cr-choice-main">{choice.remote}</span>
               <span class="cr-choice-detail">
@@ -706,7 +705,7 @@
           <ul class="cr-facts" aria-label="创建范围">
             <li class="cr-instance">
               <span>GitLab 实例</span><code>{info.gitlabInstance.url}</code>
-              {#if info.instanceSaved || instanceRemembered}<em class="chip ok">已记住</em>{/if}
+              {#if info.instanceSaved || instanceRemembered}<span class="cr-saved">已记住</span>{/if}
               {#if editable && !instanceEditing}
                 <button type="button" class="cr-link" onclick={beginInstanceEdit}>更改</button>
               {/if}
@@ -719,7 +718,6 @@
     {#if showInstanceForm}
       <section class="cr-card cr-instance-card">
         <div class="cr-card-head">
-          <span class="cr-card-icon"><Icon name="globe" size={14} /></span>
           <div>
             <strong>自建 GitLab？填写实例地址</strong>
             <p>确认成功后会按远程主机记住，下次自动使用{#if onOpenSettings}；可在 <button type="button" class="cr-link" onclick={onOpenSettings}>设置 › 合并请求</button> 中删除{/if}。</p>
@@ -744,7 +742,7 @@
           />
           <button
             type="button"
-            class="btn btn-primary"
+            class="btn btn-secondary"
             disabled={tokenBusy || gitlabInstanceDraft.trim() === ""}
             title={tokenBusy ? "正在写入钥匙串" : !gitlabInstanceDraft.trim() ? "先填写 GitLab 实例地址" : "用这个地址重新识别并记住"}
             onclick={useInstance}
@@ -851,7 +849,7 @@
           <div class="cr-inline" role="alert">
             <span class="cr-warn">{pendingChange === "clear" ? "清除本次草稿及表单内容？" : "重新生成会覆盖你编辑的标题和描述。"}</span>
             <button type="button" class="btn btn-secondary btn-sm" onclick={() => (pendingChange = null)}>保留编辑</button>
-            <button type="button" class="btn btn-primary btn-sm" onclick={() => discardManual(pendingChange === "regenerate")}>
+            <button type="button" class="btn btn-secondary btn-sm" onclick={() => discardManual(pendingChange === "regenerate")}>
               {pendingChange === "clear" ? "确认清除" : "确认重新生成"}
             </button>
           </div>
@@ -894,7 +892,6 @@
 
       <section class="cr-card cr-token" aria-label="访问令牌" bind:this={tokenCard}>
         <div class="cr-token-row">
-          <span class="cr-card-icon"><Icon name="info" size={14} /></span>
           <p class="cr-token-text">
             <strong>访问令牌</strong>
             <span>
@@ -953,7 +950,7 @@
                 }}>取消</button>
               <button
                 type="button"
-                class="btn btn-primary btn-sm"
+                class="btn btn-secondary btn-sm"
                 title={tokenBusy ? "正在写入钥匙串" : tokenDraft.trim() === "" ? "先粘贴令牌" : undefined}
                 disabled={tokenBusy || tokenDraft.trim() === ""}
                 onclick={() => void saveToken()}>
@@ -985,16 +982,16 @@
       {/if}
       <button type="button" class="btn btn-secondary" onclick={onClose}>关闭</button>
     {:else}
-      {#if prepared && (editable || submitting) && phase.kind !== "failed"}
+      {#if prepared && token !== "configured" && (editable || submitting) && phase.kind !== "failed"}
         <button
           type="button"
           class="cr-token-pill"
           data-token-state={token}
-          title={token === "configured" ? "访问令牌已保存：可以直接创建" : token === "missing" ? "未配置访问令牌：点此配置，或直接在浏览器中创建" : token === "checking" ? "正在读取令牌状态" : "钥匙串不可用"}
+          title={token === "missing" ? "未配置访问令牌：点此配置，或直接在浏览器中创建" : token === "checking" ? "正在读取令牌状态" : "钥匙串不可用"}
           onclick={revealToken}
         >
           <span class="cr-token-dot" aria-hidden="true"></span>
-          {token === "configured" ? "令牌已就绪" : token === "missing" ? "缺少令牌" : token === "checking" ? "读取令牌…" : "令牌状态未知"}
+          {token === "missing" ? "缺少令牌" : token === "checking" ? "读取令牌…" : "令牌状态未知"}
         </button>
       {/if}
       {#if phase.kind === "failed"}
@@ -1049,15 +1046,13 @@
   .cr-choice { width: 100%; display: flex; align-items: center; gap: var(--space-12); padding: var(--space-10) var(--space-12); border-radius: var(--radius); border: 1px solid var(--control-border); background: var(--surface); color: var(--fg); text-align: left; transition: var(--transition-colors); }
   .cr-choice:hover { border-color: var(--accent); background: var(--accent-softer); }
   .cr-choice:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-  .cr-choice-icon { display: grid; place-items: center; width: var(--control-h-30); height: var(--control-h-30); border-radius: var(--radius-sm); background: var(--accent-soft); color: var(--accent-text); flex: none; }
   .cr-choice-text { display: flex; flex-direction: column; gap: var(--space-2); flex: 1; min-width: 0; }
   .cr-choice-main { font-weight: var(--weight-semibold); }
   .cr-choice-detail { color: var(--fg-muted); font-size: var(--text-xs); overflow-wrap: anywhere; }
 
-  .cr-route { display: flex; flex-direction: column; gap: var(--space-12); padding: var(--space-12) var(--space-16); border-radius: var(--radius-lg); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border); }
+  .cr-route { display: flex; flex-direction: column; gap: var(--space-12); }
   .cr-route-head { display: flex; align-items: center; gap: var(--space-8); min-width: 0; }
-  .cr-provider { display: inline-flex; align-items: center; gap: var(--space-6); height: var(--control-h-22); padding: 0 var(--space-8); border-radius: var(--radius-pill); background: var(--accent-soft); color: var(--accent-text); font-size: var(--text-xs); font-weight: var(--weight-semibold); flex: none; }
-  .cr-provider[data-provider="gitlab"] { background: var(--warning-soft); color: var(--warning-text); }
+  .cr-provider { display: inline-flex; align-items: center; gap: var(--space-6); height: var(--control-h-22); font-size: var(--text-xs); font-weight: var(--weight-semibold); flex: none; }
   .cr-repo { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--weight-semibold); font-size: var(--text-base); }
   .cr-remote { display: inline-flex; align-items: center; gap: var(--space-4); flex: none; color: var(--fg-muted); font-size: var(--text-xs); }
   .cr-flow { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: end; gap: var(--space-8); }
@@ -1071,18 +1066,15 @@
   .cr-facts li { display: inline-flex; align-items: center; gap: var(--space-6); min-width: 0; max-width: 100%; }
   .cr-facts li > span:first-child { color: var(--fg-subtle); }
   .cr-facts code { font-size: var(--text-xs); color: var(--fg); overflow-wrap: anywhere; }
-  .cr-facts .chip { height: var(--control-h-18); font-style: normal; }
 
   .cr-link { padding: 0; border: 0; border-radius: var(--radius-xs); background: none; color: var(--accent-text); font: inherit; font-weight: var(--weight-medium); cursor: pointer; }
   .cr-link:hover { text-decoration: underline; }
   .cr-link:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 
-  .cr-card { display: flex; flex-direction: column; gap: var(--space-8); padding: var(--space-12); border-radius: var(--radius-lg); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border); }
+  .cr-card { display: flex; flex-direction: column; gap: var(--space-8); }
   .cr-card-head { display: flex; gap: var(--space-10); align-items: flex-start; }
   .cr-card-head strong { display: block; font-size: var(--text-base); font-weight: var(--weight-semibold); }
   .cr-card-head p { margin: var(--space-2) 0 0; color: var(--fg-muted); font-size: var(--text-sm); line-height: var(--leading-normal); }
-  .cr-card-icon { display: grid; place-items: center; width: var(--control-height-sm); height: var(--control-height-sm); border-radius: var(--radius-sm); background: var(--accent-soft); color: var(--accent-text); flex: none; }
-  .cr-instance-card { box-shadow: inset 0 0 0 1px var(--accent-soft); background: var(--accent-softer); }
   .cr-inline { display: flex; flex-wrap: wrap; gap: var(--space-8); align-items: center; }
   .cr-inline > .input { flex: 1 1 200px; min-width: 0; }
   .cr-hint { margin: 0; color: var(--fg-subtle); font-size: var(--text-xs); line-height: var(--leading-normal); }
@@ -1105,7 +1097,7 @@
   .cr-regen { color: var(--accent-text); }
   .cr-title-input { height: var(--control-h-36); font-size: var(--text-base); font-weight: var(--weight-medium); }
   .cr-body { min-height: 140px; font-family: var(--mono); font-size: var(--text-sm); line-height: var(--leading-relaxed); resize: vertical; }
-  .cr-commits { border-radius: var(--radius); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border); overflow: hidden; }
+  .cr-commits { overflow: hidden; }
   .cr-commits-toggle { display: flex; align-items: center; gap: var(--space-6); width: 100%; padding: var(--space-8) var(--space-10); border: 0; background: transparent; color: var(--fg-muted); font: inherit; font-size: var(--text-xs); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; text-align: left; cursor: pointer; transition: var(--transition-colors); }
   .cr-commits-toggle:hover { background: var(--hover); color: var(--fg); }
   .cr-commits-toggle:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
@@ -1126,7 +1118,6 @@
   .cr-token-pill:hover { color: var(--fg); border-color: var(--control-border); }
   .cr-token-pill:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
   .cr-token-dot { width: var(--space-6); height: var(--space-6); border-radius: 50%; background: var(--fg-subtle); }
-  .cr-token-pill[data-token-state="configured"] .cr-token-dot { background: var(--success); }
   .cr-token-pill[data-token-state="missing"] { background: var(--warning-soft); color: var(--warning-text); }
   .cr-token-pill[data-token-state="missing"] .cr-token-dot { background: var(--warning); }
   .cr-token-error { margin: 0; color: var(--danger-text); font-size: var(--text-sm); }

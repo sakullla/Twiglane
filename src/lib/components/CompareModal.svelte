@@ -1153,7 +1153,7 @@
           <aside class="merge-review-side" aria-label="净变更文件">
             <div class="compare-side-head">
               <span>净变更文件</span>
-              <span class="count">{filteredFiles.length}{fileFilter.trim() ? ` / ${compareFiles.length}` : ""}</span>
+              {#if fileFilter.trim()}<span class="count">{filteredFiles.length} / {compareFiles.length}</span>{/if}
             </div>
             <div class="merge-review-filter">
               <div class="field sm">
@@ -1229,7 +1229,6 @@
                 <p class="merge-review-empty">没有匹配的文件路径</p>
               {/each}
             </div>
-            <p class="merge-review-keys" aria-hidden="true"><kbd>↑</kbd><kbd>↓</kbd> 切换文件</p>
           </aside>
 
           <div class="merge-review-detail" aria-live="polite" aria-busy={diffLoading}>

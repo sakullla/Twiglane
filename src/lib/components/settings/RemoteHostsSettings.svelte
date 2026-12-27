@@ -8,7 +8,6 @@
   import SelectMenu from "../SelectMenu.svelte";
 
   let { disabled }: { disabled: boolean } = $props();
-  export function enabled() { return ssh.enabled; }
 
   /* ---- 远程 SSH 主机簿（R3） --------------------------------------------
      这一节自己读取并写回主机簿，外壳的设置接口不变：主机记录不是外壳状态。
@@ -447,16 +446,10 @@
 </script>
 
 <div class="settings-section-head">
-  <span class="settings-section-icon" aria-hidden="true"><Icon name="cloud" size={15} /></span>
   <div class="settings-section-titles">
     <h2 id="settings-remote-title">远程 SSH</h2>
     <p>通过 SSH 打开远端主机上的仓库。密码只保存在系统钥匙串。</p>
   </div>
-  {#if ssh.enabled}
-    <span class="chip ok">已开启</span>
-  {:else}
-    <span class="chip skip">已关闭</span>
-  {/if}
 </div>
 <div class="settings-group">
   <label class="settings-row switch">
@@ -689,25 +682,14 @@
     {#each ssh.targets as target (target.id)}
       <li class="settings-list-item ssh" data-ssh-target={target.id} class:off={!target.enabled}>
         <div class="settings-list-main">
-          <span class="settings-list-icon"><Icon name="terminal" size={14} /></span>
           <span class="settings-list-text">
             <strong>{target.displayName}</strong>
             <code>{target.user}@{target.host}:{target.port}{target.defaultPath ? ` · ${target.defaultPath}` : ""}</code>
-            <span class="chip-row">
-              <span class="chip">
-                {target.authMethod === "password"
-                  ? "密码认证"
-                  : target.authMethod === "agent"
-                    ? "ssh-agent"
-                    : "密钥认证"}
-              </span>
-              <span class={`chip ${target.hasPassword ? "ok" : "skip"}`}>
-                {target.hasPassword ? "已保存密码" : "未保存密码"}
-              </span>
-              <span class={`chip ${target.enabled ? "ok" : "skip"}`}>
-                {target.enabled ? "已启用" : "已停用"}
-              </span>
-            </span>
+            <span class="settings-list-meta">{[
+              target.authMethod === "password" ? "密码认证" : target.authMethod === "agent" ? "ssh-agent" : "密钥认证",
+              target.hasPassword ? "已保存密码" : target.authMethod === "password" ? "未保存密码" : null,
+              target.enabled ? null : "已停用",
+            ].filter(Boolean).join(" · ")}</span>
           </span>
           <span class="settings-list-actions wrap">
             <button

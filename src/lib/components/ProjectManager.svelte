@@ -747,11 +747,10 @@
     }
   }
 
-  /** 项目行右键：与详情页顶部同一组动作。 */
+  /** 项目行右键与详情页「更多」共用同一组动作。 */
   function projectMenu(event: MouseEvent, target: Project) {
     event.preventDefault();
     if (busy || reviewing) return;
-    view(target.manifest.workspaceId);
     const id = target.manifest.workspaceId;
     const editBlocked = busyReason ?? (target.error ? "请先刷新或重新预览清单，确认来源后再修改名单。" : undefined);
     const primaryGroup: ContextMenuEntry[] = [
@@ -775,7 +774,7 @@
     const dangerGroup: ContextMenuEntry[] = [
       {
         id: "delete",
-        label: target.sourcePath ? "取消关联清单…" : "删除项目…",
+        label: target.sourcePath ? "取消关联清单…" : "移除本地项目…",
         icon: "trash",
         danger: true,
         disabledReason: busyReason,
@@ -785,8 +784,9 @@
         },
       },
     ];
+    const anchor = (event.currentTarget as HTMLElement).getBoundingClientRect();
     menuKey = membershipKey(target);
-    menu = { x: event.clientX, y: event.clientY, entries: joinMenuGroups(primaryGroup, editGroup, dangerGroup), label: `${target.manifest.name} 的操作` };
+    menu = { x: event.clientX || anchor.left, y: event.clientY || anchor.bottom, entries: joinMenuGroups(primaryGroup, editGroup, dangerGroup), label: `${target.manifest.name} 的操作` };
   }
 
   /** 成员行右键：打开、收藏、复制路径、重新关联、移除（危险项独立沉底）。 */
@@ -896,6 +896,8 @@
   }
 
   const memberTabStop = $derived(filtered.find((item) => item.id === focusedMemberId)?.id ?? filtered[0]?.id);
+  /** 左侧列表已显示名称、数量和当前标记。只有项目被搜索筛掉时，右侧才补上这些信息。 */
+  const listed = $derived(visibleProjects.some((item) => item.manifest.workspaceId === viewId));
   const projectTabStop = $derived(visibleProjects.find((item) => item.manifest.workspaceId === viewId)?.manifest.workspaceId
     ?? visibleProjects[0]?.manifest.workspaceId);
 
@@ -968,7 +970,6 @@
   title={showOverview && project ? project.manifest.name + " · 总览与同步" : "管理项目"}
   titleId="workspace-manager-title"
   task="projects"
-  icon="layers"
   size="xl"
   width="min(1080px, 100%)"
   locked={busy !== null || batchWriting}
@@ -1034,12 +1035,15 @@
             disabled={!!busy}
             title={busyReason ?? `${item.manifest.name} · ${item.manifest.repositories.length} 个仓库${item.sourcePath ? `\n共享清单：${item.sourcePath}` : ""}\n右键查看更多操作`}
             onclick={() => view(id)}
-            oncontextmenu={(event) => projectMenu(event, item)}
+            oncontextmenu={(event) => {
+              if (!busy && !reviewing) view(id);
+              projectMenu(event, item);
+            }}
           >
             <span class="pm-avatar sm" style={"--hue:" + hueOf(id)} aria-hidden="true">{initial(item.manifest.name)}</span>
             <span class="pmx-project-text">
               <span class="pmx-project-name">{item.manifest.name}</span>
-              <span class="pmx-project-meta">{item.manifest.repositories.length} 个仓库{item.sourcePath ? " · 共享" : ""}</span>
+              <span class="pmx-project-meta">{item.manifest.repositories.length} 个仓库</span>
             </span>
             {#if item.error}<span class="pmx-dot danger" title={`名单待处理：${item.error}`} aria-label="名单待处理"></span>{/if}
             {#if id === selectedId}<span class="pmx-scope" title="标题栏当前按这个项目筛选">当前</span>{/if}
@@ -1050,7 +1054,7 @@
       </div>
       <div class="pmx-side-foot">
         <button
-          class="btn btn-primary btn-sm"
+          class="btn btn-secondary btn-sm"
           disabled={Boolean(busy) || creating}
           title={busyReason ?? (creating ? "正在新建项目" : "新建一个只在本机的项目")}
           onclick={() => startCreate(visibleProjects.length === 0 ? projectQuery : "")}
@@ -1127,7 +1131,6 @@
             void create();
           }}
         >
-          <span class="pmx-create-icon" aria-hidden="true"><Icon name="layers" size={20} /></span>
           <h3>新建项目</h3>
           <p>起个名字，创建后再把本机的 Git 仓库加进来。</p>
           <input
@@ -1158,7 +1161,6 @@
         {@const current = project}
         <section class="pm-project" aria-label="项目成员">
           <header class="pm-head">
-            <span class="pm-avatar" style={"--hue:" + hueOf(current.manifest.workspaceId)} aria-hidden="true">{initial(current.manifest.name)}</span>
             {#if renaming}
               <form
                 class="pm-inline pm-rename"
@@ -1185,57 +1187,45 @@
                     }
                   }}
                 />
-                <button class="btn btn-primary btn-sm" type="submit" disabled={Boolean(busy) || Boolean(current.error) || !renameValue.trim()} title={editReason}>保存名称</button>
+                <button class="btn btn-sm {preview ? 'btn-secondary' : 'btn-primary'}" type="submit" disabled={Boolean(busy) || Boolean(current.error) || !renameValue.trim()} title={editReason}>保存名称</button>
                 <button class="btn btn-ghost btn-sm" type="button" onclick={() => (renaming = false)}>取消</button>
               </form>
             {:else}
               <div class="pm-title-block">
-                <div class="pm-title">
-                  <h3 title={current.manifest.name}>{current.manifest.name}</h3>
-                  <button
-                    class="icon-btn sm"
-                    aria-label="修改项目名称"
-                    title={reviewing ? "完成位置选择后可改名" : editReason ?? "修改项目名称"}
-                    disabled={reviewing || Boolean(busy) || Boolean(current.error)}
-                    onclick={startRename}
-                  ><Icon name="pencil" size={13} /></button>
-                </div>
+                <h3 class:sr-only={listed} title={current.manifest.name}>{current.manifest.name}</h3>
                 <div class="pm-sub">
-                  <span class="pm-tag" class:shared={Boolean(current.sourcePath)}>{current.sourcePath ? "共享清单" : "仅本机"}</span>
-                  <small>{current.manifest.repositories.length} 个仓库 · 版本 {current.manifest.revision}</small>
+                  <small>{[
+                    current.sourcePath ? "共享清单" : "仅本机",
+                    listed ? null : `${current.manifest.repositories.length} 个仓库`,
+                    !listed && current.manifest.workspaceId === selectedId ? "当前范围" : null,
+                    `版本 ${current.manifest.revision}`,
+                  ].filter(Boolean).join(" · ")}</small>
                   {#if current.sourcePath}<span class="project-path muted pm-source" title={displayPath(current.sourcePath)}><bdi>{displayPath(current.sourcePath)}</bdi></span>{/if}
                 </div>
               </div>
             {/if}
             {#if !reviewing}
             <div class="pm-head-actions">
-              <div class="pm-head-group pm-head-primary" role="group" aria-label="项目视图与范围">
                 <button type="button" class="btn btn-secondary btn-sm" bind:this={overviewButton}
                   disabled={!!busy || !current.manifest.repositories.length}
                   title={busyReason ?? (current.manifest.repositories.length ? "按位置查看状态、批量获取或预览快进" : "请先纳入仓库")}
                   onclick={() => showOverview = true}><Icon name="layers" size={13} />总览与同步</button>
-                {#if current.manifest.workspaceId === selectedId}
-                  <span class="pm-scope-on" title="标题栏当前按这个项目筛选仓库"><Icon name="check" size={12} />当前范围</span>
-                {:else}
-                  <button type="button" class="btn btn-secondary btn-sm pm-scope-btn" data-project-set-scope disabled={Boolean(busy)} title={busyReason ?? "标题栏改为按这个项目筛选仓库"} onclick={() => onSelect(current.manifest.workspaceId)}><Icon name="check-circle" size={13} />设为当前范围</button>
-                {/if}
-              </div>
-              <div class="pm-head-group pm-head-secondary" role="group" aria-label="清单与维护">
-                {#if current.sourcePath}
-                <button type="button" class="btn btn-ghost btn-sm" disabled={Boolean(busy)} title={busyReason ?? "重新读取共享清单"} onclick={() => refreshProject(current)}><Icon name="refresh" size={13} />刷新清单</button>
-                {:else}
-                <button type="button" class="btn btn-ghost btn-sm" disabled={Boolean(busy)} title={busyReason ?? "重新读取本机名单"} onclick={() => refreshProject(current)}><Icon name="refresh" size={13} />刷新清单</button>
-                <button type="button" class="btn btn-ghost btn-sm" disabled={Boolean(busy)} title={busyReason ?? "另存为 .dev-workspace.json，给 Cliora 或同事共用"} onclick={() => publish(current)}><Icon name="upload" size={13} />发布共享清单</button>
+                {#if current.manifest.workspaceId !== selectedId}
+                  <button type="button" class="btn btn-secondary btn-sm" data-project-set-scope disabled={Boolean(busy)} title={busyReason ?? "标题栏改为按这个项目筛选仓库"} onclick={() => onSelect(current.manifest.workspaceId)}><Icon name="check-circle" size={13} />设为当前范围</button>
                 {/if}
                 <button
                   type="button"
-                  class="btn btn-ghost btn-sm btn-danger-soft"
-                  aria-pressed={confirmDelete}
+                  class="icon-btn"
+                  aria-label="更多项目操作"
+                  aria-haspopup="menu"
                   disabled={Boolean(busy)}
-                  title={busyReason ?? (current.sourcePath ? "只取消本机关联，不删除磁盘上的清单文件或仓库" : "只移除项目记录，不删除仓库或提交草稿")}
-                  onclick={() => (confirmDelete = !confirmDelete)}
-                ><Icon name="trash" size={13} />{current.sourcePath ? "取消关联清单" : "移除本地项目"}</button>
-              </div>
+                  title={busyReason ?? "刷新、重命名、共享或移除项目"}
+                  onclick={(event) => {
+                    // WebKit 点击按钮不聚焦：先聚焦，菜单关闭后才能回到这里。
+                    event.currentTarget.focus();
+                    projectMenu(event, current);
+                  }}
+                ><Icon name="more" size={15} /></button>
             </div>
             {/if}
           </header>
@@ -1254,7 +1244,7 @@
               </div>
             </section>
           {/if}
-          {#if current.error}<p class="pm-msg danger" role="alert"><Icon name="alert-circle" size={14} />最后可读快照：{current.error}。可刷新重试，或重新打开清单预览并明确接收。</p>{/if}
+          {#if current.error}<p class="pm-msg danger" role="alert"><Icon name="alert-circle" size={14} />最后可读快照：{current.error}。可刷新重试，或重新打开清单预览并明确接收。<button type="button" class="btn btn-secondary btn-sm" disabled={Boolean(busy)} title={busyReason ?? "重新读取这份清单"} onclick={() => refreshProject(current)}>刷新清单</button></p>{/if}
           {#if remoteSelectionOpen && currentRemote}
             <section class="pm-panel" aria-label="检查 SSH 仓库位置">
               <label class="label" for="workspace-ssh-paths">远端绝对路径</label>
@@ -1262,7 +1252,7 @@
               {#if !repairId}<label><input type="checkbox" bind:checked={remoteDiscover} disabled={Boolean(busy)} title={busyReason} /> 从此 SSH 目录发现仓库</label>{/if}
               <div class="pm-actions">
                 <button class="btn btn-ghost" disabled={Boolean(busy)} title={busyReason} onclick={cancelCandidates}>取消</button>
-                <button class="btn btn-primary" disabled={Boolean(editReason) || !remoteSelection.trim()} title={editReason ?? (!remoteSelection.trim() ? "先输入远端绝对路径" : undefined)} onclick={inspectRemotePaths}>{remoteDiscover ? "发现远端仓库" : "检查 SSH 路径"}</button>
+                <button class="btn {preview || review ? 'btn-secondary' : 'btn-primary'}" disabled={Boolean(editReason) || !remoteSelection.trim()} title={editReason ?? (!remoteSelection.trim() ? "先输入远端绝对路径" : undefined)} onclick={inspectRemotePaths}>{remoteDiscover ? "发现远端仓库" : "检查 SSH 路径"}</button>
               </div>
             </section>
           {/if}
@@ -1270,6 +1260,7 @@
             {#key review}
               <ProjectCandidates
                 {review}
+                secondary={preview !== null}
                 {busyReason}
                 staleReason={reviewReason}
                 missing={isLocationMissing}
@@ -1297,7 +1288,7 @@
             </div>
             {#if current.manifest.repositories.length > 0 && (favoriteCount > 0 || brokenCount > 0)}
               <div class="pm-filters" role="group" aria-label="筛选项目成员">
-                <button type="button" class="pm-filter-pill" aria-pressed={memberFilter === "all"} onclick={() => (memberFilter = "all")}>全部 {current.manifest.repositories.length}</button>
+                <button type="button" class="pm-filter-pill" aria-pressed={memberFilter === "all"} onclick={() => (memberFilter = "all")}>全部</button>
                 {#if favoriteCount > 0}
                   <button type="button" class="pm-filter-pill" aria-pressed={memberFilter === "favorites"} onclick={() => (memberFilter = memberFilter === "favorites" ? "all" : "favorites")}>收藏 {favoriteCount}</button>
                 {/if}
@@ -1470,24 +1461,23 @@
   .pmx-side { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--border); background: var(--surface-2); }
   .pmx-side-search { margin: 10px 10px 6px; }
   .pmx-create { display: flex; flex-direction: column; align-items: center; gap: 10px; width: min(420px, 100%); margin: auto; padding: 28px 24px; text-align: center; }
-  .pmx-create { border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface-2); }
   .pmx-create h3 { margin: 0; font-size: var(--text-md, 15px); font-weight: var(--weight-semibold); }
   .pmx-create p { margin: 0 0 4px; color: var(--fg-muted); font-size: var(--text-sm); }
   .pmx-create .input { width: 100%; height: 36px; }
-  .pmx-create-icon { display: grid; place-items: center; width: 44px; height: 44px; border-radius: var(--radius-lg); background: var(--accent-soft); color: var(--accent); }
   .pmx-create-actions { display: flex; justify-content: center; gap: 8px; margin-top: 4px; }
   .pmx-projects { flex: 1; min-height: 0; overflow: auto; padding: 2px 6px 6px; display: grid; align-content: start; gap: 1px; }
   .pmx-project { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; padding: 6px 8px; border: 0; border-radius: var(--radius); background: transparent; color: var(--fg); text-align: left; cursor: pointer; }
   .pmx-project:hover { background: var(--hover); }
-  .pmx-project.active { background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
+  /* 右侧不再重复项目名称，滚动长列表时当前项目始终留在可视范围内。 */
+  .pmx-project.active { position: sticky; top: 0; bottom: 0; z-index: 1; background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--surface-2); box-shadow: inset 2px 0 0 var(--accent); }
   .pmx-project-text { display: grid; flex: 1; min-width: 0; }
   .pmx-project-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--weight-medium); font-size: var(--text-sm); }
   .pmx-project-meta { color: var(--fg-subtle); font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .pmx-scope { flex: none; height: 18px; padding: 0 6px; display: inline-flex; align-items: center; border-radius: var(--radius-pill); background: var(--accent); color: var(--accent-fg); font-size: var(--text-xs); font-weight: var(--weight-semibold); }
+  .pmx-scope { flex: none; color: var(--accent-text); font-size: var(--text-xs); font-weight: var(--weight-medium); }
   .pmx-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; }
   .pmx-dot.danger { background: var(--danger); }
   .pmx-side-empty { margin: 12px; color: var(--fg-subtle); font-size: var(--text-sm); text-align: center; }
-  .pmx-side-foot { display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 6px; border-top: 1px solid var(--border); }
+  .pmx-side-foot { display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 6px; }
   .pmx-main { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; overflow: auto; padding: 14px 16px; }
   .pmx-main > :not(.pm-project) { flex-shrink: 0; }
   .pm-inline.pm-members-bar { flex-wrap: wrap; gap: var(--space-6); }
@@ -1495,7 +1485,6 @@
   .pm-members-bar .spacer { display: none; }
   .pmx-side-foot :global(.btn) { padding-inline: var(--space-6); }
   .pmx-main { overscroll-behavior: contain; }
-  .project-members:focus-within { border-color: var(--control-border); }
   .project-member:focus-within { background: var(--accent-softer); }
   .pm-inline { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
   .pm-inline > .input { flex: 1; min-width: 180px; }
@@ -1506,25 +1495,17 @@
   .pm-msg.danger { background: var(--danger-soft); color: var(--danger-text); }
   .pm-msg > :global(.icon) { flex: none; }
   .pm-project { display: flex; flex-direction: column; gap: 10px; min-width: 0; flex: 1 1 auto; min-height: 0; }
-  .pm-head { display: flex; align-items: flex-start; gap: 10px; min-width: 0; flex-wrap: wrap; }
+  .pm-head { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }
   .pm-avatar, .pm-badge { display: inline-grid; place-items: center; flex: none; border-radius: var(--radius); font-weight: var(--weight-semibold); color: hsl(var(--hue, 238) var(--repo-badge-fg-sat) var(--repo-badge-fg-light)); background: hsl(var(--hue, 238) var(--repo-badge-bg-sat) var(--repo-badge-bg-light)); box-shadow: inset 0 0 0 1px hsl(var(--hue, 238) var(--repo-badge-ring-sat) var(--repo-badge-ring-light) / var(--repo-badge-ring-alpha)); }
-  .pm-avatar { width: 38px; height: 38px; font-size: var(--text-lg); }
   .pm-avatar.sm { width: 26px; height: 26px; font-size: var(--text-sm); border-radius: var(--radius-sm); }
   .pm-badge { width: 28px; height: 28px; font-size: var(--text-sm); border-radius: var(--radius-sm); }
-  .pm-title-block { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; flex: 1 1 225px; min-width: 0; }
-  .pm-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
-  .pm-title h3 { margin: 0; font-size: var(--text-lg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pm-title-block { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; flex: 1 1 225px; min-width: 0; }
+  .pm-title-block h3 { margin: 0; font-size: var(--text-lg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pm-sub { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .pm-rename { flex: 1 1 280px; }
   .pm-head-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-8); margin-left: auto; }
-  .pm-head-group { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--space-6); }
-  .pm-head-secondary { gap: var(--space-4); padding-left: var(--space-8); border-left: 1px solid var(--border); }
-  .pm-scope-btn { color: var(--accent-text); border-color: color-mix(in srgb, var(--accent) 32%, var(--control-border)); background: var(--accent-softer); }
-  .pm-scope-btn:hover:not(:disabled) { border-color: color-mix(in srgb, var(--accent) 52%, var(--control-border)); background: var(--accent-soft); color: var(--accent-text); }
-  .pm-scope-on { display: inline-flex; align-items: center; gap: 4px; height: var(--control-h-28); padding: 0 10px; border-radius: var(--radius-pill); background: var(--accent-soft); color: var(--accent-text); font-size: var(--text-xs); font-weight: var(--weight-medium); }
   .pm-sub small { font-variant-numeric: tabular-nums; }
-  .pm-tag, .pm-current-badge { flex: none; height: 20px; padding: 0 7px; display: inline-flex; align-items: center; border-radius: var(--radius-pill); background: var(--surface-3); color: var(--fg-muted); font-size: var(--text-xs); font-weight: var(--weight-medium); }
-  .pm-tag.shared, .pm-current-badge { background: var(--accent-soft); color: var(--accent-text); }
+  .pm-current-badge { flex: none; color: var(--accent-text); font-size: var(--text-xs); font-weight: var(--weight-medium); }
   .pm-source { flex: 1; min-width: 0; }
   .spacer { flex: 1; }
   h3 { margin: 0; font-size: var(--text-md); }
@@ -1534,7 +1515,7 @@
   .project-path em { font-style: normal; font-family: var(--font); color: var(--fg-subtle); }
   .project-path em.missing-note { color: var(--danger-text); }
   .project-error { color: var(--danger-text); font-size: var(--text-sm); overflow-wrap: anywhere; }
-  .pm-panel { display: grid; gap: 10px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface-2); padding: 12px; }
+  .pm-panel { display: grid; gap: 10px; border-radius: var(--radius-lg); background: var(--surface-2); padding: 12px; }
   .pm-danger-panel { background: var(--danger-soft); }
   .pm-danger-copy { margin: 0; color: var(--danger-text); font-size: var(--text-sm); line-height: var(--leading-normal); }
   .pm-danger-copy code { font-family: var(--mono); font-size: var(--text-xs); color: var(--danger-text); }
@@ -1544,14 +1525,14 @@
   .pm-preview-row:last-child { border-bottom: 0; }
   .pm-confirm { display: flex; align-items: center; gap: 8px; color: var(--warning-text); font-size: var(--text-sm); }
   .pm-actions { display: flex; justify-content: flex-end; gap: 8px; }
-  .preview-members { max-height: 220px; overflow: auto; border-radius: var(--radius); background: var(--surface); border: 1px solid var(--border); padding: 4px 10px; }
+  .preview-members { max-height: 220px; overflow: auto; }
   .pm-filters { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
   .pm-filter-pill { display: inline-flex; align-items: center; height: 27px; padding: 0 7px; border-radius: var(--radius-sm); border: 1px solid transparent; background: var(--surface); color: var(--fg-muted); font-size: var(--text-xs); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; white-space: nowrap; }
   .pm-filter-pill:hover { background: var(--hover); color: var(--fg); }
   .pm-filter-pill[aria-pressed="true"] { border-color: transparent; background: var(--accent-soft); color: var(--accent-text); }
   .pm-filter-pill.warn[aria-pressed="true"] { border-color: transparent; background: var(--warning-soft); color: var(--warning-text); }
   /* 滚动条常驻占位：悬停引起的任何细微高度变化都不会让滚动条出现/消失、整列来回换行抖动。 */
-  .project-members { flex: 1 1 auto; min-height: 160px; overflow: auto; overflow-anchor: none; scrollbar-gutter: stable; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
+  .project-members { flex: 1 1 auto; min-height: 160px; overflow: auto; overflow-anchor: none; scrollbar-gutter: stable; }
   /* 不用 content-visibility：多位置的行比占位高，WebKit 在悬停重绘时会在占位高度与实际高度之间来回切换，
      鼠标下的整列跟着上下跳。几百行的普通排版开销可以接受。 */
   .project-member { position: relative; display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 56px; padding: 8px 10px; border-bottom: 1px solid var(--border); }
@@ -1562,7 +1543,7 @@
   .member-title { display: flex; align-items: center; gap: 8px; min-width: 0; height: 20px; line-height: 20px; }
   .member-title strong { flex: 0 1 auto; min-width: 3em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   /* 分支按内容定宽、不随行宽伸缩：长仓库名先截断，分支最多占四成宽度，不再留一截空白尾巴。 */
-  .pm-branch { display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto; max-width: 40%; height: 18px; padding: 0 7px 0 6px; border-radius: var(--radius-pill); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border); color: var(--fg-muted); font: var(--text-xs)/18px var(--mono); }
+  .pm-branch { display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto; max-width: 40%; height: 18px; color: var(--fg-muted); font: var(--text-xs)/18px var(--mono); }
   .pm-branch > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   .pm-branch > :global(.icon) { flex: none; }
   /* 动作区始终占位，悬停时不改变行宽、不触发换行。
@@ -1585,9 +1566,7 @@
   @container modal-body (max-width: 960px) {
     .pmx-main { padding: var(--space-12); }
     .pm-head { gap: var(--space-6) var(--space-10); }
-    .pm-head-actions { flex-basis: 100%; }
-    .pm-title h3 { font-size: var(--text-md); }
-    .pm-avatar:not(.sm) { width: 34px; height: 34px; }
+    .pm-title-block h3 { font-size: var(--text-md); }
     .pm-sub { gap: var(--space-6); }
     .pmx-side-search { margin-inline: var(--space-8); }
     .pm-add-group { margin-left: auto; }

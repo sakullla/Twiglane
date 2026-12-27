@@ -988,6 +988,7 @@
       {#each layout.groups as group (group.id)}
         {@const active = group.id === layout.activeGroup}
         {@const title = titles.get(group.id) ?? "终端"}
+        {@const state = groupState(group.id)}
         <div
           class="terminal-tab"
           class:active
@@ -996,7 +997,7 @@
           aria-selected={active}
           data-terminal-tab={group.id}
           data-active={active}
-          data-state={groupState(group.id)}
+          data-state={state}
           title={`${title}（双击重命名，中键关闭）`}
           onclick={() => {
             selectTab(group.id);
@@ -1015,7 +1016,6 @@
           }}
           onkeydown={(event) => onTabKey(event, group.id)}
         >
-          <span class="terminal-tab-dot" aria-hidden="true"></span>
           {#if renaming === group.id}
             <input
               class="terminal-tab-input"
@@ -1041,6 +1041,10 @@
           {/if}
           {#if group.panes.length > 1}
             <span class="terminal-tab-count" aria-label={`并排 ${group.panes.length} 个终端`}><Icon name="split" size={11} />{group.panes.length}</span>
+          {/if}
+          <!-- 当前标签页的状态在右侧写全；其他标签页的失败与退出只能在这里看到。 -->
+          {#if !active && (state === "failed" || state === "exited")}
+            <span class="terminal-tab-state">{state === "failed" ? "失败" : "已退出"}</span>
           {/if}
           <button
             type="button"
@@ -1083,7 +1087,7 @@
       </button>
     </div>
     <span class="terminal-spacer"></span>
-    <span class="terminal-status" data-terminal-state={stateName} role="status" aria-live="polite">{statusText}</span>
+    <span class="terminal-status" class:sr-only={stateName === "running"} data-terminal-state={stateName} role="status" aria-live="polite">{statusText}</span>
     <button
       type="button" class="icon-btn sm"
       data-terminal-find-toggle

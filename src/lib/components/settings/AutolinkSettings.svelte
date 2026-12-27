@@ -261,7 +261,7 @@
         <div class="autolink-rule-list">
           {#each draftRules as rule, index (rule.id)}
             {@const check = validations[index]}
-            <div class="autolink-rule-item" class:invalid={!check.valid} data-autolink-rule={rule.id}>
+            <div class="autolink-rule-item" data-autolink-rule={rule.id}>
               <div class="autolink-rule-head">
                 <label class="autolink-rule-toggle">
                   <input
@@ -276,9 +276,7 @@
                   <span>规则 {index + 1}</span>
                 </label>
                 {#if check.mode}
-                  <span class="chip autolink-mode-chip">
-                    {check.mode === "prefix" ? "前缀" : "正则"}
-                  </span>
+                  <span class="autolink-count">{check.mode === "prefix" ? "前缀" : "正则"}</span>
                 {/if}
                 <span class="spacer"></span>
                 <button
@@ -434,7 +432,7 @@
   .autolink-settings {
     display: flex;
     flex-direction: column;
-    gap: var(--space-10);
+    gap: var(--space-20);
   }
 
   .autolink-presets,
@@ -442,10 +440,6 @@
     display: flex;
     flex-direction: column;
     gap: var(--space-10);
-    padding: var(--space-12);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    background: var(--surface-2);
   }
 
   .autolink-block-head {
@@ -483,10 +477,6 @@
     align-items: center;
     justify-content: space-between;
     gap: var(--space-10);
-    padding: var(--space-8) var(--space-10);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--surface);
   }
 
   .autolink-preset-info {
@@ -511,9 +501,6 @@
   }
 
   .autolink-empty-rules {
-    padding: var(--space-10);
-    border: 1px dashed var(--border);
-    border-radius: var(--radius-sm);
     color: var(--fg-subtle);
     font-size: var(--text-xs);
   }
@@ -526,21 +513,17 @@
   .autolink-rule-list {
     display: flex;
     flex-direction: column;
-    gap: var(--space-8);
   }
 
   .autolink-rule-item {
     display: flex;
     flex-direction: column;
     gap: var(--space-8);
-    padding: var(--space-10);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--surface);
+    padding: var(--space-10) 0;
   }
 
-  .autolink-rule-item.invalid {
-    border-color: var(--danger);
+  .autolink-rule-item + .autolink-rule-item {
+    border-top: 1px solid var(--border);
   }
 
   .autolink-rule-head {
@@ -557,10 +540,6 @@
     font-weight: var(--weight-medium);
     color: var(--fg);
     cursor: pointer;
-  }
-
-  .autolink-mode-chip {
-    font-size: var(--text-xs);
   }
 
   .autolink-rule-fields {
@@ -606,9 +585,8 @@
 
   .autolink-preview-output {
     padding: var(--space-8) var(--space-10);
-    border: 1px solid var(--border);
     border-radius: var(--radius-sm);
-    background: var(--surface);
+    background: var(--surface-2);
     font-size: var(--text-sm);
     line-height: var(--leading-normal);
     word-break: break-word;
@@ -657,8 +635,6 @@
     align-items: center;
     flex-wrap: wrap;
     gap: var(--space-8);
-    padding-top: var(--space-6);
-    border-top: 1px solid var(--border);
   }
 
   .autolink-storage-note {

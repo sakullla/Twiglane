@@ -99,6 +99,12 @@ function renderTags(onOpenHistory = vi.fn()) {
   return props;
 }
 
+/** 打开标签详情工具栏的「更多」，返回菜单。 */
+async function openDetailMore(name?: string): Promise<HTMLElement> {
+  await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-tag-detail] [data-tag-detail-more]")!);
+  return screen.getByRole("menu", name ? { name: `标签 ${name} 的操作` } : undefined);
+}
+
 describe("标签管理", () => {
   beforeEach(() => {
     tagState.mockReset();
@@ -1246,19 +1252,19 @@ describe("标签视图（pane 布局）", () => {
       await waitFor(() => expect(detail().querySelector("[data-tag-range-empty]")?.textContent).toContain("与上一个标签指向同一提交"));
     });
 
-    it("「对比…」可与当前分支或上一个标签对比", async () => {
+    it("详情「更多」可与当前分支或上一个标签对比，工具栏不再单独占位", async () => {
       const onCompare = vi.fn();
       mountPane({ onCompare });
       await listReady();
-      await fireEvent.click(within(detail()).getByRole("button", { name: /对比…/ }));
-      const menu = screen.getByRole("menu", { name: "对比标签 v2.0.0" });
+      const actions = within(detail()).getByRole("toolbar", { name: "标签 v2.0.0 的主要操作" });
+      expect(within(actions).queryByRole("button", { name: /对比|检出|验证签名/ })).toBeNull();
+      const menu = await openDetailMore("v2.0.0");
       await fireEvent.click(within(menu).getByRole("menuitem", { name: "与上一个标签 v1.0.0 对比…" }));
       expect(onCompare).toHaveBeenCalledWith(
         { kind: "tag", name: "v2.0.0", oid: "b".repeat(40) },
         { kind: "tag", name: "v1.0.0", oid: "a".repeat(40) },
       );
-      await fireEvent.click(within(detail()).getByRole("button", { name: /对比…/ }));
-      await fireEvent.click(within(screen.getByRole("menu", { name: "对比标签 v2.0.0" })).getByRole("menuitem", { name: "与当前分支对比…" }));
+      await fireEvent.click(within(await openDetailMore("v2.0.0")).getByRole("menuitem", { name: "与当前分支对比…" }));
       expect(onCompare).toHaveBeenLastCalledWith({ kind: "tag", name: "v2.0.0", oid: "b".repeat(40) });
     });
 
@@ -2336,8 +2342,7 @@ describe("标签补强（R1–R7）", () => {
       await waitFor(() => expect(checkoutCommit).toHaveBeenCalledWith("/repo", "b".repeat(40), 3, 7));
       await waitFor(() => expect(props.onNotice).toHaveBeenCalledWith(expect.stringContaining("已检出标签 v2.0.0")));
 
-      await fireEvent.click(within(detail()).getByRole("button", { name: /检出 \/ 新建/ }));
-      await fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "检出此标签…" }));
+      await fireEvent.click(within(await openDetailMore()).getByRole("menuitem", { name: "检出此标签…" }));
       dialog = await screen.findByRole("dialog", { name: "检出标签" });
       await fireEvent.click(within(dialog).getByRole("button", { name: "改为新建分支…" }));
       const branch = await screen.findByRole("dialog", { name: "基于标签新建分支" });
@@ -2352,8 +2357,7 @@ describe("标签补强（R1–R7）", () => {
       const onCreateBranchFrom = vi.fn();
       mountPane({ onCreateBranchFrom });
       await listReady();
-      await fireEvent.click(within(detail()).getByRole("button", { name: /检出 \/ 新建/ }));
-      const menu = screen.getByRole("menu", { name: "基于标签 v3.0.0" });
+      const menu = await openDetailMore("v3.0.0");
       await fireEvent.click(within(menu).getByRole("menuitem", { name: "基于此标签新建工作区…" }));
       expect(onCreateBranchFrom).toHaveBeenCalledWith({ oid: "c".repeat(40), label: "标签 v3.0.0", tag: "v3.0.0", worktree: true });
       expect(createBranchFrom).not.toHaveBeenCalled();
@@ -2363,8 +2367,7 @@ describe("标签补强（R1–R7）", () => {
       const onCreateBranchFrom = vi.fn();
       mountPane({ onCreateBranchFrom });
       await listReady();
-      await fireEvent.click(within(detail()).getByRole("button", { name: /检出 \/ 新建/ }));
-      await fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "检出此标签…" }));
+      await fireEvent.click(within(await openDetailMore()).getByRole("menuitem", { name: "检出此标签…" }));
       const checkout = await screen.findByRole("dialog", { name: "检出标签" });
       await fireEvent.click(within(checkout).getByRole("button", { name: "改为新建分支…" }));
       expect(onCreateBranchFrom).toHaveBeenCalledWith({ oid: "c".repeat(40), label: "标签 v3.0.0", tag: "v3.0.0", worktree: false });
@@ -2465,7 +2468,7 @@ describe("标签补强（R1–R7）", () => {
       expect(line.querySelector("[data-tag-verify-reason]")?.textContent).toBe("远端主机没有签名者的公钥，无法验证");
       expect(line.querySelector("[data-tag-verify-env]")?.textContent).toContain("按远端主机上的 gpg / ssh-keygen 与密钥环境验证");
       // 手动重新验证的通知同样注明。
-      await fireEvent.click(detail().querySelector<HTMLButtonElement>("[data-tag-verify-button]")!);
+      await fireEvent.click(within(await openDetailMore("v3.0.0")).getByRole("menuitem", { name: "验证签名" }));
       await waitFor(() => expect(props.onNotice).toHaveBeenCalledWith(expect.stringContaining("远端主机")));
     });
   });

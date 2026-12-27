@@ -1889,7 +1889,13 @@ async function retryRemotePush(path: string, generation: number): Promise<{ snap
  * duplicate 只表示这次会话自己已经送过同一阶段，本次没有发送任何内容。
  */
 export type RemoteReturnOutcome =
-  | { state: "sent"; outcome: RemoteReviewOutcome; message: string }
+  | {
+      state: "sent";
+      outcome: RemoteReviewOutcome;
+      message: string;
+      /** 实际阶段没能如实送回（新提交或合入未登记）：完成栏不含这条说明，message 必须另行提示。 */
+      caveat?: true;
+    }
   | { state: "duplicate"; message: string };
 
 /**
@@ -1952,7 +1958,8 @@ export async function remoteReturnReview(key: string): Promise<RemoteReturnOutco
   checkRemoteResponse(session);
   const outcome = confirmed ?? declared;
   session.returnedOutcome = outcome;
-  return { state: "sent", outcome, message: remoteReturnMessage({ ...session, outcome }) };
+  const caveat = outcome !== "merged" && session.unrecordedHeadOp !== null;
+  return { state: "sent", outcome, message: remoteReturnMessage({ ...session, outcome }), ...(caveat && { caveat }) };
 }
 
 

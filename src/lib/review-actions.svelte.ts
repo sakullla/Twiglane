@@ -62,7 +62,7 @@ import type { FileChange, OpenedRepository } from "./types";
  * 这次失败或未知结果的具体原因是否已经写在眼前的完成栏上。按实际画面判断：审查视图没打开、来源已切换、
  * 范围已前进、被弹窗或追溯窗口盖住、或常驻的是另一条状态时都返回 false，由调用方弹出提示。
  */
-async function shownOnBar(id: "handoff" | "return", tone: "error" | "warn", text: string): Promise<boolean> {
+export async function shownOnBar(id: "handoff" | "return", tone: "error" | "warn", text: string): Promise<boolean> {
   if (typeof document === "undefined") return false;
   await tick();
   const item = document.querySelector<HTMLElement>(

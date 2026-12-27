@@ -53,6 +53,7 @@
   import {
     createReviewActions,
     reviewSourceEntries,
+    shownOnBar,
     worktreeFallbackToken,
     type CommentDraftPurpose,
     type ReviewCloseImpact,
@@ -67,7 +68,7 @@
     startLocalCompareReview,
     startLocalWorktreeReview,
   } from "./lib/local-review.svelte";
-  import { reviewCompletion, type ReviewCompletionModel, type ReviewWorktreeState } from "./lib/review-completion";
+  import { failureReason, reviewCompletion, type ReviewCompletionModel, type ReviewWorktreeState } from "./lib/review-completion";
   import { BUSY_REASON, displayPath, relativeTime } from "./lib/ui";
   import type { ReviewQueueControl, ReviewWorkbenchBlock } from "./lib/components/review/ReviewWorkbench.svelte";
   import { recordRevocations } from "./lib/review-workbench.svelte";
@@ -7562,22 +7563,37 @@
     const epoch = repositoryEpoch;
     const reviewId = remoteReviewId;
     if (!key || remoteReturning) return;
+    let sent: { message: string; count: number; extra: boolean } | null = null;
+    let failed: { error: unknown; message: string } | null = null;
     remoteReturning = true;
     try {
       const returned = await api.remoteReturnReview(key);
-      if (reviewId) {
-        const count = (remoteReturnState?.reviewId === reviewId ? remoteReturnState.count : 0) + 1;
-        remoteReturnState = { reviewId, state: "returned", message: returned.message, count };
-      }
-      if (epoch === repositoryEpoch && remoteKey === key) phaseNote = returned.message;
+      const count = (remoteReturnState?.reviewId === reviewId ? remoteReturnState.count : 0) + 1;
+      if (reviewId) remoteReturnState = { reviewId, state: "returned", message: returned.message, count };
+      // 重复送回、未登记的提交或合入只有这条消息说明，完成栏里没有，必须提示。
+      const extra = returned.state === "duplicate" || returned.caveat === true;
+      sent = { message: returned.message, count, extra };
     } catch (error) {
       if (reviewId) {
         const count = remoteReturnState?.reviewId === reviewId ? remoteReturnState.count : 0;
         remoteReturnState = { reviewId, state: "failed", message: normalizeError(error).message, count };
       }
-      if (epoch === repositoryEpoch && remoteKey === key) showError(error);
+      failed = { error, message: normalizeError(error).message };
     } finally {
       remoteReturning = false;
+    }
+    const current = () => epoch === repositoryEpoch && remoteKey === key;
+    if (!current()) return;
+    // 与本地返回同一规则：完成栏已写明结果就不再弹出；不在眼前时，工作区未知用警告、失败用错误提示。
+    if (sent) {
+      const shown = await shownOnBar("return", "warn", `第 ${sent.count} 次`);
+      if (!current()) return;
+      if (!shown) notice(`${sent.message}没有读到远端工作区状态，请在 Cliora 复核工作区。`, "warn");
+      else if (sent.extra) notice(sent.message, "warn");
+    }
+    if (failed) {
+      const shown = await shownOnBar("return", "error", failureReason(failed.message));
+      if (!shown && current()) showError(failed.error);
     }
   }
 

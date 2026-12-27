@@ -1999,7 +1999,7 @@
     }
   }
 
-  /** R1 检出 / 新建分支 / 新建工作区：菜单、详情工具栏与历史胶囊共用这一组条目。 */
+  /** R1 检出 / 新建分支 / 新建工作区：右键菜单与详情「更多」共用这一组条目。 */
   function refEntries(tag: TagRecord): ContextMenuEntry[] {
     const busyReason = blocked ? BUSY_REASON : undefined;
     const noTarget = tag.targetOid ? undefined : "缺少该标签的目标提交号";
@@ -2011,12 +2011,6 @@
       entries.push({ id: "worktree-from", label: "基于此标签新建工作区…", icon: "folder-plus", disabledReason: busyReason ?? noTarget, run: () => createBranchFromTag(tag, true) });
     }
     return entries;
-  }
-
-  function openRefMenu(tag: TagRecord, anchor: HTMLElement) {
-    const rect = anchor.getBoundingClientRect();
-    menuReturnFocus = anchor;
-    menu = { x: rect.left, y: rect.bottom + 4, entries: refEntries(tag), label: `基于标签 ${tag.name}` };
   }
 
   /** 行菜单入口：多选且右键已选行时给批量菜单，仅远程标签给精简菜单。 */
@@ -2831,7 +2825,6 @@
               {blocked}
               {writing}
               readBlocked={readBlocked || !active}
-              compareReason={compareReason(tag)}
               {copied}
               {nextId}
               remoteSelect={remoteNames.length > 1 ? remoteSelect : undefined}
@@ -2841,8 +2834,6 @@
               {autolinkRules}
               verification={verificationOf(tag)}
               verifying={verifying.has(verifyKey)}
-              onVerify={typeof api.tagVerify === "function" ? () => void verifyTag(tag) : undefined}
-              onRefMenu={(anchor) => openRefMenu(tag, anchor)}
               onPush={() => void push(tag)}
               onCopyName={() => copyTagName(tag.name)}
               onCopyOid={() => void copyOid(tag.targetOid)}

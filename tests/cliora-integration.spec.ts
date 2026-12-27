@@ -1330,6 +1330,79 @@ describe("Cliora 远端审查入口", () => {
     cleanup();
   });
 
+  async function openRemoteReview() {
+    const key = "ssh://remote-a/srv/worktree";
+    deepLink.getCurrent.mockResolvedValue([url]);
+    vi.spyOn(reviews, "begin").mockResolvedValueOnce(source).mockResolvedValue(null);
+    vi.spyOn(reviews, "end").mockResolvedValue();
+    mocks.api.remoteTargets.mockResolvedValue([target]);
+    mocks.api.openRemoteRepository.mockResolvedValueOnce({
+      kind: "opened",
+      repository: {
+        summary: { name: "worktree", path: key, host: "服务器 A", remotePath: "/srv/worktree" },
+        generation: 21,
+        snapshot: { generation: 21, branch: { name: "main", detached: false, unborn: false, headOid: BASELINE, upstream: null, ahead: null, behind: null, liveRemoteChecked: false, remoteCheckedAtMs: null, remoteCheckStale: false }, files: [] },
+        draft: "",
+        watchDegraded: false,
+      },
+      key, host: "服务器 A", path: "/srv/worktree", pending: null, reviewId: REVIEW_A,
+    });
+    mocks.api.remoteRepositoryState.mockReturnValue({ key, host: "服务器 A", path: "/srv/worktree", pending: false, reviewId: REVIEW_A, connected: true });
+    mocks.api.taskReview.mockResolvedValue({ ...taskFor(BASELINE), worktree: key });
+    mocks.api.loadTaskDiff.mockImplementation(async (_worktree, _base, _head, path) => diffFor(path));
+    await mountShell();
+    await waitFor(() => expect(activeViewId()).toBe("review"));
+    await waitFor(() => expect(completionAction("return")).toBeTruthy());
+  }
+  const returnStatus = () =>
+    document.querySelector<HTMLElement>('.workbench-view[data-active="true"] .review-completion-status [data-status="return"]');
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+  it("远程返回的结果已写在完成栏时不再弹出；完成栏没有的说明仍提示", async () => {
+    await openRemoteReview();
+    mocks.api.remoteReturnReview.mockResolvedValueOnce({ state: "sent", outcome: "reviewed", message: "已返回结果。" });
+    await fireEvent.click(completionAction("return")!);
+    await waitFor(() => expect(returnStatus()?.dataset.tone).toBe("warn"));
+    expect(returnStatus()?.textContent).toContain("没有读到远端工作区状态");
+    await settle();
+    expect(document.querySelector(".toast")).toBeNull();
+
+    mocks.api.remoteReturnReview.mockRejectedValueOnce({ code: "remote_timeout", message: "等待 SSH 响应超时。" });
+    await fireEvent.click(completionAction("return")!);
+    await waitFor(() => expect(returnStatus()?.dataset.tone).toBe("error"));
+    expect(returnStatus()?.textContent).toContain("等待 SSH 响应超时");
+    await settle();
+    expect(document.querySelector(".toast")).toBeNull();
+
+    mocks.api.remoteReturnReview.mockResolvedValueOnce({ state: "duplicate", message: "本次没有重复发送。" });
+    await fireEvent.click(completionAction("return")!);
+    await waitFor(() => expect(document.querySelector(".toast.warn")?.textContent).toContain("本次没有重复发送"));
+    cleanup();
+  });
+
+  it("远程返回时已离开审查视图：成功但工作区未知用警告提示，失败用错误提示", async () => {
+    await openRemoteReview();
+    const leave = async () => {
+      await fireEvent.click(document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] [data-view="changes"]')!);
+      await waitFor(() => expect(activeViewId()).toBe("changes"));
+    };
+    let finish: (value: unknown) => void = () => {};
+    mocks.api.remoteReturnReview.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    await fireEvent.click(completionAction("return")!);
+    await leave();
+    finish({ state: "sent", outcome: "reviewed", message: "已返回结果。" });
+    await waitFor(() => expect(document.querySelector(".toast.warn")?.textContent).toContain("没有读到远端工作区状态"));
+
+    await openReviewView();
+    let fail: (error: unknown) => void = () => {};
+    mocks.api.remoteReturnReview.mockReturnValueOnce(new Promise((_resolve, reject) => (fail = reject)));
+    await fireEvent.click(await waitFor(() => completionAction("return") ?? Promise.reject(new Error("没有返回动作"))));
+    await leave();
+    fail({ code: "remote_timeout", message: "等待 SSH 响应超时。" });
+    await waitFor(() => expect(document.querySelector(".toast.error")?.textContent).toContain("等待 SSH 响应超时"));
+    cleanup();
+  });
+
   it("活动窗口收到远端来源，原主机已变更时回送拒绝，不会选择其它同路径主机", async () => {
     vi.spyOn(reviews, "begin").mockResolvedValue(source);
     const end = vi.spyOn(reviews, "end").mockResolvedValue();

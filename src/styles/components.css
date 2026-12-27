@@ -74,16 +74,14 @@
 /* 开启/按下态（aria-pressed）：与列表选中、分段选中共用同一套强调色语言——浅底 +
    强调文字 + 强调边界。 */
 .btn-ghost[aria-pressed="true"]:not(:disabled):not([aria-disabled="true"]),
-.btn-secondary[aria-pressed="true"]:not(:disabled):not([aria-disabled="true"]),
-.diff-toolbar .diff-ws-btn[aria-pressed="true"]:not(:disabled):not([aria-disabled="true"]) {
+.btn-secondary[aria-pressed="true"]:not(:disabled):not([aria-disabled="true"]) {
   background: var(--accent-soft);
   background-image: none;
   border-color: var(--accent);
   color: var(--accent-text);
 }
 .btn-ghost[aria-pressed="true"]:hover:not(:disabled):not([aria-disabled="true"]),
-.btn-secondary[aria-pressed="true"]:hover:not(:disabled):not([aria-disabled="true"]),
-.diff-toolbar .diff-ws-btn[aria-pressed="true"]:hover:not(:disabled):not([aria-disabled="true"]) {
+.btn-secondary[aria-pressed="true"]:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--accent-soft);
   background-image: none;
   border-color: var(--accent-hover);
@@ -788,7 +786,6 @@
 }
 .diff-toolbar .file-nav-pos { padding-inline: var(--space-4); }
 .diff-toolbar .hunk-nav.single { display: none; }
-.diff-toolbar .diff-layout-toggle[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); }
 .diff-toolbar .file-nav > .icon-btn { width: var(--control-h-24); height: var(--control-h-26); }
 .diff-toolbar .hunk-nav { margin-left: auto; }
 @container diff (max-width: 640px) {
@@ -950,9 +947,6 @@
   transition: background var(--duration-fast) var(--ease);
 }
 .diff-rule-pill:hover { background: color-mix(in srgb, var(--accent) 18%, transparent); }
-/* 工具条上的两个显示开关：「已隐藏 N 处」说明过滤正在生效；按下态与 .btn-ghost 的
-   accent 选中语义共用同一组选择器（见按钮区），不在这里另写一套底色。 */
-.diff-toolbar .diff-ws-btn { height: var(--control-h-22); padding: 0 var(--space-8); font-size: var(--text-xs); gap: 5px; }
 .diff-ws-note { flex: none; font-size: var(--text-xs); color: var(--fg-muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 /* 显示偏好收进溢出时，「已隐藏 N 处」仍留在工具条上，点一下就把它们放回来。 */
 .diff-ws-note-btn { height: var(--control-h-22); padding: 0 var(--space-6); border-radius: var(--radius-sm); color: var(--warning-text); }
@@ -1342,7 +1336,6 @@ textarea.full-value.editable:focus { border-color: var(--accent); box-shadow: va
 .list-row .lr-title { display: flex; align-items: center; gap: var(--space-6); font-weight: var(--weight-medium); min-width: 0; }
 .list-row .lr-title > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .list-row .lr-sub { font-size: var(--text-xs); color: var(--fg-subtle); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.list-row .lr-sub .lr-merged { color: var(--success-text); }
 .list-row .lr-desc { font-size: var(--text-sm); color: var(--fg-muted); line-height: 1.55; overflow-wrap: anywhere; }
 .list-row .lr-actions { display: flex; gap: var(--space-4); align-items: center; }
 .list-row > .icon { color: var(--fg-subtle); }
@@ -1986,10 +1979,9 @@ label.list-row .checkbox { margin-top: var(--space-2); }
 }
 .tag-hero-badges { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-6); font-family: var(--font); letter-spacing: normal; }
 .tag-detail-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-6); }
-.tag-actions-sep { width: 1px; height: var(--control-h-16); margin: 0 var(--space-2); background: var(--border); flex: none; }
 
-/* 目标提交焦点卡：零冗余、一眼扫描标题、Hash、作者、时间与分支包含状态 */
-.tag-spotlight { display: flex; flex-direction: column; gap: var(--space-10); padding: var(--space-12) var(--space-16); border-radius: var(--radius-lg); background: var(--surface-2); flex: none; }
+/* 目标提交：标题、Hash、作者、时间与分支包含状态，靠间距分区，不加底块 */
+.tag-spotlight { display: flex; flex-direction: column; gap: var(--space-8); flex: none; }
 .tag-spotlight-main { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-12); min-width: 0; }
 .tag-spotlight-commit { display: flex; align-items: flex-start; gap: var(--space-8); min-width: 0; flex: 1; }
 .tag-spotlight-copy { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-6); min-width: 0; line-height: var(--leading-normal); }
@@ -2082,7 +2074,6 @@ label.list-row .checkbox { margin-top: var(--space-2); }
 
 @container tag-detail (max-width: 620px) {
   .tag-detail-body { padding: var(--space-12) var(--space-16); gap: var(--space-12); }
-  .tag-spotlight { gap: var(--space-8); padding: var(--space-10) var(--space-12); }
   .tag-spotlight-main { gap: var(--space-8); }
   .tag-commit-subject { font-size: var(--text-base); }
   .tag-spotlight-copy { flex-wrap: nowrap; }
@@ -2096,13 +2087,10 @@ label.list-row .checkbox { margin-top: var(--space-2); }
   .tag-detail-body { gap: var(--space-10); padding: var(--space-10) var(--space-12); }
   .tag-detail-head { gap: var(--space-6); }
   .tag-detail-title { font-size: var(--text-lg); gap: var(--space-6); }
-  .tag-action-label, .tag-actions-sep { display: none; }
   .tag-detail-actions { gap: var(--space-4); }
   .tag-detail-actions .btn { padding-inline: var(--space-6); gap: var(--space-4); }
-  .tag-detail-actions .btn[aria-haspopup="menu"] { gap: var(--space-2); }
   .tag-detail-actions .tag-push-label { max-width: 110px; }
-  .tag-spotlight { padding: var(--space-8) var(--space-10); gap: var(--space-6); }
-  .tag-spotlight-commit { padding-top: var(--space-2); }
+  .tag-spotlight { gap: var(--space-6); }
   .tag-meta-remote { margin-left: 0; }
   .tag-changes-head { gap: var(--space-6); padding-inline: var(--space-8); }
   .tag-commits-toolbar { padding-inline: var(--space-6); }
@@ -2703,7 +2691,6 @@ button.merge-message-preview:hover:not(:disabled) > .icon { color: var(--accent-
 .cr-head-title { display: inline-flex; align-items: baseline; gap: var(--space-4); padding: var(--space-4) var(--space-6); border-radius: var(--radius-sm); }
 .cr-head-title:hover { background: var(--hover); }
 .cr-head-title strong { font-weight: var(--weight-semibold); }
-.cr-of { color: var(--fg-subtle); font-size: var(--text-xs); }
 .cr-dot { align-self: center; width: 8px; height: 8px; margin-right: var(--space-2); border-radius: 50%; background: var(--warning); flex: none; }
 .cr-dot.ok { background: var(--success); }
 .chip.current[data-hunk-state="resolved"] { background: var(--success-soft); color: var(--success-text); }
@@ -2802,8 +2789,6 @@ button.merge-message-preview:hover:not(:disabled) > .icon { color: var(--accent-
 .cr-keys kbd { min-width: 18px; text-align: center; }
 .cr-whole, .cr-diff { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .cr-foot { display: flex; align-items: center; gap: var(--space-12); min-height: var(--control-h-44); padding: var(--space-6) var(--space-12); flex: none; min-width: 0; }
-.cr-progress { width: 56px; height: 4px; border-radius: var(--radius-pill); background: var(--surface-3); overflow: hidden; flex: none; }
-.cr-progress > span { display: block; height: 100%; border-radius: inherit; background: var(--success); transition: width var(--duration-base) var(--ease); }
 .cr-foot-note { flex: 0 1 auto; min-width: 0; color: var(--fg-muted); font-size: var(--text-sm); }
 .cr-foot-note.warn { color: var(--warning-text); }
 .cr-foot .btn { flex: none; }
@@ -2839,7 +2824,6 @@ button.merge-message-preview:hover:not(:disabled) > .icon { color: var(--accent-
   .cr-toolbar .segmented button[aria-pressed="false"] { width: 26px; }
   .cr-toolbar .cr-simple { padding-inline: var(--space-6); }
   .cr-toolbar .cr-file { min-width: 76px; }
-  .cr-head .cr-of { display: none; }
 }
 @container conflict (max-width: 615px) {
   .cr-toolbar .cr-file { min-width: 0; }
@@ -3185,7 +3169,6 @@ button.merge-message-preview:hover:not(:disabled) > .icon { color: var(--accent-
 .crumb-name { flex: 0 0 auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); font-size: var(--text-base); font-weight: var(--weight-semibold); }
 .file-actions { display: flex; align-items: center; gap: var(--space-2); flex: none; }
 .file-actions-sep { width: 1px; height: 14px; margin: 0 var(--space-4); background: var(--border); flex: none; }
-.file-actions .file-diff-btn { margin-right: var(--space-2); color: var(--accent-text); }
 .file-actions .file-blame-toggle[aria-pressed="true"],
 .file-actions .icon-btn[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); }
 .file-actions .segmented { margin-right: var(--space-4); }
@@ -3193,8 +3176,6 @@ button.merge-message-preview:hover:not(:disabled) > .icon { color: var(--accent-
 @container file-head (max-width: 560px) {
   .crumb { display: none; }
   .crumb-sep { display: none; }
-  /* 窄窗格把空间让给文件名：「查看改动」只留图标，aria-label 与 title 仍给出完整说明。 */
-  .file-actions .file-diff-btn > span { display: none; }
 }
 /* 文件内搜索与跳行：一条输入、计数、上一处/下一处与关闭，和编辑器的查找条同一习惯。 */
 .file-findbar { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-6) var(--space-8) var(--space-6) var(--space-12); border-bottom: 1px solid var(--border); background: var(--surface-2); flex: none; }

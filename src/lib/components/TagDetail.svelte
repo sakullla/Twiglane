@@ -18,7 +18,6 @@
   import { BUSY_REASON, relativeTime, splitPath, statusMark } from "../ui";
   import { tooltip } from "../actions/tooltip";
   import AutolinkText from "./AutolinkText.svelte";
-  import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
   import LineCounts from "./LineCounts.svelte";
   import Popover from "./Popover.svelte";
@@ -49,8 +48,6 @@
     writing: boolean;
     /** 读取被写锁挡住时不发起区间读取，解锁后再读。 */
     readBlocked: boolean;
-    /** 与当前分支对比不可用的原因。 */
-    compareReason?: string;
     copied: string | null;
     nextId: () => number;
     /** 多远程时的远程选择器；单远程时不传。 */
@@ -61,14 +58,11 @@
     onCopyName: () => Promise<boolean> | void;
     onCopyOid: () => void;
     onCopyChangelog?: (markdown: string, label: string) => Promise<boolean> | void;
-    /** 「⋯」：与右键菜单同一份条目（含危险操作）。 */
+    /** 「⋯」：与右键菜单同一份条目（检出、新建、对比、验证签名与危险操作）。 */
     onMore: (anchor: HTMLElement) => void;
-    /** R1「检出 / 新建…」：检出标签、基于标签新建分支或工作区的菜单。 */
-    onRefMenu?: (anchor: HTMLElement) => void;
     /** R5 签名显示：未验证前为中性「已签名」，验证后为有效 / 无效 / 无法验证。 */
     verification?: TagVerifyView | null;
     verifying?: boolean;
-    onVerify?: () => void;
     onNotice?: (message: string) => void;
     /** R5：提交说明自动链接规则（按仓库配置，只读外链渲染）。 */
     autolinkRules?: readonly AutolinkRule[];
@@ -85,7 +79,6 @@
     blocked,
     writing,
     readBlocked,
-    compareReason,
     copied,
     nextId,
     remoteSelect,
@@ -96,10 +89,8 @@
     onCopyOid,
     onCopyChangelog,
     onMore,
-    onRefMenu,
     verification = null,
     verifying = false,
-    onVerify,
     onNotice,
     autolinkRules = [],
   }: Props = $props();
@@ -190,8 +181,6 @@
   let noteExpanded = $state(false);
   let factsExpanded = $state(true);
   let copyVersion = 0;
-  let compareMenu = $state<ContextMenuRequest | null>(null);
-  let compareReturn = $state<HTMLElement | null>(null);
   let nameCopied = $state(false);
   let nameCopyTimer: ReturnType<typeof setTimeout> | null = null;
   let changelogCopied = $state(false);
@@ -319,10 +308,7 @@
     fullCopy = null;
     changelogCopied = false;
     nameCopied = false;
-    if (readBlocked) {
-      compareMenu = null;
-      basePickerOpen = false;
-    }
+    if (readBlocked) basePickerOpen = false;
   });
 
   async function handleCopyName() {
@@ -640,30 +626,6 @@
     sortOrder === "version" ? "按版本号排序已是同系列最后一个标签，没有上一个标签" : "按时间排序已是同系列最后一个标签，没有上一个标签",
   );
 
-  function openCompareMenu(anchor: HTMLElement) {
-    if (!onCompare) return;
-    const busy = writing ? BUSY_REASON : undefined;
-    const entries: ContextMenuEntry[] = [
-      {
-        id: "compare-current",
-        label: "与当前分支对比…",
-        icon: "git-compare",
-        disabledReason: busy ?? compareReason,
-        run: () => onCompare(tagRef(tag)),
-      },
-      {
-        id: "compare-previous",
-        label: effectiveBase ? `与上一个标签 ${effectiveBase.name} 对比…` : "与上一个标签对比…",
-        icon: "git-compare",
-        disabledReason: busy ?? (effectiveBase ? undefined : noPreviousReason),
-        run: () => openFullCompare(),
-      },
-    ];
-    const rect = anchor.getBoundingClientRect();
-    compareReturn = anchor;
-    compareMenu = { x: rect.left, y: rect.bottom + 4, entries, label: `对比标签 ${tag.name}` };
-  }
-
   let committedAt = $derived(tag.committedAt ?? (kind === "lightweight" ? tag.createdAt : undefined));
   let taggedAt = $derived(tag.taggedAt ?? (kind === "annotated" ? tag.createdAt : null));
   let branchState = $derived.by<{ tone: "ok" | "muted"; label: string; title: string }>(() => {
@@ -705,33 +667,6 @@
         <button type="button" class="btn btn-primary btn-sm" title={blocked ? BUSY_REASON : `推送到 ${remote}，不强制覆盖`} disabled={blocked} onclick={onPush}><Icon name="arrow-up" size={13} /><span class="tag-push-label">推送到 {remote}</span></button>
       {/if}
       <button type="button" class="btn btn-secondary btn-sm" title={blocked ? BUSY_REASON : "在提交历史中定位目标提交（Enter）"} disabled={blocked} onclick={() => onOpenHistory(tag.targetOid)}><Icon name="history" size={13} />查看提交</button>
-      {#if onRefMenu}
-        <button
-          type="button"
-          class="btn btn-secondary btn-sm"
-          data-tag-ref-actions
-          aria-label="检出 / 新建…"
-          aria-haspopup="menu"
-          title="检出此标签，或以它为起点新建分支 / 工作区"
-          onclick={(event) => onRefMenu?.(event.currentTarget)}
-        ><Icon name="branch" size={13} /><span class="tag-action-label">检出 / 新建…</span><Icon name="chevron-down" size={12} /></button>
-      {/if}
-      {#if tag.signed && onVerify}
-        <button
-          type="button"
-          class="btn btn-ghost btn-sm"
-          data-tag-verify-button
-          aria-label="验证签名"
-          aria-busy={verifying ? "true" : undefined}
-          title={verifying ? "正在验证签名" : verification?.verified ? `${verification.title}。点击重新验证` : verification?.environment ? `验证标签签名（${verification.environment}）` : "用本机 gpg / ssh-keygen 验证标签签名"}
-          disabled={verifying}
-          onclick={onVerify}
-        >{#if verifying}<span class="spinner"></span>{:else}<Icon name="check-circle" size={13} />{/if}<span class="tag-action-label">验证签名</span></button>
-      {/if}
-      {#if onCompare}
-        <button type="button" class="btn btn-secondary btn-sm" aria-haspopup="menu" aria-label="对比…" title="与当前分支或上一个标签只读对比" onclick={(event) => openCompareMenu(event.currentTarget)}><Icon name="git-compare" size={13} /><span class="tag-action-label">对比…</span><Icon name="chevron-down" size={12} /></button>
-      {/if}
-      <span class="tag-actions-sep" aria-hidden="true"></span>
       <button type="button" class="icon-btn sm" aria-label="复制标签名" title={nameCopied ? "已复制标签名" : "复制标签名"} onclick={handleCopyName}>
         <Icon name={nameCopied ? "check" : "copy"} size={14} class={nameCopied ? "tag-copied" : ""} />
       </button>
@@ -741,7 +676,7 @@
         data-tag-detail-more
         aria-label={`标签 ${tag.name} 的更多操作`}
         aria-haspopup="menu"
-        title="更多操作：复制、删除本地或远程标签"
+        title="更多操作：检出、新建分支或工作区、对比、验证签名、移动、删除"
         onclick={(event) => onMore(event.currentTarget)}
       ><Icon name="more" size={15} /></button>
     </div>
@@ -1132,17 +1067,6 @@
     initialIncludeMerges={!hideMerges}
     {onNotice}
     onClose={() => (exportOpen = false)}
-  />
-{/if}
-
-{#if compareMenu}
-  <ContextMenu
-    request={compareMenu}
-    returnFocus={compareReturn}
-    onClose={() => {
-      compareMenu = null;
-      compareReturn = null;
-    }}
   />
 {/if}
 

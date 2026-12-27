@@ -3,7 +3,7 @@ import path from "node:path";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { openComposerMenu, useComposerItem } from "./helpers/composer";
 import { tick } from "svelte";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { validateAutolinkRule } from "../src/lib/autolinks";
 import { resetCodePrefs } from "../src/lib/code-prefs.svelte";
 import { DEFAULT_CONTEXT_LINES, setContextLines } from "../src/lib/diff-prefs.svelte";
@@ -600,15 +600,36 @@ function configureDefaults(options?: {
 
 async function openInitialRepo(name = "twiglane-ux") {
   render(App);
-  const repoBtn = await screen.findByRole("button", { name: new RegExp(name) });
-  await fireEvent.click(repoBtn);
+  const recent = await waitFor(() => {
+    const found = document.querySelector<HTMLElement>(".welcome-recent");
+    if (!found) throw new Error("起始页还没有列出最近仓库");
+    return found;
+  });
+  await fireEvent.click(await within(recent).findByRole("button", { name: new RegExp(name) }));
   await waitFor(() => {
     expect(mocks.loadDiff).toHaveBeenCalled();
   });
   await tick();
 }
 
+/** 打开设置的「仓库」分区并返回设置窗口。只在各自区域里按角色查找，不反复扫描整个工作台。 */
+async function openRepositorySettings(): Promise<HTMLElement> {
+  await fireEvent.click(within(document.querySelector<HTMLElement>(".titlebar")!).getByRole("button", { name: /设置/ }));
+  const nav = await waitFor(() => {
+    const found = document.querySelector<HTMLElement>('nav[aria-label="设置分区"]');
+    if (!found) throw new Error("设置还没有打开");
+    return found;
+  });
+  await fireEvent.click(within(nav).getByRole("button", { name: "仓库" }));
+  return nav.closest<HTMLElement>('[role="dialog"]')!;
+}
+
 describe("单仓库高频体验增强与短板补齐 — App 外壳集成（T7）", () => {
+  // 设置窗口按需加载：首次编译放在用例计时之外。
+  beforeAll(async () => {
+    await import("../src/lib/components/SettingsModal.svelte");
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     remoteGates.features.clear();
@@ -666,11 +687,9 @@ describe("单仓库高频体验增强与短板补齐 — App 外壳集成（T7�
     expect(within(diffToolbar as HTMLElement).queryByRole("button", { name: /Diff 算法|Myers|Histogram/i })).toBeNull();
 
     // 打开设置并切到「仓库」分区
-    await fireEvent.click(screen.getByRole("button", { name: /设置/ }));
-    const navRepo = await screen.findByRole("button", { name: "仓库" }, { timeout: 5000 });
-    await fireEvent.click(navRepo);
-
-    await pickMenu("Diff 算法", "histogram");
+    const settings = await openRepositorySettings();
+    const algorithmRow = settings.querySelector<HTMLElement>("[data-settings-diff-algorithm]")!;
+    await pickMenu("Diff 算法", "histogram", algorithmRow);
 
     await waitFor(() => {
       expect(mocks.setDiffAlgorithm).toHaveBeenCalledWith("histogram");
@@ -682,9 +701,17 @@ describe("单仓库高频体验增强与短板补齐 — App 外壳集成（T7�
       expect(histogramCall).toBeTruthy();
     });
 
-    // 关闭设置并在 DiffView 执行按块暂存，验证 stageHunks 同样携带 histogram
-    await fireEvent.click(screen.getByRole("button", { name: "关闭对话框" }));
-    const stageHunkBtn = await screen.findByRole("button", { name: "暂存此块" });
+    // 失败时回滚设置并提示错误。与上一步共用同一次打开的设置，不重复开关窗口。
+    mocks.setDiffAlgorithm.mockRejectedValueOnce({ code: "io_error", message: "写入设置失败" });
+    await pickMenu("Diff 算法", "patience", algorithmRow);
+    await waitFor(() => {
+      expect(toasts.items.some((item) => item.tone === "error" && item.message.includes("写入设置失败"))).toBe(true);
+    });
+    expect((await within(algorithmRow).findByRole("button", { name: "Diff 算法" })).getAttribute("data-value")).toBe("histogram");
+
+    // 关闭设置并在 DiffView 执行按块暂存，验证 stageHunks 携带回滚后仍生效的 histogram
+    await fireEvent.click(within(settings).getByRole("button", { name: "关闭对话框" }));
+    const stageHunkBtn = await within(document.querySelector<HTMLElement>("section.diff")!).findByRole("button", { name: "暂存此块" });
     await fireEvent.click(stageHunkBtn);
 
     await waitFor(() => {
@@ -692,17 +719,6 @@ describe("单仓库高频体验增强与短板补齐 — App 外壳集成（T7�
       const lastCall = mocks.stageHunks.mock.calls.at(-1);
       expect(lastCall?.[9]).toBe("histogram");
     });
-
-    // 失败时回滚设置并提示错误
-    mocks.setDiffAlgorithm.mockRejectedValueOnce({ code: "io_error", message: "写入设置失败" });
-    await fireEvent.click(screen.getByRole("button", { name: /设置/ }));
-    await fireEvent.click(await screen.findByRole("button", { name: "仓库" }, { timeout: 5000 }));
-    await pickMenu("Diff 算法", "patience");
-
-    await waitFor(() => {
-      expect(toasts.items.some((item) => item.tone === "error" && item.message.includes("写入设置失败"))).toBe(true);
-    });
-    expect((await screen.findByRole("button", { name: "Diff 算法" })).getAttribute("data-value")).toBe("histogram");
   });
 
   it("R5：设置保存自动链接规则后在历史视图通过 AutolinkText 渲染，并拦截中键点击与多项式回溯正则", async () => {
@@ -718,8 +734,7 @@ describe("单仓库高频体验增强与短板补齐 — App 外壳集成（T7�
     await openInitialRepo();
 
     // 打开设置 -> 仓库 -> 点击推荐预设并保存
-    await fireEvent.click(screen.getByRole("button", { name: /设置/ }));
-    await fireEvent.click(await screen.findByRole("button", { name: "仓库" }, { timeout: 5000 }));
+    await openRepositorySettings();
 
     const presetBtn = await screen.findByRole("button", { name: "添加推荐规则" });
     await fireEvent.click(presetBtn);

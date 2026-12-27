@@ -31,7 +31,7 @@ The first screenshot shows the multi-repository workbench. Press `Cmd/Ctrl+K` an
 | Switch repositories | Cycle with `Ctrl+Tab` or reverse with `Ctrl+Shift+Tab`. Search open tabs by path, branch or host to distinguish repositories with the same name. |
 | Organize tabs | Drag a tab or focus it and press `Shift+Left/Right`. Reopen the last closed tab with `Cmd/Ctrl+Shift+T`. |
 | Read a file or diff | Press `Cmd/Ctrl+Shift+M` to hide both lists temporarily. Press `Esc` to restore them. Branch and sync controls stay at the top. |
-| Check a project | Use `Cmd/Ctrl+0` to enter or leave the overview. Filter by conflicts, sync status or errors, then inspect a repository. |
+| Check a project | Use `Cmd/Ctrl+0` to enter or leave the overview. Filter by conflicts, sync status or errors, then press `i` to inspect a repository. Sorting, grouping and the remaining filters are in the **显示** (Display) menu. Batch actions appear once repositories are selected. |
 
 [See the overview, compact layout, conflict resolution and more](docs/verification/workbench-polish/README.md)
 
@@ -47,7 +47,7 @@ The first screenshot shows the multi-repository workbench. Press `Cmd/Ctrl+K` an
 
 ## Features
 
-- **Changes** – inspect exactly what is staged from the commit file count, mark files reviewed, and skip to the next unread change. Grouped file lists, unified/split diffs, hunk staging, batch actions, full-file view and binary size changes are available.
+- **Changes** – inspect exactly what is staged from the menu next to the commit button, mark files reviewed, and skip to the next unread change. Grouped file lists, unified/split diffs (switch from the diff menu or command palette), hunk staging, batch actions, full-file view and binary size changes are available.
 - **Commits** – summary length hints, auto-saved drafts, clear in-place messages when identity or hooks fail; amend or undo the latest unpushed commit
 - **History** – branch graph; search all history by message, author, hash or path; file history; signature status in commit details; interactive rebase (reorder, squash, reword, drop); a reflog-based operation log to restore earlier states
 - **Branches and tags** – quick switcher at the top; create, rename and delete branches, with optional slash grouping; push status for tags
@@ -75,7 +75,7 @@ Twiglane focuses on Git itself: apart from the optional "Create MR/PR" flow it i
 
 ## Daily workflows
 
-- Review staged changes by folder or path, filter to unread files, then mark each one and advance. A partially staged file counts once and contributes only its index contents. Reading positions are kept per worktree for the current session. Changed content needs another review.
+- Open the commit scope from the menu next to the commit button. Review staged changes by folder or path, filter to unread files, then mark each one and advance. A partially staged file counts once and contributes only its index contents. Reading positions are kept per worktree for the current session. Changed content needs another review.
 - Use `Cmd/Ctrl+Shift+Left/Right` to move back and forward between Changes, History, Files and Blame. The command palette prioritizes actions for the current view.
 - Open **Overview** or **Manage Project → Overview and Sync** to check hosts, paths and branches. Fetch first for fresh tracking refs. Preview incoming commits and files, then uncheck any fast-forward targets to exclude. Searching the details keeps the selected targets unchanged. Confirmation fast-forwards each included repository to its reviewed commit. Dirty, diverged or changed repositories need individual attention.
 - Open **Undo and Recovery** in the menu or command palette to check an unpublished commit, recover discarded files, or inspect the reflog. Discarding lines or hunks affects only the selection and backs up the entire file. Use the matching notification to restore it. Later edits require an overwrite decision. Backups last up to seven days, with at most 50 operations and 200 MiB per operation. Nonregular files, files beyond the limit and expired backups cannot be recovered here. Older SSH agents may need an upgrade.

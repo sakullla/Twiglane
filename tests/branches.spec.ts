@@ -600,6 +600,7 @@ describe("远端审查：阶段声明与重复点击", () => {
     expect(review.returnReview).toHaveBeenLastCalledWith("review-3", "session-review");
     expect(sent).toMatchObject({ state: "sent", outcome: "reviewed" });
     expect(sent.state === "sent" ? sent.message : "").toContain("远端合入未记录提交，无法作为 merged 送回 Cliora");
+    expect(sent).toMatchObject({ caveat: true });
   });
 
   it("远端提交成功后返回的是 committed，不是 reviewed", async () => {

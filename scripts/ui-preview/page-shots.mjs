@@ -274,7 +274,8 @@ export function pageViews(ctx) {
     }),
     page("overview-details", "projects=1", "多仓总览，展开详情", async () => {
       await overview();
-      await pointer(".overview .location .inspect");
+      // 点名称而不是整行中点：状态读完后中点落在分支名上，会变成按分支筛选。
+      await pointer(".overview .location .inspect .identity strong");
       await ready("!!document.querySelector('.overview [aria-label^=\"仓库详情\"]') && !document.querySelector('.overview').innerText.includes('正在读取详情')", "仓库详情");
     }),
     page("reading-focus", "conflict=none", "专注阅读", async () => {

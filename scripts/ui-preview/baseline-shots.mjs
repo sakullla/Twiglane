@@ -526,7 +526,7 @@ const FAILURE_STATES = [
     run: async (cdp, sessionId) => {
       await openReviewWorkbench(cdp, sessionId);
       await evaluate(cdp, sessionId, click('.review-completion [data-completion-action="return"]'));
-      await waitFor(cdp, sessionId, "Boolean(document.querySelector('.review-completion-item[data-status=\"return\"][data-tone=\"success\"]'))", "已返回 Cliora");
+      await waitFor(cdp, sessionId, "Boolean(document.querySelector('.review-completion-item[data-status=\"return\"][data-tone=\"warn\"]'))", "已返回 Cliora");
     },
   },
   {
@@ -665,9 +665,6 @@ async function capturePages(cdp, sessionId, theme, target, shot, manifest) {
       await pointerClick(cdp, sessionId, "[data-shot-item]");
     },
   };
-  // 首次访问要等 Vite 转换全部模块，机器繁忙时会超过单页等待上限，先预热一次。
-  await navigate(cdp, sessionId, base + "/");
-  await waitFor(cdp, sessionId, "!!document.querySelector('.welcome')", "预览首次加载", 90_000);
   for (const item of pageViews(context)) {
     if (viewFilter.length && !viewFilter.some((part) => item.view.includes(part))) continue;
     const query = [item.params, item.layout === "workbench" ? "experimentalWorkbench=on" : ""].filter(Boolean).join("&");
@@ -762,6 +759,7 @@ async function main() {
     manifest.environment.userAgent = version["User-Agent"] ?? "";
     cdp = await Cdp.connect(version.webSocketDebuggerUrl);
 
+    let warmed = false;
     for (const theme of THEMES) {
       for (const size of SIZES) {
         const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
@@ -782,6 +780,13 @@ async function main() {
         if (targetFilter.length && !targetFilter.includes(target)) {
           await cdp.send("Target.closeTarget", { targetId });
           continue;
+        }
+        // 首次访问要等 Vite 转换全部模块，机器繁忙时会超过单页等待上限，先预热一次。
+        if (!warmed) {
+          await navigate(cdp, sessionId, base + "/");
+          await waitFor(cdp, sessionId, "!!document.querySelector('.welcome')", "预览首次加载", 90_000);
+          cdp.events = [];
+          warmed = true;
         }
         const wants = (view) => full || representative[target].includes(view);
         const shouldCaptureFailure = (view) => full || customFailureTargets ? failureTargets.has(target) : wants(view);
@@ -906,11 +911,11 @@ async function main() {
               await shot("project-source-missing", "projects", "来源失效仍显示快照与修复入口");
             } else if (narrow) {
               await evaluate(cdp, sessionId, "[...document.querySelectorAll('[data-workspace-manager] button')].find((button) => button.textContent === '从目录发现').click()");
-              await waitFor(cdp, sessionId, "document.querySelector('.candidate-panel [role=status]')?.innerText.includes('匹配 120 / 120 · 已选 120') && !!document.querySelector('.candidate-panel nav[aria-label=候选仓库分页]') && !!document.querySelector('.candidate-results input:checked')", "120 个发现候选已分页并全部选中");
+              await waitFor(cdp, sessionId, "document.querySelector('.candidate-panel [role=status]')?.innerText.includes('匹配 120 / 120') && document.querySelector('.candidate-panel')?.innerText.includes('纳入 120 个位置') && !!document.querySelector('.candidate-panel nav[aria-label=候选仓库分页]') && !!document.querySelector('.candidate-results input:checked')", "120 个发现候选已分页并全部选中");
               await evaluate(cdp, sessionId, typeInto('[aria-label="搜索候选仓库"]', "service-108"));
               await waitFor(cdp, sessionId, "document.querySelectorAll('.candidate-results input').length === 1", "候选搜索结果");
               await evaluate(cdp, sessionId, click('.candidate-results input'));
-              await waitFor(cdp, sessionId, "document.querySelector('.candidate-panel [role=status]')?.innerText.includes('匹配 1 / 120 · 已选 119 · 筛选外 119') && !document.querySelector('.candidate-results input:checked')", "只取消匹配项并保留其他页的 119 项");
+              await waitFor(cdp, sessionId, "document.querySelector('.candidate-panel [role=status]')?.innerText.includes('匹配 1 / 120') && document.querySelector('.candidate-panel')?.innerText.includes('保存时还会纳入筛选外的 119 个位置') && document.querySelector('.candidate-panel')?.innerText.includes('纳入 119 个位置') && !document.querySelector('.candidate-results input:checked')", "只取消匹配项并保留其他页的 119 项");
               await evaluate(cdp, sessionId, "document.querySelector('[aria-label=搜索候选仓库]').closest('section').scrollIntoView({ block: 'center' })");
               await shot("project-candidates", "projects", "120 个发现候选名称/完整路径搜索，取消匹配项后仍保留筛选外的 119 项选择");
             } else {

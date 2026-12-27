@@ -1,3 +1,32 @@
+[workspace]
+members = ["crates/*"]
+
+[workspace.lints.rust]
+# rustc excludes linker_messages from the warnings lint group.
+linker_messages = "deny"
+
+# 多个包共用的依赖在这里定版本，各包只声明自己需要的特性。
+[workspace.dependencies]
+base64 = "0.22"
+dunce = "1.0.5"
+flate2 = "1"
+libc = "0.2"
+notify = "8.2.1"
+regex = "1.13.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10.9"
+tempfile = "3"
+tokio = "1"
+twiglane-core = { path = "crates/twiglane-core" }
+twiglane-git = { path = "crates/twiglane-git" }
+twiglane-terminal = { path = "crates/twiglane-terminal" }
+twiglane-test-support = { path = "crates/twiglane-test-support" }
+windows = "0.62.2"
+windows-sys = "0.61"
+
 [package]
 name = "twiglane"
 version = "0.3.99"
@@ -6,9 +35,8 @@ edition = "2021"
 publish = false
 license = "UNLICENSED"
 
-[lints.rust]
-# rustc excludes linker_messages from the warnings lint group.
-linker_messages = "deny"
+[lints]
+workspace = true
 
 [lib]
 name = "twiglane_lib"
@@ -20,25 +48,19 @@ tauri-build = { version = "2.7.4", features = [] }
 [dependencies]
 uuid = { version = "1.26", features = ["v4"] }
 dirs = "7"
-tempfile = "3"
-base64 = "0.22"
-imagesize = "0.15"
+tempfile = { workspace = true }
+base64 = { workspace = true }
 memchr = "2"
-zip = { version = "9.3", default-features = false }
-tar = "0.4"
-flate2 = "1"
-dunce = "1.0.5"
-notify = "8.2.1"
-portable-pty = "0.9"
-regex = "1.13.1"
-serde = { version = "1", features = ["derive"] }
+flate2 = { workspace = true }
+dunce = { workspace = true }
+serde = { workspace = true }
 # 平台令牌只进系统钥匙串：v1 能力在 macOS 用 Keychain Services、Windows 用 Credential
 # Manager、*nix 用 Secret Service，并由该 feature 自动选择平台 store。
 keyring = { version = "4.2.0", default-features = false, features = ["v1"] }
-sha2 = "0.10.9"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
-serde_json = "1"
+sha2 = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true }
+serde_json = { workspace = true }
 tauri = { version = "2.12.5", features = [] }
 tauri-plugin-dialog = "2.8.4"
 tauri-plugin-deep-link = "2.6.3"
@@ -46,56 +68,36 @@ tauri-plugin-opener = "2.7.0"
 tauri-plugin-process = "2"
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 tauri-plugin-updater = "2"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
+twiglane-core = { workspace = true }
+twiglane-git = { workspace = true }
+twiglane-terminal = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-# 终止终端时向 shell 所在的独立进程组发信号，覆盖其全部后代。
-libc = "0.2"
-# job control 会把前台命令放进新进程组；按父子关系枚举后代，确保整棵树都能终止。
-sysinfo = "0.31"
+libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-core = "0.62.2"
-windows = { version = "0.62.2", features = [
-  "Win32_Storage_FileSystem",
+windows = { workspace = true, features = [
   "Win32_System_Com",
   "Win32_UI_Shell",
 ] }
-# 把终端 shell 放进启用 kill-on-close 的 Job Object，整树终止。
-windows-sys = { version = "0.61", features = [
-  "Wdk_Foundation",
-  "Wdk_Storage_FileSystem",
+windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Security",
-  "Win32_Storage_FileSystem",
-  "Win32_System_IO",
   "Win32_System_JobObjects",
   "Win32_System_Registry",
   "Win32_System_Threading",
 ] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-# 回收站删除绑定已打开 fd 的文件身份（file reference URL），路径被替换也不跟随。
-# 只保留一份 objc2 运行时：objc2 0.6 与 objc2-foundation 0.3 是配套版本。
-objc2 = "0.6.5"
-objc2-foundation = { version = "0.3.2", features = [
-  "std",
-  "NSData",
-  "NSError",
-  "NSFileManager",
-  "NSString",
-  "NSURL",
-  "NSValue",
-] }
-
 [dev-dependencies]
 tauri = { version = "2.12.5", features = ["test"] }
-tokio = { version = "1", features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
+twiglane-git = { workspace = true, features = ["test-support"] }
 
 [features]
 default = []
 custom-protocol = ["tauri/custom-protocol"]
-benchmarks = []
+benchmarks = ["twiglane-git/benchmarks"]
 
 [profile.release]
 opt-level = 3

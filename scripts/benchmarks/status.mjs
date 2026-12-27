@@ -10,9 +10,14 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const baseline = process.argv[2] ?? "HEAD";
 const read = (file) => readFileSync(path.join(root, file), "utf8");
-const before = execFileSync("git", ["show", `${baseline}:src-tauri/src/git/parse.rs`], { cwd: root, encoding: "utf8", windowsHide: true });
-const after = read("src-tauri/src/git/parse.rs");
-const model = read("src-tauri/src/model.rs");
+const parser = "src-tauri/crates/twiglane-git/src/parse.rs";
+// 拆包前的提交把解析器放在桌面包里。
+const beforePath = [parser, "src-tauri/src/git/parse.rs"].find((file) =>
+  execFileSync("git", ["ls-tree", "--name-only", baseline, "--", file], { cwd: root, encoding: "utf8", windowsHide: true }).trim());
+if (!beforePath) throw new Error(`${baseline} 中没有状态解析器`);
+const before = execFileSync("git", ["show", `${baseline}:${beforePath}`], { cwd: root, encoding: "utf8", windowsHide: true });
+const after = read(parser);
+const model = read("src-tauri/crates/twiglane-core/src/model.rs");
 const start = model.lastIndexOf("#[derive", model.indexOf("pub enum ChangeKind"));
 const end = model.lastIndexOf("#[derive", model.indexOf("pub struct DiffLine {"));
 const plain = (source) => source.replace(/^use serde::[^;]+;\r?\n/gm, "")
@@ -23,7 +28,7 @@ try {
   writeFileSync(path.join(temp, "before.rs"), before);
   writeFileSync(path.join(temp, "after.rs"), after);
   writeFileSync(path.join(temp, "model.rs"), plain(model.slice(start, end)));
-  writeFileSync(path.join(temp, "error.rs"), plain(read("src-tauri/src/error.rs")));
+  writeFileSync(path.join(temp, "error.rs"), plain(read("src-tauri/crates/twiglane-core/src/error.rs")));
   writeFileSync(path.join(temp, "main.rs"), String.raw`
 #![allow(dead_code)]
 mod model;

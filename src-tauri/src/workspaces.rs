@@ -3,6 +3,7 @@ pub(crate) use crate::git::project_paths::{discover_paths, Candidate};
 use crate::git::project_paths::{identity, inspect_candidate};
 use crate::error::AppError;
 use crate::state::{AppStore, Persisted};
+pub use crate::workspace_model::{Manifest, Project};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -16,28 +17,6 @@ const MAX_REVISION: u64 = 9_007_199_254_740_991;
 const MAX_MANIFEST: u64 = 8 * 1024 * 1024;
 const MAX_WORKSPACE_URL_LEN: usize = 16_384;
 const WORKSPACE_HOST: &str = "workspace";
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ManifestLocation {
-    pub host_id: String,
-    pub path: String,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ManifestRepository {
-    pub id: String,
-    pub name: String,
-    pub locations: Vec<ManifestLocation>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Manifest {
-    pub schema_version: u32,
-    pub workspace_id: String,
-    pub name: String,
-    pub revision: u64,
-    pub repositories: Vec<ManifestRepository>,
-}
 fn text(path: &Path) -> Result<String, String> {
     path.to_str()
         .map(str::to_owned)
@@ -227,19 +206,6 @@ fn read_manifest(path: &Path) -> Result<(Manifest, String), String> {
     Ok((value, digest(&bytes)))
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct Project {
-    pub manifest: Manifest,
-    pub source_path: Option<String>,
-    pub digest: Option<String>,
-    pub error: Option<String>,
-    #[serde(default)]
-    pub favorites: HashSet<String>,
-    /// Verified canonical checkout -> Git common directory; never exported to the shared file.
-    #[serde(default)]
-    pub bindings: BTreeMap<String, String>,
-}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Preview {
@@ -918,6 +884,7 @@ pub async fn candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace_model::{ManifestLocation, ManifestRepository};
     use crate::test_support::TempDir;
     fn manifest() -> Manifest {
         serde_json::from_str(include_str!(

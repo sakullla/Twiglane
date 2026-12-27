@@ -7,7 +7,7 @@
  *   不暂存、不提交；换仓库与返回 cliora 前必须保存、放弃或取消；cliora 来源保持不变。
  *
  * 真实文件与 Git 语义（摘要复核、BOM/行尾、原子替换、HEAD 与索引不变）由 Rust 夹具覆盖
- * （src-tauri/src/git/files.rs）；这里的 api 都是 mock，不代表真实写入。
+ * （src-tauri/crates/twiglane-git/src/files.rs）；这里的 api 都是 mock，不代表真实写入。
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { diffTool, useDiffTool } from "./helpers/diff-tools";

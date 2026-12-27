@@ -13,43 +13,12 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-#[allow(dead_code)]
-#[path = "../../../src-tauri/src/error.rs"]
-mod error;
+use twiglane_core::error;
+use twiglane_test_support::steps;
 
 #[allow(dead_code)]
 #[path = "../src/journal_identity.rs"]
 mod journal_identity;
-
-/// 单个步骤的时限。进程、管道或网络等待卡住时报告失败，而不是挂住整个测试任务。
-const STEP_LIMIT: Duration = Duration::from_secs(180);
-
-/// 在独立线程里运行一个步骤，失败或超时都指出步骤名。
-fn run_step(name: &'static str, step: fn()) {
-    let (done, finished) = mpsc::channel::<()>();
-    let worker = std::thread::spawn(move || {
-        // 正常结束或 panic 都会释放发送端，等待方随即得知步骤已结束。
-        let _done = done;
-        step();
-    });
-    if finished.recv_timeout(STEP_LIMIT) == Err(mpsc::RecvTimeoutError::Timeout) {
-        panic!("步骤超时（{} 秒）：{name}", STEP_LIMIT.as_secs());
-    }
-    if let Err(error) = worker.join() {
-        eprintln!("失败步骤：{name}");
-        std::panic::resume_unwind(error);
-    }
-}
-
-/// 依次运行同一场景的步骤。各步骤自建仓库与 agent 进程，不共享状态。
-macro_rules! steps {
-    ($($(#[$meta:meta])* $step:path),+ $(,)?) => {
-        $(
-            $(#[$meta])*
-            run_step(stringify!($step), $step);
-        )+
-    };
-}
 
 /// 单条回答的最长等待。agent 卡住（比如请求永远不回答）时用例必须失败而不是挂死。
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);

@@ -2,7 +2,7 @@
  * 任务净差异（cliora 审查）：范围上下文、净文件队列、只读净差异与失败恢复。
  *
  * 组件级用例直接渲染审查工作台。外壳与 Cliora 深链接由 review-workbench.spec.ts 覆盖。
- * 真实 Git 的净差异语义由 Rust 侧夹具覆盖（src-tauri/src/git/task.rs）。
+ * 真实 Git 的净差异语义由 Rust 侧夹具覆盖（src-tauri/crates/twiglane-git/src/task.rs）。
  */
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { tick } from "svelte";

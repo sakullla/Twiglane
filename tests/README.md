@@ -4,7 +4,7 @@
 
 - `npm test`：纯逻辑和组件回归，使用 4 个隔离线程；不共享测试文件的 mock 状态。
 - `npm run test:integration`：真实 Vite 预览接线与大列表功能边界，CI 单独执行。
-- `cargo test --locked --manifest-path src-tauri/Cargo.toml`：原生行为与真实 Git/PTY 回归。
+- `cargo test --locked --workspace --manifest-path src-tauri/Cargo.toml`：桌面入口与 `src-tauri/crates` 下各包的原生行为、真实 Git/PTY 回归。不加 `--workspace` 只测桌面入口。
 - `cargo test --locked --manifest-path remote-agent/v2/Cargo.toml`：远端组件的协议回归。
 - `python3 tests/remote-agent/test_agent.py`：远端组件 v1 的协议与写入回归，只在 macOS 和 Linux 上运行。
 - `node scripts/count-tests.mjs`：统计以上全部用例，合计必须少于 300 项。Rust 部分复用已编译的产物。

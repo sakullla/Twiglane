@@ -1,0 +1,20 @@
+[package]
+name = "twiglane-test-support"
+version = "0.0.0"
+description = "Twiglane test fixtures and step runner (development only)"
+edition = "2021"
+publish = false
+license = "UNLICENSED"
+
+[package.metadata.count-tests]
+none = "只提供测试夹具与步骤运行器"
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+dunce = { workspace = true }
+tokio = { workspace = true, features = ["rt", "test-util", "time"] }

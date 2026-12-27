@@ -1,28 +1,19 @@
-mod atomic;
 mod change_request;
 mod cli;
 mod cliora;
 mod cliora_feedback;
-mod error;
 mod exit_guard;
 mod external_tools;
-mod git;
 mod measure;
-mod model;
-mod redact;
 mod remote_ssh;
 #[doc(hidden)]
 pub use remote_ssh::handle_ssh_host_key_callback;
 pub use git::rebase_editor::handle_rebase_editor;
 mod remote_ssh_sync;
 mod remote_worktree;
-mod remote_provision;
 pub mod remote_worktree_transport;
-mod shutdown;
-mod state;
-mod terminal;
+mod terminal_events;
 mod update;
-mod watch;
 mod workspaces;
 
 pub use measure::mark_process_start;
@@ -31,15 +22,15 @@ use update::update_install_supported;
 
 #[cfg(test)]
 mod security;
-#[cfg(any(test, feature = "benchmarks"))]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) mod test_support;
+#[cfg(feature = "benchmarks")]
+pub use twiglane_git::benchmark_git;
 
-#[cfg(feature = "benchmarks")]
-#[path = "../../scripts/benchmarks/git.rs"]
-mod benchmarks;
-#[cfg(feature = "benchmarks")]
-pub use benchmarks::run as benchmark_git;
+// 共用包保持原有模块名，桌面端代码仍按 crate::git、crate::model 等路径引用。
+use twiglane_core::{atomic, error, model, redact, shutdown, state, watch, workspace_model};
+use twiglane_git::{self as git, remote_provision};
+use twiglane_terminal as terminal;
+#[cfg(test)]
+use twiglane_git::test_support;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -127,7 +118,7 @@ pub fn run() {
                 dir.join("host-sync"),
             )));
             // 终端独立于 Git 调度器与当前仓库监听：按仓库保存在应用内存中。
-            app.manage(TerminalManager::new(Arc::new(terminal::AppEvents::new(
+            app.manage(TerminalManager::new(Arc::new(terminal_events::AppEvents::new(
                 app.handle().clone(),
             ))));
             // cliora 审查来源只在内存里：返回时按它读取真实工作区状态。

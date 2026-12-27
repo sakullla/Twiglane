@@ -5,11 +5,11 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use crate::git::{history, ops, resolve, sync};
+use crate::{history, ops, resolve, sync};
 use crate::test_support::{git_fixture, isolated_gitconfig, system_git, GitFixture};
 
 fn uncommitted_diff_paging_at_scale() {
-    use crate::git::patch::{parse_diff, view_lines};
+    use crate::patch::{parse_diff, view_lines};
     let mut raw = String::from("diff --git a/large.txt b/large.txt\n--- a/large.txt\n+++ b/large.txt\n@@ -0,0 +1,50000 @@\n");
     for i in 0..50_000 {
         raw.push_str(&format!("+generated working tree line {i}\n"));
@@ -45,7 +45,7 @@ async fn uncommitted_reads_at_scale() {
     ops::require_git(&fixture.backend).await.unwrap();
     let start = Instant::now();
     for id in 1..=10 {
-        let diff = crate::git::changes::load_diff_with_context(
+        let diff = crate::changes::load_diff_with_context(
             &fixture.backend,
             &fixture.path,
             "large.txt",
@@ -116,9 +116,9 @@ async fn huge_text_sequential_pages_reuse_byte_positions() {
     let mut request = 1000;
     for cached in [false, true] {
         fixture.backend.text_cursors =
-            Arc::new(crate::git::text_cursor::TextCursorCache::default());
+            Arc::new(crate::text_cursor::TextCursorCache::default());
         if cached {
-            crate::git::files::repository_file_content(
+            crate::files::repository_file_content(
                 &fixture.backend,
                 &fixture.path,
                 "huge.txt",
@@ -135,10 +135,10 @@ async fn huge_text_sequential_pages_reuse_byte_positions() {
         for page in 0..8 {
             if !cached {
                 fixture.backend.text_cursors =
-                    Arc::new(crate::git::text_cursor::TextCursorCache::default());
+                    Arc::new(crate::text_cursor::TextCursorCache::default());
             }
             let offset = 100_000 + page * 500;
-            let result = crate::git::files::repository_file_content(
+            let result = crate::files::repository_file_content(
                 &fixture.backend,
                 &fixture.path,
                 "huge.txt",
@@ -183,7 +183,7 @@ async fn immutable_diff_paging_reuses_git_at_scale() {
     .unwrap();
     request += 1;
     for cached in [false, true] {
-        fixture.backend.history_diffs = crate::git::diff_cache::DiffCache::default();
+        fixture.backend.history_diffs = crate::diff_cache::DiffCache::default();
         let start = Instant::now();
         let before = if fixture.trace.exists() {
             fixture.count("diff")
@@ -192,7 +192,7 @@ async fn immutable_diff_paging_reuses_git_at_scale() {
         };
         for page in 0..8 {
             if !cached {
-                fixture.backend.history_diffs = crate::git::diff_cache::DiffCache::default();
+                fixture.backend.history_diffs = crate::diff_cache::DiffCache::default();
             }
             let result = history::commit_file_diff(
                 &fixture.backend,
@@ -331,7 +331,7 @@ async fn branches_files_and_merge_at_scale() {
     let batches = fixture.count("cat-file");
     let tree_scans = fixture.count("ls-tree");
     let started = Instant::now();
-    let sizes = crate::git::sizes::object_sizes(
+    let sizes = crate::sizes::object_sizes(
         &fixture.backend,
         &git.path,
         &fixture.root,

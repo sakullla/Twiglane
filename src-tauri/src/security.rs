@@ -338,11 +338,21 @@ pub(crate) fn capabilities_grant_only_explicit_terminal_ipc_not_a_generic_shell(
     assert!(config.contains("\"minimumSystemVersion\": \"13.0\""));
     assert!(config.contains("\"signingIdentity\": \"-\""));
     assert!(!config.to_ascii_lowercase().contains("shell"));
-    let cargo = fs::read_to_string(root.join("Cargo.toml")).unwrap();
-    assert!(!cargo.contains("tauri-plugin-shell"));
+    for manifest in [
+        "Cargo.toml",
+        "crates/twiglane-core/Cargo.toml",
+        "crates/twiglane-git/Cargo.toml",
+        "crates/twiglane-terminal/Cargo.toml",
+        "crates/twiglane-test-support/Cargo.toml",
+        "../remote-agent/v2/Cargo.toml",
+    ] {
+        let cargo = fs::read_to_string(root.join(manifest)).unwrap();
+        assert!(!cargo.contains("tauri-plugin-shell"), "{manifest}");
+    }
     // 真实终端由 portable-pty 提供，而不是通用 shell 插件。
+    let cargo = fs::read_to_string(root.join("crates/twiglane-terminal/Cargo.toml")).unwrap();
     assert!(cargo.contains("portable-pty"));
-    assert_source_has_no_shell(root.join("src").as_path());
+    assert_source_has_no_shell(root);
     assert_terminal_start_is_fixed(root);
 }
 
@@ -381,13 +391,31 @@ pub(crate) fn entry_commands_are_relative_structured_and_delete_location_is_expl
     }
 }
 
-fn assert_source_has_no_shell(dir: &Path) {
+/// 扫描桌面入口、crates 下的全部包和远端组件，并确认每个包的已知文件都在范围内。
+fn assert_source_has_no_shell(root: &Path) {
+    let files: Vec<_> = ["src", "crates", "../remote-agent/v2/src", "../remote-agent/v2/tests"]
+        .iter()
+        .flat_map(|dir| rust_files(&root.join(dir)))
+        .collect();
+    assert!(!files.is_empty(), "没有扫描到任何源码");
+    for known in [
+        "src/lib.rs",
+        "src/remote_ssh/transport.rs",
+        "crates/twiglane-core/src/state.rs",
+        "crates/twiglane-git/src/runner.rs",
+        "crates/twiglane-terminal/src/lib.rs",
+        "crates/twiglane-test-support/src/lib.rs",
+        "../remote-agent/v2/src/server.rs",
+        "../remote-agent/v2/tests/protocol.rs",
+    ] {
+        assert!(files.contains(&root.join(known)), "扫描范围缺少 {known}");
+    }
     let shell = format!("Command::new({}sh{})", '"', '"');
     let bash = format!("Command::new({}bash{})", '"', '"');
     let cmd = format!("Command::new({}cmd{})", '"', '"');
     let cmd_exe = format!("Command::new({}cmd.exe{})", '"', '"');
     let powershell = format!("Command::new({}powershell{})", '"', '"');
-    for path in rust_files(dir) {
+    for path in files {
         let source = fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
         // This trailing test module launches the fixed Windows transport via
         // cmd to exercise OpenSSH's Windows command-line decoding.
@@ -408,7 +436,7 @@ fn assert_source_has_no_shell(dir: &Path) {
 
 /// 终端模块只能启动解析出的默认 shell；前端能调用的命令不得携带程序、参数或 shell 字段。
 fn assert_terminal_start_is_fixed(root: &Path) {
-    let source = fs::read_to_string(root.join("src/terminal.rs")).unwrap();
+    let source = fs::read_to_string(root.join("crates/twiglane-terminal/src/lib.rs")).unwrap();
     assert_eq!(
         source.matches("CommandBuilder::new(").count(),
         1,

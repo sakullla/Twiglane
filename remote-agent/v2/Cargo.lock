@@ -1616,29 +1616,84 @@ version = "0.3.99"
 dependencies = [
  "base64 0.22.1",
  "dunce",
- "flate2",
  "gethostname",
  "getrandom 0.4.3",
- "imagesize",
  "libc",
  "notify",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "twiglane-core",
+ "twiglane-git",
+ "twiglane-terminal",
+ "twiglane-test-support",
+ "windows 0.62.2",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "twiglane-core"
+version = "0.0.0"
+dependencies = [
+ "dunce",
+ "notify",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "url",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "twiglane-git"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "dunce",
+ "flate2",
+ "imagesize",
+ "libc",
  "objc2",
  "objc2-foundation",
- "portable-pty",
  "regex",
  "reqwest",
  "rustls",
  "serde",
  "serde_json",
  "sha2",
- "sysinfo",
  "tar",
  "tempfile",
  "tokio",
+ "twiglane-core",
  "windows 0.62.2",
  "windows-core 0.62.2",
  "windows-sys 0.61.2",
  "zip",
+]
+
+[[package]]
+name = "twiglane-terminal"
+version = "0.0.0"
+dependencies = [
+ "dunce",
+ "libc",
+ "portable-pty",
+ "serde",
+ "sysinfo",
+ "twiglane-core",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "twiglane-test-support"
+version = "0.0.0"
+dependencies = [
+ "dunce",
+ "tokio",
 ]
 
 [[package]]

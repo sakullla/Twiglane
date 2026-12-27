@@ -9,37 +9,20 @@ license = "UNLICENSED"
 [[bin]]
 name = "twiglane-agent-v2"
 path = "src/main.rs"
-# 共享的 Git 源文件带有桌面库自己的 cfg(test) 测试块（依赖 crate::test_support），
-# 不适合在远端二进制里再跑一遍；v2 的行为由 tests/protocol.rs 以真实进程黑盒验证。
+# 二进制自身没有单元测试，行为由 tests/protocol.rs 以真实进程黑盒验证。
 test = false
 
-[features]
-# 远端 agent 关掉只服务桌面 webview 的那段代码（terminal.rs 的 AppEvents）。桌面 crate
-# 没有这个 feature，因此同一份共享源文件可以在这两处各自编译。
-default = ["agent"]
-agent = []
-
+# 与桌面端共用的包以路径引用。这里保留独立的工作区、锁定文件和 target。
 [dependencies]
 base64 = "0.22"
 dunce = "1.0.5"
-flate2 = "1"
 getrandom = "0.4"
 gethostname = "1.1"
-# 共享的 git/preview.rs 与 git/document.rs 会编译进本进程（T3 会用到远端 Markdown/图片），
-# 因此与桌面端保持同样的依赖，而不是在两边各自实现一份预览与 URL 校验。
-imagesize = "0.15"
 notify = "8.2.1"
-# 共享的 terminal.rs 用真实 PTY 管理远端 shell：会话、重放缓冲、背压和整树终止都与桌面同一份实现。
-portable-pty = "0.9"
-regex = "1.13.1"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10.9"
-tar = "0.4"
 tempfile = "3"
-zip = { version = "9.3", default-features = false }
 tokio = { version = "1", features = [
   "fs",
   "io-std",
@@ -50,43 +33,24 @@ tokio = { version = "1", features = [
   "sync",
   "time",
 ] }
+twiglane-core = { path = "../../src-tauri/crates/twiglane-core" }
+twiglane-git = { path = "../../src-tauri/crates/twiglane-git" }
+twiglane-terminal = { path = "../../src-tauri/crates/twiglane-terminal" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-# 共享的 terminal.rs 在 Unix 用 sysinfo 枚举 shell 的后代进程，整树终止不依赖进程组假设。
-sysinfo = "0.31"
 
 [target.'cfg(windows)'.dependencies]
-windows-core = "0.62.2"
-windows = { version = "0.62.2", features = [
-  "Win32_Storage_FileSystem",
-  "Win32_System_Com",
-  "Win32_UI_Shell",
-] }
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 windows-sys = { version = "0.61", features = [
-  "Wdk_Foundation",
-  "Wdk_Storage_FileSystem",
   "Win32_Foundation",
   "Win32_Security",
-  "Win32_Storage_FileSystem",
-  "Win32_System_IO",
-  "Win32_System_JobObjects",
   "Win32_System_Threading",
   "Win32_UI_Shell",
 ] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-# 共享的 files.rs 在 macOS 用 objc2 绑定已打开文件的身份（回收站删除）。
-objc2 = "0.6.5"
-objc2-foundation = { version = "0.3.2", features = [
-  "std",
-  "NSData",
-  "NSError",
-  "NSFileManager",
-  "NSString",
-  "NSURL",
-  "NSValue",
-] }
+[dev-dependencies]
+twiglane-test-support = { path = "../../src-tauri/crates/twiglane-test-support" }
 
 [profile.release]
 opt-level = 3

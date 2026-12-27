@@ -570,6 +570,7 @@ fn build_backend() -> Backend {
     let store = AppStore::open(state_dir().join("settings.json"));
     let runner = RealRunner::default();
     Backend::new(store, runner, Arc::new(Shutdown::new()))
+        .with_activity_source(crate::model::GitActivitySource::Remote)
 }
 
 /// agent 自己的状态目录，与 v1 的安装目录和桌面设置互不影响。

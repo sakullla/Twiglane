@@ -1,0 +1,72 @@
+[package]
+name = "twiglane-git"
+version = "0.0.0"
+description = "Twiglane Git operations shared by the desktop app and the remote agent"
+edition = "2021"
+publish = false
+license = "UNLICENSED"
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+[features]
+# 仅供其他包的测试使用：提供依赖 Backend 的仓库夹具。正式构建不启用。
+test-support = ["dep:twiglane-test-support"]
+benchmarks = ["test-support"]
+
+[dependencies]
+base64 = { workspace = true }
+dunce = { workspace = true }
+flate2 = { workspace = true }
+imagesize = "0.15"
+regex = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tar = "0.4"
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
+twiglane-core = { workspace = true }
+twiglane-test-support = { workspace = true, optional = true }
+zip = { version = "9.3", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.62.2"
+windows = { workspace = true, features = [
+  "Win32_Storage_FileSystem",
+  "Win32_System_Com",
+  "Win32_UI_Shell",
+] }
+windows-sys = { workspace = true, features = [
+  "Wdk_Foundation",
+  "Wdk_Storage_FileSystem",
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# 回收站删除绑定已打开 fd 的文件身份（file reference URL），路径被替换也不跟随。
+# 只保留一份 objc2 运行时：objc2 0.6 与 objc2-foundation 0.3 是配套版本。
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", features = [
+  "std",
+  "NSData",
+  "NSError",
+  "NSFileManager",
+  "NSString",
+  "NSURL",
+  "NSValue",
+] }
+
+[dev-dependencies]
+twiglane-test-support = { workspace = true }

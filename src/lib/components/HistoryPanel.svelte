@@ -2648,6 +2648,18 @@
     if (unionList) unionList.scrollTop = 0;
   });
 
+  // 读取新提交时文件列表会卸载再挂载，新容器从顶部开始且不触发 scroll 事件；文件变少时浏览器也会夹紧位置。
+  // 写入期望位置后以容器的真实位置为准，否则只渲染视口外的行，列表看起来是空的。
+  $effect(() => {
+    void fileItems;
+    const host = fileListEl;
+    if (!host) return;
+    untrack(() => {
+      if (host.scrollTop !== fileScroll) host.scrollTop = fileScroll;
+      fileScroll = host.scrollTop;
+    });
+  });
+
   function scrollFileItemIndex(index: number) {
     const height = fileViewport > 0 ? fileViewport : (fileListEl?.clientHeight ?? 0);
     const next = scrollIndexIntoView(index, fileScroll, height, FILE_ROW_HEIGHT);
@@ -3326,7 +3338,11 @@
     }
     let cancelled = false;
     // 新目标读回前，旧提交的复制、文件菜单和父提交入口不能继续响应。
-    if (untrack(() => detail?.commit.oid !== oid || (parent !== null && detail?.selectedParent !== parent))) detail = null;
+    if (untrack(() => detail?.commit.oid !== oid || (parent !== null && detail?.selectedParent !== parent))) {
+      // 换了提交，文件列表从头看起；detail 已为空时是切仓恢复，保留恢复的位置。
+      if (untrack(() => detail)) fileScroll = 0;
+      detail = null;
+    }
     detailError = null;
     detailLoading = true;
     void (async () => {

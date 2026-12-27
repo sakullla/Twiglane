@@ -895,6 +895,26 @@ describe("历史面板", () => {
         await waitFor(() => expect(commitFileDiff.mock.calls.at(-1)?.[3]).toBe("other.ts"));
         expect(commitFileDiff.mock.calls.at(-1)?.[1]).toBe(second.oid);
       }],
+      ["文件多的提交滚到底后切到文件少的提交，文件列表仍从头显示", async () => {
+        const [first, second] = [commit(0), commit(1)];
+        const many = Array.from({ length: 200 }, (_, index) => ({ path: `many-${index}.ts`, originalPath: null, status: "modified" }));
+        historyPage.mockResolvedValue({ generation: 3, query: "", offset: 0, pageSize: 100, hasMore: false, state: "ok", commits: [first, second] });
+        commitFileDiff.mockImplementation(async (_repo: string, _oid: string, _parent: string, path: string) => ({ ...diff, path }));
+        commitDetail.mockImplementation(async (_repo: string, oid: string) => {
+          const target = oid === first.oid ? first : second;
+          return { generation: 3, commit: target, body: "", root: false, merge: false, selectedParent: target.parents[0], files: target === first ? many : files };
+        });
+        render(HistoryPanel, { props: panelProps() });
+        await waitFor(() => expect(selectedFile()).toBe("many-0.ts"));
+        const list = document.querySelector<HTMLElement>(".history-files")!;
+        list.scrollTop = 4000;
+        await fireEvent.scroll(list);
+        expect(selectedFile(), "已滚离开头").toBeUndefined();
+        await fireEvent.click(screen.getByRole("option", { name: /commit-1/ }));
+        await waitFor(() => expect(selectedFile()).toBe("a.ts"));
+        expect([...document.querySelectorAll(".history-files .file-row .fn")].map((row) => row.textContent)).toEqual(["a.ts", "b.ts", "c.ts"]);
+        expect(document.querySelector(".history-files")!.scrollTop).toBe(0);
+      }],
       ["A→B→A 恢复查询、提交选择和列表位置，不把 A 的选择套到 B", async () => {
         const aCommits = Array.from({ length: 100 }, (_, index) => commit(index));
         const bCommits = Array.from({ length: 100 }, (_, index) => commit(index + 200));
@@ -920,7 +940,7 @@ describe("历史面板", () => {
         expect(list.scrollTop).toBe(1300);
       }],
     ]);
-  }, 12 * STEP_TIMEOUT);
+  }, 13 * STEP_TIMEOUT);
 
   it("无效日期不发请求，深度检索参数与语法错误可辨", async () => {
     await runSteps([

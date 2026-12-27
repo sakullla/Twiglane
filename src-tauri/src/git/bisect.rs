@@ -1009,7 +1009,17 @@ mod tests {
         oids
     }
 
-    #[tokio::test]
+    /// 二分查找收敛并还原，可接管与跳过，脏、反向与过期起点被拒绝。
+    #[test]
+    fn bisect_converges_restores_and_rejects_unsafe_starts() {
+        crate::test_support::steps![
+            async bisect_converges_and_resets_to_original_branch,
+            async bisect_takes_over_external_session_and_supports_skip_and_blocks_discard,
+            async bisect_start_rejects_dirty_same_commit_reversed_range_and_stale,
+            async bisect_mark_handles_exit_code_2_when_only_skipped_commits_remain,
+        ];
+    }
+
     async fn bisect_converges_and_resets_to_original_branch() {
         let fixture = git_fixture("bisect-converge");
         let repo = fixture.repo("repo");
@@ -1087,7 +1097,6 @@ mod tests {
         assert_eq!(git(&repo, &["rev-parse", "HEAD"]), oids[4]);
     }
 
-    #[tokio::test]
     async fn bisect_takes_over_external_session_and_supports_skip_and_blocks_discard() {
         let fixture = git_fixture("bisect-external");
         let repo = fixture.repo("repo");
@@ -1164,7 +1173,6 @@ mod tests {
         assert!(still_active.active);
     }
 
-    #[tokio::test]
     async fn bisect_start_rejects_dirty_same_commit_reversed_range_and_stale() {
         let fixture = git_fixture("bisect-guards");
         let repo = fixture.repo("repo");
@@ -1231,7 +1239,6 @@ mod tests {
         assert!(!state.active);
     }
 
-    #[tokio::test]
     async fn bisect_mark_handles_exit_code_2_when_only_skipped_commits_remain() {
         let fixture = git_fixture("bisect-only-skipped");
         let repo = fixture.repo("repo");

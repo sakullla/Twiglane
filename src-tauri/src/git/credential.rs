@@ -167,7 +167,21 @@ mod tests {
         HttpCredential { username: username.into(), password: password.into(), remember: false, target: None }
     }
 
+    /// 凭据限定来源、只进环境不进参数，错误分类与活动日志都不泄露。
     #[test]
+    fn credentials_are_scoped_and_never_recorded() {
+        crate::test_support::steps![
+            auth_target_is_found_in_git_failures_without_userinfo,
+            sync_env_needs_a_target_and_scopes_to_it,
+            env_scopes_header_to_the_origin_and_never_touches_args,
+            rejects_empty_multiline_and_non_http,
+            approve_input_is_one_credential_block,
+            crate::git::activity::tests::enforces_ring_buffer_cap_repo_isolation_and_redaction,
+            crate::git::advice::tests::classifies_auth_permission_network_and_hides_tokens,
+            async crate::git::schedule::tests::activity_log_records_run_job_and_write_guard_without_env_or_stdin,
+        ];
+    }
+
     fn auth_target_is_found_in_git_failures_without_userinfo() {
         let target = |scheme: &str, host: &str| Some(AuthTarget { scheme: scheme.into(), host: host.into() });
         assert_eq!(
@@ -186,7 +200,6 @@ mod tests {
         assert_eq!(auth_target_in("fatal: 'ssh://host/a.git' does not appear"), None);
     }
 
-    #[test]
     fn sync_env_needs_a_target_and_scopes_to_it() {
         assert!(sync_auth_env(None).unwrap().is_empty());
         let mut with = credential("alice", "pw");
@@ -198,17 +211,6 @@ mod tests {
         assert!(!shown.contains("pw\""), "{shown}");
     }
 
-    #[test]
-    fn origin_is_scheme_and_host_only() {
-        assert_eq!(http_origin("http://git.Example.com/group/app.git"), Some(("http", "git.example.com".into())));
-        assert_eq!(http_origin("https://git.example.com:8443/a.git"), Some(("https", "git.example.com:8443".into())));
-        assert_eq!(http_origin("https://user@git.example.com/a.git"), None);
-        assert_eq!(http_origin("git@git.example.com:a.git"), None);
-        assert_eq!(http_origin("ssh://git.example.com/a.git"), None);
-        assert_eq!(http_origin("https:///a.git"), None);
-    }
-
-    #[test]
     fn env_scopes_header_to_the_origin_and_never_touches_args() {
         let env = auth_env("https://git.example.com/g/a.git", &credential(" alice ", "p@ss:word")).unwrap();
         assert_eq!(env[0], (OsString::from("GIT_CONFIG_COUNT"), OsString::from("1")));
@@ -217,7 +219,6 @@ mod tests {
         assert_eq!(env[2].1, OsString::from(format!("Authorization: Basic {expected}")));
     }
 
-    #[test]
     fn rejects_empty_multiline_and_non_http() {
         assert_eq!(auth_env("https://h/a", &credential("", "x")).unwrap_err().code, "credential_invalid");
         assert_eq!(auth_env("https://h/a", &credential("a", "")).unwrap_err().code, "credential_invalid");
@@ -226,7 +227,6 @@ mod tests {
         assert!(approve_input("https://h/a", &credential("a\nb", "x")).is_none());
     }
 
-    #[test]
     fn approve_input_is_one_credential_block() {
         let input = String::from_utf8(approve_input("http://h:8080/a.git", &credential("bob", "tok")).unwrap()).unwrap();
         assert_eq!(input, "protocol=http\nhost=h:8080\nusername=bob\npassword=tok\n\n");

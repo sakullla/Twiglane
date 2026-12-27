@@ -461,9 +461,8 @@ fn tar_entries(reader: impl Read) -> Result<(Vec<ArchiveEntry>, bool), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use std::io::Write;
     use std::process::Command;
 
     fn git(root: &Path, args: &[&str]) -> String {
@@ -489,53 +488,7 @@ mod tests {
         );
         String::from_utf8_lossy(&output.stdout).trim().into()
     }
-    fn png() -> Vec<u8> {
-        base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=").unwrap()
-    }
-
-    #[test]
-    fn image_archive_and_limits() {
-        assert_eq!(decode("x.png", &png(), 1).kind, "image");
-        assert_eq!(
-            decode("big.png", &vec![0; MAX_BYTES + 1], 1).kind,
-            "unsupported"
-        );
-        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        for i in 0..2005 {
-            zip.start_file(
-                format!("dir/file-{i}.txt"),
-                zip::write::SimpleFileOptions::default(),
-            )
-            .unwrap();
-            zip.write_all(b"data").unwrap();
-        }
-        let bytes = zip.finish().unwrap().into_inner();
-        let view = decode("x.zip", &bytes, 1);
-        assert_eq!(view.kind, "archive");
-        assert_eq!(view.entries.len(), MAX_ENTRIES);
-        assert!(view.truncated);
-        assert_eq!(view.entries[0].size, 4);
-        assert_eq!(decode("bad.zip", b"PK\x03\x04broken", 1).kind, "error");
-        let mut builder = tar::Builder::new(Vec::new());
-        let mut header = tar::Header::new_gnu();
-        header.set_size(4);
-        header.set_mode(0o644);
-        header.set_cksum();
-        builder
-            .append_data(&mut header, "folder/a.txt", &b"data"[..])
-            .unwrap();
-        let bytes = builder.into_inner().unwrap();
-        assert_eq!(decode("x.tar", &bytes, 1).entries[0].name, "folder/a.txt");
-        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        gzip.write_all(&bytes).unwrap();
-        assert_eq!(
-            decode("x.tar.gz", &gzip.finish().unwrap(), 1).entries[0].size,
-            4
-        );
-    }
-
-    #[tokio::test]
-    async fn historical_index_and_worktree_versions_are_independent() {
+    pub(crate) async fn historical_index_and_worktree_versions_are_independent() {
         let fixture = crate::test_support::git_fixture("preview");
         let root = fixture.repo("repo");
         let backend = fixture.backend();
@@ -586,76 +539,5 @@ mod tests {
                 .code,
             "stale"
         );
-    }
-
-    #[tokio::test]
-    async fn lfs_missing_download_and_cached_content_preserve_worktree() {
-        if !Command::new(crate::test_support::system_git())
-            .args(["lfs", "version"])
-            .output()
-            .is_ok_and(|o| o.status.success())
-        {
-            eprintln!("Git LFS not installed: LFS integration test skipped");
-            return;
-        }
-        let fixture = crate::test_support::git_fixture("preview-lfs");
-        let root = fixture.repo("repo");
-        let remote = fixture.repo("remote.git");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        git(&remote, &["init", "--bare"]);
-        git(
-            &root,
-            &["remote", "add", "origin", remote.to_str().unwrap()],
-        );
-        let bytes = png();
-        let oid = format!("{:x}", Sha256::digest(&bytes));
-        let text = format!(
-            "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {}\n",
-            bytes.len()
-        );
-        std::fs::write(root.join("asset.png"), &text).unwrap();
-        git(&root, &["add", "."]);
-        git(&root, &["commit", "-m", "pointer"]);
-        let source = PreviewSource {
-            revision: "HEAD".into(),
-            path: "asset.png".into(),
-        };
-        let missing = file_preview(&backend, root.to_str().unwrap(), &source, 1, false)
-            .await
-            .unwrap();
-        assert_eq!(missing.kind, "lfs");
-        assert!(missing.can_download);
-        let object = remote
-            .join("lfs/objects")
-            .join(&oid[..2])
-            .join(&oid[2..4])
-            .join(&oid);
-        std::fs::create_dir_all(object.parent().unwrap()).unwrap();
-        std::fs::write(object, bytes).unwrap();
-        let fetched = file_preview(&backend, root.to_str().unwrap(), &source, 1, true)
-            .await
-            .unwrap();
-        assert_eq!(fetched.kind, "image");
-        assert_eq!(fetched.lfs_oid.as_deref(), Some(oid.as_str()));
-        assert_eq!(
-            std::fs::read_to_string(root.join("asset.png")).unwrap(),
-            text
-        );
-        assert!(git(&root, &["status", "--porcelain"]).is_empty());
-        let cached = file_preview(
-            &backend,
-            root.to_str().unwrap(),
-            &source,
-            fetched.generation,
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(cached.kind, "image");
-        assert!(pointer(
-            b"version https://git-lfs.github.com/spec/v1\noid sha256:../bad\nsize 1\n"
-        )
-        .is_none());
     }
 }

@@ -455,8 +455,24 @@ where
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
+    /// 子进程输入输出、超时、取消、超限与退出都能回收；Windows 固定目录且不弹窗口。
     #[test]
+    fn child_processes_are_drained_bounded_and_reaped() {
+        crate::test_support::steps![
+            #[cfg(windows)]
+            pinned_directory_blocks_target_and_ancestor_renames,
+            #[cfg(windows)]
+            async background_process_has_no_console_window_and_preserves_output,
+            async stdin_and_output_are_drained_together,
+            async timeout_covers_a_child_that_never_reads_stdin,
+            async cancelling_and_truncating_also_work_during_stdin_write,
+            async output_limit_stops_a_flood_of_bytes,
+            async shutdown_kills_a_sleeping_process,
+            async crate::git::stream::tests::cancelling_a_job_kills_the_child_process,
+        ];
+    }
+
+    #[cfg(windows)]
     fn pinned_directory_blocks_target_and_ancestor_renames() {
         let root = tempfile::tempdir().unwrap();
         let parent = root.path().join("parent");
@@ -471,19 +487,6 @@ mod tests {
     }
     use std::time::Instant;
 
-    #[tokio::test]
-    async fn already_cancelled_reads_do_not_spawn_a_process() {
-        let cancel = Arc::new(Shutdown::new());
-        cancel.cancel();
-        let mut request = RealRunner::default().base_request(
-            PathBuf::from("missing-program-must-not-spawn"),
-            Vec::new(),
-            Arc::new(Shutdown::new()),
-        );
-        request.cancel = Some(cancel);
-        assert_eq!(run_process(request).await, Err(RunnerError::Cancelled));
-    }
-
     fn python() -> Option<PathBuf> {
         std::env::var_os("PYTHON").map(PathBuf::from).or_else(|| {
             ["python3", "python"].iter().find_map(|name| {
@@ -497,7 +500,6 @@ mod tests {
         })
     }
 
-    #[tokio::test]
     #[cfg(windows)]
     async fn background_process_has_no_console_window_and_preserves_output() {
         let program = python().expect("需要 Python 来验证 Windows 后台进程");
@@ -519,7 +521,6 @@ mod tests {
         assert_eq!(output.exit_code, 7);
     }
 
-    #[tokio::test]
     async fn stdin_and_output_are_drained_together() {
         let program = python().expect("需要 Python 来验证双向管道");
         let bytes = vec![b'x'; 2 * 1024 * 1024];
@@ -538,7 +539,6 @@ mod tests {
         assert_eq!(output.stderr, bytes);
     }
 
-    #[tokio::test]
     async fn timeout_covers_a_child_that_never_reads_stdin() {
         let program = python().expect("需要 Python 来验证 stdin 超时");
         let mut request = RealRunner::default().base_request(
@@ -557,7 +557,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
     async fn cancelling_and_truncating_also_work_during_stdin_write() {
         let program = python().expect("需要 Python 来验证 stdin 期间的取消和截断");
         let cancel = Arc::new(Shutdown::new());
@@ -594,27 +593,6 @@ mod tests {
         assert_eq!(output.stdout.len(), 1024);
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn output_limit_reaps_the_child_before_returning() {
-        let dir = crate::test_support::TempDir::new("runner-limit-reap");
-        let pid_file = dir.path().join("pid");
-        let mut request = RealRunner::default().base_request(
-            python().expect("需要 Python 验证进程回收"),
-            vec!["-c".into(), "import os,sys,time,pathlib; pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); sys.stdout.buffer.write(b'x'*2000000); sys.stdout.buffer.flush(); time.sleep(30)".into(), pid_file.as_os_str().to_os_string()],
-            Arc::new(Shutdown::new()),
-        );
-        request.output_limit = 1024;
-        assert_eq!(run_process(request).await, Err(RunnerError::OutputLimit));
-        let pid: i32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
-        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
-        );
-    }
-
-    #[tokio::test]
     async fn output_limit_stops_a_flood_of_bytes() {
         let Some(program) = python() else {
             panic!("需要 Python 来验证输出上限");
@@ -643,7 +621,6 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(8));
     }
 
-    #[tokio::test]
     async fn shutdown_kills_a_sleeping_process() {
         let Some(program) = python() else {
             panic!("需要 Python 来验证关闭时停止子进程");

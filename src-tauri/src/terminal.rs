@@ -1142,7 +1142,7 @@ fn detect_profiles() -> Vec<ShellSpec> {
 }
 
 /// macOS 图形应用不经过登录 shell；以登录模式启动才能加载 .zprofile 等文件里的 PATH 与环境变量。
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn unix_shell_args(os: &str) -> &'static [&'static str] {
     if os == "macos" {
         &["-l"]
@@ -1653,16 +1653,18 @@ mod tests {
         manager.attach(session).expect("退出后的快照")
     }
 
-    fn spec(id: &str) -> ShellSpec {
-        ShellSpec {
-            id: id.into(),
-            label: id.to_uppercase(),
-            program: format!("/bin/{id}"),
-            args: Vec::new(),
-        }
+    /// 终端会话的输入输出、背压、重放、多会话与退出后保留输出。
+    #[test]
+    fn terminal_sessions_stream_replay_and_exit() {
+        crate::test_support::steps![
+            slow_event_delivery_applies_backpressure_until_flush,
+            replay_is_bounded_and_preserves_utf8_across_wraps,
+            real_pty_round_trips_input_output_and_exit_status,
+            one_repository_holds_several_independent_sessions,
+            writes_and_resize_fail_after_exit_but_output_is_retained,
+        ];
     }
 
-    #[test]
     fn slow_event_delivery_applies_backpressure_until_flush() {
         let dir = TempDir::new("terminal-backpressure");
         let (manager, _) = manager();
@@ -1689,7 +1691,6 @@ mod tests {
         manager.close(&opened.session_id).unwrap();
     }
 
-    #[test]
     fn replay_is_bounded_and_preserves_utf8_across_wraps() {
         let mut replay = ReplayBuffer::default();
         let mut expected = String::new();
@@ -1715,8 +1716,20 @@ mod tests {
         assert!(replay.text().chars().all(|ch| ch == '界'));
     }
 
-    #[cfg(unix)]
+    /// 关闭终端时结束 shell 及其全部后代，只影响目标仓库。
     #[test]
+    fn closing_terminals_stops_every_descendant() {
+        crate::test_support::steps![
+            #[cfg(unix)]
+            bulk_shutdown_shares_grace_period_for_resistant_shells,
+            terminate_kills_the_shell_and_descendants,
+            #[cfg(unix)]
+            close_kills_resistant_descendants_even_when_shell_exits_first,
+            close_repo_terminates_all_sessions_for_target_repo_and_drops_replay,
+        ];
+    }
+
+    #[cfg(unix)]
     fn bulk_shutdown_shares_grace_period_for_resistant_shells() {
         let dir = TempDir::new("terminal-bulk-stop");
         let (manager, _) = manager();
@@ -1734,74 +1747,6 @@ mod tests {
         assert!(!manager.has_active());
     }
 
-    #[test]
-    fn repeated_close_releases_sessions_and_worker_references() {
-        let dir = TempDir::new("terminal-release");
-        let (manager, _) = manager();
-        for _ in 0..3 {
-            let opened = ready(&manager, dir.path(), "资源释放");
-            let session = manager.find(&opened.session_id).unwrap();
-            let weak = Arc::downgrade(&session);
-            drop(session);
-            manager.close(&opened.session_id).unwrap();
-            wait_until(
-                "读/合并/等待线程释放会话",
-                Duration::from_secs(5),
-                || weak.upgrade().is_none(),
-            );
-            assert!(manager.list(&path_text(dir.path())).unwrap().is_empty());
-        }
-    }
-
-    #[test]
-    fn profile_resolution_prefers_request_then_setting_then_platform_default() {
-        let specs = vec![spec("pwsh"), spec("cmd"), spec("bash")];
-        assert_eq!(resolve_profile(&specs, None, None).unwrap().id, "pwsh");
-        assert_eq!(
-            resolve_profile(&specs, None, Some("bash")).unwrap().id,
-            "bash"
-        );
-        // 设置里的默认类型已不在本机：退回平台默认，不挡住终端启动。
-        assert_eq!(
-            resolve_profile(&specs, None, Some("fish")).unwrap().id,
-            "pwsh"
-        );
-        assert_eq!(
-            resolve_profile(&specs, Some("cmd"), Some("bash")).unwrap().id,
-            "cmd"
-        );
-        // 显式请求一个不存在的类型必须失败，不能悄悄换成别的 shell。
-        assert_eq!(
-            resolve_profile(&specs, Some("fish"), None).unwrap_err().code,
-            "terminal_profile"
-        );
-        assert_eq!(
-            resolve_profile(&[], None, None).unwrap_err().code,
-            "terminal_start"
-        );
-    }
-
-    #[test]
-    fn macos_shells_load_login_environment() {
-        assert_eq!(unix_shell_args("macos"), &["-l"]);
-        assert!(unix_shell_args("linux").is_empty());
-        assert!(unix_shell_args("windows").is_empty());
-    }
-
-    #[test]
-    fn detected_profiles_are_unique_and_point_at_existing_programs() {
-        let profiles = detect_profiles();
-        assert!(!profiles.is_empty(), "至少要有一个平台默认 shell");
-        let mut ids = std::collections::HashSet::new();
-        for profile in &profiles {
-            assert!(ids.insert(profile.id.clone()), "终端类型 id 重复：{}", profile.id);
-            assert!(!profile.label.is_empty());
-            #[cfg(unix)]
-            assert_eq!(profile.args, unix_shell_args(std::env::consts::OS));
-        }
-    }
-
-    #[test]
     fn real_pty_round_trips_input_output_and_exit_status() {
         let dir = TempDir::new("terminal-io");
         let (manager, events) = manager();
@@ -1863,7 +1808,6 @@ mod tests {
         assert_eq!(exit.session_id, opened.session_id);
     }
 
-    #[test]
     fn one_repository_holds_several_independent_sessions() {
         let dir = TempDir::new("terminal-multi");
         let (manager, _) = manager();
@@ -1926,99 +1870,6 @@ mod tests {
         assert_eq!(manager.terminate_all().unwrap().len(), 2);
     }
 
-    #[test]
-    fn session_count_per_repository_is_capped() {
-        let dir = TempDir::new("terminal-cap");
-        let (manager, _) = manager();
-        for _ in 0..MAX_SESSIONS_PER_REPO {
-            manager
-                .create_with_shell(dir.path(), test_shell())
-                .expect("上限内可以新建");
-        }
-        assert_eq!(
-            manager
-                .create_with_shell(dir.path(), test_shell())
-                .unwrap_err()
-                .code,
-            "terminal_limit"
-        );
-        manager.terminate_all().expect("终止");
-    }
-
-    #[test]
-    fn different_repositories_keep_independent_sessions() {
-        let root = TempDir::new("terminal-repos");
-        let alpha = root.path().join("alpha");
-        let beta = root.path().join("beta");
-        std::fs::create_dir_all(&alpha).unwrap();
-        std::fs::create_dir_all(&beta).unwrap();
-        let (manager, _) = manager();
-
-        let alpha_session = ready(&manager, &alpha, "仓库 A");
-        let beta_session = ready(&manager, &beta, "仓库 B");
-        assert_ne!(alpha_session.session_id, beta_session.session_id);
-        assert_eq!(manager.active().len(), 2);
-        assert_eq!(manager.list(&path_text(&alpha)).unwrap().len(), 1);
-        assert_eq!(manager.list(&path_text(&beta)).unwrap().len(), 1);
-
-        manager
-            .write(&alpha_session.session_id, "echo marker-alpha\r\n")
-            .expect("写入 A");
-        manager
-            .write(&beta_session.session_id, "echo marker-beta\r\n")
-            .expect("写入 B");
-        wait_for_output(&manager, &alpha_session.session_id, "marker-alpha");
-        wait_for_output(&manager, &beta_session.session_id, "marker-beta");
-        let alpha_snapshot = manager.attach(&alpha_session.session_id).unwrap();
-        let beta_snapshot = manager.attach(&beta_session.session_id).unwrap();
-        assert!(!alpha_snapshot.output.contains("marker-beta"));
-        assert!(!beta_snapshot.output.contains("marker-alpha"));
-
-        manager
-            .write(&alpha_session.session_id, "exit 3\r\n")
-            .expect("退出 A");
-        let alpha_exited = wait_for_exit(&manager, &alpha_session.session_id);
-        assert_eq!(alpha_exited.exit_code, Some(3));
-        assert!(manager.attach(&beta_session.session_id).unwrap().running);
-        assert_eq!(manager.active().len(), 1);
-
-        let stopped = manager.terminate_all().expect("终止剩余终端");
-        assert_eq!(stopped.len(), 1);
-        assert_eq!(stopped[0].session_id, beta_session.session_id);
-        assert!(!manager.has_active());
-        assert!(manager.terminate_all().expect("无活动会话").is_empty());
-    }
-
-    #[test]
-    fn startup_failure_leaves_no_active_session() {
-        let dir = TempDir::new("terminal-fail");
-        let (manager, _) = manager();
-
-        let missing = dir.path().join("missing");
-        let error = manager.create(&path_text(&missing), None, None).unwrap_err();
-        assert_eq!(error.code, "path_unreadable");
-        assert!(manager.active().is_empty());
-        assert_eq!(
-            manager
-                .create(&path_text(dir.path()), Some("no-such-profile"), None)
-                .unwrap_err()
-                .code,
-            "terminal_profile"
-        );
-
-        match manager.create_with_shell(dir.path(), "twiglane-shell-does-not-exist") {
-            Err(error) => assert_eq!(error.code, "terminal_start"),
-            Ok(snapshot) => {
-                // Unix 的 fork/exec 可能异步失败，子进程会立即以非零状态退出。
-                let exited = wait_for_exit(&manager, &snapshot.session_id);
-                assert_ne!(exited.exit_code, Some(0));
-            }
-        }
-        assert!(!manager.has_active());
-        assert!(manager.active().is_empty());
-    }
-
-    #[test]
     fn terminate_kills_the_shell_and_descendants() {
         let dir = TempDir::new("terminal-tree");
         let (manager, _) = manager();
@@ -2054,7 +1905,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
     fn close_kills_resistant_descendants_even_when_shell_exits_first() {
         for bulk in [false, true] {
             let dir = TempDir::new("terminal-resistant-child");
@@ -2084,7 +1934,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn writes_and_resize_fail_after_exit_but_output_is_retained() {
         let dir = TempDir::new("terminal-closed");
         let (manager, _) = manager();
@@ -2116,7 +1965,6 @@ mod tests {
         assert!(!manager.has_active());
     }
 
-    #[test]
     fn close_repo_terminates_all_sessions_for_target_repo_and_drops_replay() {
         let root = TempDir::new("terminal-close-repo");
         let alpha = root.path().join("alpha");

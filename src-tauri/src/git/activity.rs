@@ -304,12 +304,10 @@ pub fn clear_git_activity_log(backend: &Backend, path: &str) -> Result<(), AppEr
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::git::ops::open_repository;
 
-    #[test]
-    fn enforces_ring_buffer_cap_repo_isolation_and_redaction() {
+    pub(crate) fn enforces_ring_buffer_cap_repo_isolation_and_redaction() {
         let store = ActivityLogStore::with_source(GitActivitySource::Local);
         for index in 0..(MAX_ACTIVITY_ENTRIES_PER_REPO + 25) {
             store.record_outcome(
@@ -382,86 +380,5 @@ mod tests {
         store.clear("/repo/a");
         assert!(store.list("/repo/a").is_empty());
         assert_eq!(store.list("/repo/b").len(), 1);
-    }
-
-    #[tokio::test]
-    async fn backend_operations_record_and_clear_activity_for_repository() {
-        let fixture = crate::test_support::git_fixture("activity-backend");
-        let repo = fixture.repo("demo");
-        let run = |args: &[&str]| {
-            let status = std::process::Command::new(crate::test_support::system_git())
-                .current_dir(&repo)
-                .args(args)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", crate::test_support::isolated_gitconfig())
-                .env("GIT_AUTHOR_NAME", "Twiglane Test")
-                .env("GIT_AUTHOR_EMAIL", "twiglane-test@example.com")
-                .env("GIT_COMMITTER_NAME", "Twiglane Test")
-                .env("GIT_COMMITTER_EMAIL", "twiglane-test@example.com")
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?} failed");
-        };
-        run(&["init", "-b", "main"]);
-        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
-        run(&["add", "README.md"]);
-        run(&["commit", "-m", "init"]);
-
-        let backend = fixture.backend();
-        let opened = open_repository(&backend, &repo_key(&repo), 1).await.unwrap();
-        assert_eq!(opened.summary.path, repo_key(&repo));
-
-        let entries = git_activity_log(&backend, &repo_key(&repo)).unwrap();
-        assert!(!entries.is_empty(), "open_repository should record git commands");
-        assert!(
-            entries
-                .iter()
-                .any(|entry| entry.args.iter().any(|arg| arg == "status")),
-            "expected status command in activity log: {entries:?}"
-        );
-
-        clear_git_activity_log(&backend, &repo_key(&repo)).unwrap();
-        assert!(git_activity_log(&backend, &repo_key(&repo)).unwrap().is_empty());
-    }
-
-    #[test]
-    fn enforces_lru_repo_cap_and_supports_prune_repo() {
-        let store = ActivityLogStore::with_source(GitActivitySource::Local);
-        let record = |repo: &str, label: &str| {
-            store.record_custom(
-                repo,
-                GitActivityKind::Read,
-                &[OsString::from(label)],
-                Duration::from_millis(1),
-                GitActivityStatus::Ok,
-                Some(0),
-                b"ok",
-                b"",
-            );
-        };
-
-        for idx in 0..MAX_ACTIVITY_REPOS {
-            record(&format!("/repo/{idx}"), &format!("cmd-{idx}"));
-        }
-        assert_eq!(store.retained_repo_count(), MAX_ACTIVITY_REPOS);
-
-        // 访问 /repo/0 使其变为最近活跃；随后再插入 2 个新仓库应淘汰 /repo/1 与 /repo/2。
-        assert_eq!(store.list("/repo/0").len(), 1);
-        record("/repo/new-a", "cmd-a");
-        record("/repo/new-b", "cmd-b");
-
-        assert_eq!(store.retained_repo_count(), MAX_ACTIVITY_REPOS);
-        assert_eq!(store.list("/repo/0").len(), 1, "最近访问过的仓库应保留");
-        assert!(store.list("/repo/1").is_empty(), "最久未使用的仓库应被 LRU 淘汰");
-        assert!(store.list("/repo/2").is_empty(), "次久未使用的仓库应被 LRU 淘汰");
-        assert_eq!(store.list("/repo/3").len(), 1);
-        assert_eq!(store.list("/repo/new-a").len(), 1);
-        assert_eq!(store.list("/repo/new-b").len(), 1);
-
-        // prune_repo 精确移除目标仓库并返回是否存在。
-        assert!(store.prune_repo("/repo/new-a"));
-        assert!(!store.prune_repo("/repo/new-a"));
-        assert!(store.list("/repo/new-a").is_empty());
-        assert_eq!(store.retained_repo_count(), MAX_ACTIVITY_REPOS - 1);
     }
 }

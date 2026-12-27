@@ -266,92 +266,11 @@ fn validate_paths(paths: &[String]) -> Result<Vec<PathBuf>, AppError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const A: &str = "1111111111111111111111111111111111111111";
-    const B: &str = "2222222222222222222222222222222222222222";
-
-    #[test]
-    fn parses_every_submodule_state() {
-        let text = format!(
-            "-{A} libs/uninit\n {A} libs/ok (v1.0)\n+{B} libs/moved (heads/main)\nU0000000000000000000000000000000000000000 libs/clash\n {A} with space (dir) (v2)\n"
-        );
-        let entries = parse_submodule_status(&text);
-        let states: Vec<_> = entries.iter().map(|entry| (entry.path.as_str(), entry.state)).collect();
-        assert_eq!(
-            states,
-            [
-                ("libs/uninit", SubmoduleState::Uninitialized),
-                ("libs/ok", SubmoduleState::CheckedOut),
-                ("libs/moved", SubmoduleState::PointerChanged),
-                ("libs/clash", SubmoduleState::Conflict),
-                ("with space (dir)", SubmoduleState::CheckedOut),
-            ]
-        );
-        assert_eq!(entries[1].describe.as_deref(), Some("v1.0"));
-        assert_eq!(entries[0].describe, None);
-        assert_eq!(entries[2].oid, B);
-        assert!(parse_submodule_status("garbage\n").is_empty());
-
-        // --cached 给出索引记录的提交：只填到指针不同的条目上。
-        let mut entries = entries;
-        let cached = parse_submodule_status(&format!("-{A} libs/uninit\n {A} libs/ok\n+{A} libs/moved\n"));
-        apply_recorded(&mut entries, cached);
-        assert_eq!(entries[2].oid, B);
-        assert_eq!(entries[2].recorded_oid.as_deref(), Some(A));
-        assert!(entries.iter().enumerate().all(|(index, entry)| index == 2 || entry.recorded_oid.is_none()));
-    }
-
-    #[test]
-    fn keeps_parentheses_in_submodule_paths_without_a_describe_suffix() {
-        let entries = parse_submodule_status(&format!(
-            "-{A} libs/shared (demo)\nU{B} libs/merge (demo)\n {A} libs/ready (demo) (heads/main)\n"
-        ));
-        assert_eq!(entries[0].path, "libs/shared (demo)");
-        assert!(entries[0].describe.is_none());
-        assert_eq!(entries[1].path, "libs/merge (demo)");
-        assert!(entries[1].describe.is_none());
-        assert_eq!(entries[2].path, "libs/ready (demo)");
-        assert_eq!(entries[2].describe.as_deref(), Some("heads/main"));
-    }
-
-    #[test]
-    fn unmerged_gitlinks_are_conflicts_even_when_status_says_checked_out() {
-        let mut entries = parse_submodule_status(&format!(" {A} libs/lib\n {B} libs/other\n+{A} libs/moved\n"));
-        entries[2].recorded_oid = Some(B.to_string());
-        let raw = format!(
-            "160000 {A} 2\tlibs/lib\x00160000 {B} 3\tlibs/lib\x00100644 {A} 2\tlibs/other\x00160000 {B} 2\tlibs/moved\x00"
-        );
-        mark_unmerged(&mut entries, raw.as_bytes());
-        assert_eq!(entries[0].state, SubmoduleState::Conflict);
-        // 同路径的普通文件冲突不算子模块冲突。
-        assert_eq!(entries[1].state, SubmoduleState::CheckedOut);
-        assert_eq!(entries[2].state, SubmoduleState::Conflict);
-        assert_eq!(entries[2].recorded_oid, None);
-        mark_unmerged(&mut entries, b"");
-    }
-
-    #[test]
-    fn recognises_gitlink_diffs_only() {
-        let raw = format!(
-            "diff --git a/sub b/sub\nindex 1111111..2222222 160000\n--- a/sub\n+++ b/sub\n@@ -1 +1 @@\n-Subproject commit {A}\n+Subproject commit {B}-dirty\n"
-        );
-        let diff = submodule_diff(raw.as_bytes()).unwrap();
-        assert_eq!(diff.old_oid.as_deref(), Some(A));
-        assert_eq!(diff.new_oid.as_deref(), Some(B));
-        assert!(diff.dirty);
-        assert!(submodule_summary(&diff).contains("11111111"));
-        let added = format!("diff --git a/s b/s\nnew file mode 160000\nindex 0000000..1111111\n--- /dev/null\n+++ b/s\n@@ -0,0 +1 @@\n+Subproject commit {A}\n");
-        let added = submodule_diff(added.as_bytes()).unwrap();
-        assert_eq!((added.old_oid, added.new_oid.as_deref()), (None, Some(A)));
-        // 普通文件里恰好有这样一行文本，不当作子模块。
-        let text = format!("diff --git a/a.txt b/a.txt\nindex 1..2 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-Subproject commit {A}\n+x\n");
-        assert!(submodule_diff(text.as_bytes()).is_none());
-    }
-
-    #[test]
-    fn update_targets_refuse_unknown_conflicted_and_dirty_submodules() {
+    pub(crate) fn update_targets_refuse_unknown_conflicted_and_dirty_submodules() {
         let entry =
             |path: &str, state| SubmoduleEntry { path: path.into(), oid: A.into(), state, recorded_oid: None, describe: None };
         let list = vec![

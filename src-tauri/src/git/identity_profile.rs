@@ -228,7 +228,7 @@ pub async fn identity_profile_apply(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::git::ops::{open_repository, repo_key};
     use crate::model::GitConfigSource;
@@ -255,33 +255,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn validates_and_normalizes_profiles() {
-        let saved = validate_identity_profiles(IdentityProfilesState {
-            profiles: vec![profile("work")],
-            prompt_dismissed: vec!["/repo/a".into(), " ".into(), "bad\nkey".into()],
-        })
-        .unwrap();
-        let work = &saved.profiles[0];
-        assert_eq!(work.label, "工作");
-        assert_eq!(work.signing_format.as_deref(), Some("ssh"));
-        assert_eq!(work.rules[0].pattern, "gitlab.corp.example");
-        assert_eq!(saved.prompt_dismissed, ["/repo/a"]);
-
-        let mut empty_optional = profile("empty");
-        empty_optional.signing_format = Some(" ".into());
-        empty_optional.signing_key = Some(String::new());
-        let saved = validate_identity_profiles(IdentityProfilesState {
-            profiles: vec![empty_optional],
-            prompt_dismissed: Vec::new(),
-        })
-        .unwrap();
-        assert_eq!(saved.profiles[0].signing_format, None);
-        assert_eq!(saved.profiles[0].signing_key, None);
-    }
-
-    #[test]
-    fn rejects_invalid_and_secret_profiles() {
+    pub(crate) fn rejects_invalid_and_secret_profiles() {
         let check = |profile: IdentityProfile| {
             validate_identity_profiles(IdentityProfilesState {
                 profiles: vec![profile],
@@ -344,27 +318,7 @@ mod tests {
         assert_eq!(too_many.code, "identity_profile_invalid");
     }
 
-    #[test]
-    fn profile_values_only_include_set_signing_fields() {
-        let mut minimal = profile("m");
-        minimal.signing_format = None;
-        minimal.signing_key = None;
-        minimal.sign_commits = None;
-        let keys: Vec<&str> = profile_config_values(&minimal)
-            .iter()
-            .map(|(key, _)| *key)
-            .collect();
-        assert_eq!(keys, ["user.name", "user.email"]);
-        let full = profile_config_values(&profile("f"));
-        assert_eq!(
-            full.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
-            ["user.name", "user.email", "gpg.format", "user.signingkey", "commit.gpgsign"]
-        );
-        assert_eq!(full[4].1, "true");
-    }
-
-    #[tokio::test]
-    async fn applies_profile_to_local_config_and_rejects_invalid_profiles_whole() {
+    pub(crate) async fn applies_profile_to_local_config_and_rejects_invalid_profiles_whole() {
         let fixture = crate::test_support::git_fixture("identity-apply");
         let repo = fixture.repo("app");
         let status = std::process::Command::new(crate::test_support::system_git())

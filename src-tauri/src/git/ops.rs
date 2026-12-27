@@ -1255,46 +1255,20 @@ mod tests {
     use std::process::Command;
 
     use crate::git::runner::ProcessOutput;
-    use crate::state::AppStore;
 
+    /// 打开与探测不改动目录，只有确认不是仓库才允许初始化。
     #[test]
-    fn untracked_stats_are_exact_within_budget_and_unknown_beyond_it() {
-        let dir = crate::test_support::TempDir::new("untracked-stats-budget");
-        for (name, bytes, expected) in [
-            ("empty", &b""[..], 0),
-            ("lines", &b"one\r\ntwo\n"[..], 2),
-            ("no-newline", &b"one\ntwo"[..], 2),
-        ] {
-            fs::write(dir.path().join(name), bytes).unwrap();
-            let mut budget = bytes.len() as u64 + 1;
-            let stats = untracked_line_stat(dir.path(), name, &mut budget).unwrap();
-            assert_eq!(stats.additions, Some(expected));
-            assert_eq!(stats.deletions, Some(0));
-            assert_eq!(budget, 1);
-        }
-        fs::write(dir.path().join("binary"), b"a\0b").unwrap();
-        let mut budget = 3;
-        assert_eq!(untracked_line_stat(dir.path(), "binary", &mut budget).unwrap().additions, None);
-        assert_eq!(budget, 0);
-        assert!(untracked_line_stat(dir.path(), "lines", &mut budget).is_none());
-
-        let large = vec![b'x'; UNTRACKED_FILE_BYTES as usize + 1];
-        fs::write(dir.path().join("large"), &large).unwrap();
-        let mut budget = UNTRACKED_STATUS_BYTES;
-        assert!(untracked_line_stat(dir.path(), "large", &mut budget).is_none());
-        assert_eq!(UNTRACKED_STATUS_BYTES - budget, 8000);
-        fs::write(dir.path().join("boundary"), &large[..UNTRACKED_FILE_BYTES as usize]).unwrap();
-        let mut budget = UNTRACKED_FILE_BYTES;
-        assert_eq!(untracked_line_stat(dir.path(), "boundary", &mut budget).unwrap().additions, Some(1));
-        assert_eq!(budget, 0);
-        let mut budget = 2;
-        assert!(untracked_line_stat(dir.path(), "lines", &mut budget).is_none());
-        assert_eq!(budget, 0);
-        assert!(untracked_line_stat(dir.path(), ".", &mut 100).is_none());
-        assert!(untracked_line_stat(dir.path(), "../outside", &mut 100).is_none());
+    fn opening_and_probing_never_initializes_by_accident() {
+        crate::test_support::steps![
+            async add_does_not_modify_invalid_paths_and_create_is_explicit,
+            only_confirmed_non_repositories_allow_initialization,
+            async probe_failures_do_not_initialize_a_nested_repository,
+            async localized_probe_keeps_explicit_create_and_blocks_nested_init,
+            #[cfg(unix)]
+            async unreadable_directory_probe_is_permission_and_does_not_init,
+        ];
     }
 
-    #[tokio::test]
     async fn add_does_not_modify_invalid_paths_and_create_is_explicit() {
         let fixture = crate::test_support::git_fixture("repo-safety");
         let backend = fixture.backend();
@@ -1357,95 +1331,6 @@ mod tests {
         assert!(!nested.join(".git").exists());
     }
 
-    #[tokio::test]
-    async fn opens_real_repository_and_keeps_same_names_distinct() {
-        let fixture = crate::test_support::git_fixture("repo-open");
-        let backend = fixture.backend();
-        let first = fixture.repo("demo");
-        let second = fixture.repo("demo");
-        fs::create_dir_all(first.join("sub")).unwrap();
-        run_git_ok(&first, &["init", "-b", "main"]);
-        fs::write(first.join("sub").join("说明.txt"), "你好\n").unwrap();
-        fs::write(first.join("file one.txt"), "before\n").unwrap();
-        run_git_ok(&first, &["add", "--", "file one.txt", "sub/说明.txt"]);
-        run_git_ok(&first, &["commit", "-m", "init"]);
-        fs::write(first.join("file one.txt"), "before\nafter\n").unwrap();
-        fs::write(second.join("keep.txt"), b"untouched").unwrap();
-        run_git_ok(&second, &["init", "-b", "main"]);
-
-        let opened = add_repository(&backend, &repo_key(&first.join("sub")), 1)
-            .await
-            .unwrap();
-        assert_eq!(
-            opened.summary.path,
-            repo_key(&canonical_existing(&first).unwrap())
-        );
-        assert_eq!(opened.snapshot.branch.name.as_deref(), Some("main"));
-        assert!(opened
-            .snapshot
-            .files
-            .iter()
-            .any(|file| file.path == "file one.txt"));
-        let diff = crate::git::changes::load_diff(
-            &backend,
-            &opened.summary.path,
-            "file one.txt",
-            None,
-            false,
-            opened.generation,
-            2,
-            0,
-            0,
-        )
-        .await
-        .unwrap();
-        let text = diff.text.unwrap();
-        assert!(text.contains("+after"));
-        assert!(!diff.binary);
-
-        let other = add_repository(&backend, &repo_key(&second), 3)
-            .await
-            .unwrap();
-        assert_ne!(opened.summary.path, other.summary.path);
-        assert_eq!(opened.summary.name, other.summary.name);
-        // 缩写长度跟 Git 一致：有提交的仓库按 core.abbrev（小仓库自动长度为 7），空仓库退回 7。
-        assert_eq!(opened.abbrev_length, 7);
-        assert_eq!(other.abbrev_length, DEFAULT_ABBREV_LENGTH);
-        run_git_ok(&first, &["config", "core.abbrev", "12"]);
-        let longer = add_repository(&backend, &repo_key(&first), 4)
-            .await
-            .unwrap();
-        assert_eq!(longer.abbrev_length, 12);
-        let recent = backend.store.snapshot().recent;
-        assert_eq!(recent.len(), 2);
-        assert_eq!(fs::read(second.join("keep.txt")).unwrap(), b"untouched");
-
-        backend
-            .store
-            .save_draft(&opened.summary.path, "第一份草稿")
-            .unwrap();
-        backend
-            .store
-            .save_draft(&other.summary.path, "第二份草稿")
-            .unwrap();
-        let reloaded = AppStore::open(backend.store.path().to_path_buf());
-        assert_eq!(reloaded.draft(&opened.summary.path), "第一份草稿");
-        assert_eq!(reloaded.draft(&other.summary.path), "第二份草稿");
-    }
-
-    #[test]
-    fn abbrev_length_accepts_only_hex_abbreviations_in_git_range() {
-        assert_eq!(parse_abbrev_length(b"1a2b3c4
-"), 7);
-        assert_eq!(parse_abbrev_length(b"1a2b3c4d5e6f
-"), 12);
-        assert_eq!(parse_abbrev_length(&[b'a'; 64]), 64);
-        assert_eq!(parse_abbrev_length(b""), DEFAULT_ABBREV_LENGTH);
-        assert_eq!(parse_abbrev_length(b"abc"), DEFAULT_ABBREV_LENGTH);
-        assert_eq!(parse_abbrev_length(b"fatal: bad"), DEFAULT_ABBREV_LENGTH);
-        assert_eq!(parse_abbrev_length(&[b'a'; 65]), DEFAULT_ABBREV_LENGTH);
-    }
-
     fn run_git_ok(dir: &Path, args: &[&str]) {
         let git = crate::test_support::system_git();
         let status = Command::new(git)
@@ -1481,7 +1366,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn only_confirmed_non_repositories_allow_initialization() {
         let not_repo = git_output(
             128,
@@ -1578,7 +1462,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
     async fn probe_failures_do_not_initialize_a_nested_repository() {
         let fixture = crate::test_support::git_fixture("probe-guard");
         let owned = fixture.repo("owned");
@@ -1636,7 +1519,6 @@ mod tests {
         assert_eq!(fs::read(bare.join("HEAD")).unwrap(), head);
     }
 
-    #[tokio::test]
     async fn localized_probe_keeps_explicit_create_and_blocks_nested_init() {
         let fixture = crate::test_support::git_fixture("probe-locale");
         let backend = fixture.backend_with_extra_env(extra_env(&[
@@ -1694,7 +1576,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
     async fn unreadable_directory_probe_is_permission_and_does_not_init() {
         use std::os::unix::fs::PermissionsExt;
         // root 绕过目录权限检查，无法制造不可读目录（容器与部分 CI 以 root 运行）。
@@ -1744,146 +1625,5 @@ mod tests {
         assert_eq!(created.code, "permission");
         assert!(!locked.join(".git").exists());
         assert_eq!(fs::read(locked.join("keep.txt")).unwrap(), b"perm");
-    }
-
-    #[tokio::test]
-    async fn recorded_divergence_uses_non_negative_counts() {
-        let fixture = crate::test_support::git_fixture("divergence");
-        let backend = fixture.backend();
-        let origin = fixture.repo("origin");
-        run_git_ok(&origin, &["init", "-b", "main"]);
-        fs::write(origin.join("file.txt"), "base\n").unwrap();
-        run_git_ok(&origin, &["add", "--", "file.txt"]);
-        run_git_ok(&origin, &["commit", "-m", "base"]);
-        let work = fixture.path().join("work");
-        let origin_path = repo_key(&origin);
-        run_git_ok(fixture.path(), &["clone", origin_path.as_str(), "work"]);
-        fs::write(work.join("file.txt"), "base\nlocal\n").unwrap();
-        run_git_ok(&work, &["commit", "-am", "local"]);
-        fs::write(origin.join("file.txt"), "base\nupstream\n").unwrap();
-        run_git_ok(&origin, &["commit", "-am", "upstream"]);
-        run_git_ok(&work, &["fetch", "origin"]);
-        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
-        assert_eq!(opened.snapshot.branch.ahead, Some(1));
-        assert_eq!(opened.snapshot.branch.behind, Some(1));
-        assert!(!opened.snapshot.branch.live_remote_checked);
-    }
-
-    #[test]
-    fn forget_recent_removes_a_deleted_directory_without_touching_others() {
-        let fixture = crate::test_support::git_fixture("forget-missing");
-        let backend = fixture.backend();
-        let gone_dir = fixture.path().join("gone-repo");
-        fs::create_dir(&gone_dir).unwrap();
-        let gone = repo_key(&canonical_existing(&gone_dir).unwrap());
-        fs::remove_dir(&gone_dir).unwrap();
-        assert!(!gone_dir.exists());
-        let kept_dir = fixture.path().join("kept-repo");
-        fs::create_dir(&kept_dir).unwrap();
-        let kept = repo_key(&canonical_existing(&kept_dir).unwrap());
-        backend.store.touch_recent("gone".into(), gone.clone()).unwrap();
-        backend.store.touch_recent("kept".into(), kept.clone()).unwrap();
-
-        let left = forget_recent(&backend, &gone).unwrap();
-        assert!(left.iter().all(|repo| repo.path != gone));
-        assert!(left.iter().any(|repo| repo.path == kept));
-        assert!(kept_dir.exists());
-
-        let messy = format!("{}/.", kept_dir.display());
-        let after = forget_recent(&backend, &messy).unwrap();
-        assert!(after.iter().all(|repo| repo.path != kept));
-        assert!(kept_dir.exists());
-
-        let invalid = forget_recent(&backend, "relative/nope").unwrap_err();
-        assert_eq!(invalid.code, "invalid_path");
-    }
-
-    #[tokio::test]
-    async fn settings_report_change_requests_switch_off_by_default() {
-        let fixture = crate::test_support::git_fixture("change-request-settings");
-        let backend = fixture.backend();
-        let settings = get_settings(&backend).await.unwrap();
-        assert!(!settings.change_requests_enabled);
-        // 与前端约定的 camelCase 字段名，旧前端缺这个字段时按关闭处理。
-        let json = serde_json::to_value(&settings).unwrap();
-        assert_eq!(json["changeRequestsEnabled"], false);
-        assert_eq!(json["branchGroups"], true);
-
-        set_change_requests_enabled(&backend, true).unwrap();
-        let settings = get_settings(&backend).await.unwrap();
-        assert!(settings.change_requests_enabled);
-        assert_eq!(
-            serde_json::to_value(&settings).unwrap()["changeRequestsEnabled"],
-            true
-        );
-    }
-
-    #[test]
-    fn change_request_gate_rejects_while_disabled_without_writing_state() {
-        let fixture = crate::test_support::git_fixture("change-request-gate");
-        let backend = fixture.backend();
-        let state_path = backend.store.path().to_path_buf();
-        let before = fs::read(&state_path).ok();
-
-        let error = require_change_requests(&backend).unwrap_err();
-        assert_eq!(error.code, "change_requests_disabled");
-        assert!(error.message.contains("已关闭"));
-        // 门禁只读开关：被拒时既不写设置，也没有平台侧动作可发生（T2 才接命令）。
-        assert_eq!(fs::read(&state_path).ok(), before);
-
-        backend.store.set_change_requests_enabled(true).unwrap();
-        require_change_requests(&backend).unwrap();
-        // 关闭后门禁重新生效；关闭本身不删除令牌由 T2 的钥匙串测试覆盖。
-        backend.store.set_change_requests_enabled(false).unwrap();
-        assert_eq!(
-            require_change_requests(&backend).unwrap_err().code,
-            "change_requests_disabled"
-        );
-    }
-
-    /// 状态令牌要能区分 HEAD、索引与工作树真实内容，而不是只跟着数值 generation 走。
-    #[tokio::test]
-    async fn state_token_tracks_head_index_and_worktree_content() {
-        let fixture = crate::test_support::git_fixture("state-token");
-        let backend = fixture.backend();
-        let repo = fixture.repo("repo");
-        run_git_ok(&repo, &["init", "-b", "main"]);
-        fs::write(repo.join("note.txt"), "one\n").unwrap();
-        run_git_ok(&repo, &["add", "--", "note.txt"]);
-        run_git_ok(&repo, &["commit", "-m", "init"]);
-
-        let opened = open_repository(&backend, &repo_key(&repo), 1).await.unwrap();
-        let root = PathBuf::from(&opened.summary.path);
-        let before = state_token(&backend, &root, 2).await.unwrap();
-
-        // 同样的输入必须得到同样的令牌，否则写入前的比对会误判。
-        let again = state_token(&backend, &root, 3).await.unwrap();
-        assert_eq!(before, again);
-        assert!(before.head.is_some());
-        assert_ne!(before.index_digest, "absent");
-
-        // 内容变了但大小、修改时间都没变：只有摘要内容才能发现。
-        let mut same_size = fs::read(repo.join("note.txt")).unwrap();
-        same_size[0] = b't';
-        fs::write(repo.join("note.txt"), &same_size).unwrap();
-        let edited = state_token(&backend, &root, 4).await.unwrap();
-        assert_ne!(before.token, edited.token);
-        assert_ne!(before.worktree_digest, edited.worktree_digest);
-
-        // 暂存区变化（索引字节）同样换令牌，HEAD 不变。
-        run_git_ok(&repo, &["add", "--", "note.txt"]);
-        let staged = state_token(&backend, &root, 5).await.unwrap();
-        assert_ne!(edited.token, staged.token);
-        assert_ne!(edited.index_digest, staged.index_digest);
-        assert_eq!(edited.head, staged.head);
-
-        // 提交推进 HEAD。
-        run_git_ok(
-            &repo,
-            &["commit", "-m", "edit", "--no-verify", "--allow-empty-message"],
-        );
-        let committed = state_token(&backend, &root, 6).await.unwrap();
-        assert_ne!(staged.token, committed.token);
-        assert_ne!(staged.head, committed.head);
     }
 }

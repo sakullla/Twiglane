@@ -150,7 +150,18 @@ pub fn reject_secret_draft(message: &str) -> Result<(), AppError> {
 mod tests {
     use super::*;
 
+    /// 地址、令牌、私钥、Basic 与参数被隐藏，普通路径与句子保持原样。
     #[test]
+    fn secrets_are_redacted_without_hiding_ordinary_text() {
+        crate::test_support::steps![
+            redacts_url_userinfo_tokens_and_keys,
+            config_text_masks_any_http_userinfo,
+            redacts_basic_auth_headers,
+            leaves_ordinary_paths_and_sentences,
+            redacts_args_and_bounded_excerpts_safely,
+        ];
+    }
+
     fn redacts_url_userinfo_tokens_and_keys() {
         let raw = "failed https://user:ghp_abcdefghijklmnopqrstuvwxyz1234@github.com/acme/app token=supersecret Authorization: Bearer abc.def.ghi\n-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----";
         let cleaned = redact(raw);
@@ -163,7 +174,6 @@ mod tests {
         assert!(cleaned.contains("[redacted-private-key]"));
     }
 
-    #[test]
     fn config_text_masks_any_http_userinfo() {
         let bare = "https://0123456789abcdef0123456789abcdef01234567@github.com/a/b.git";
         assert_eq!(redact_config_text(bare), "https://[redacted]@github.com/a/b.git");
@@ -182,7 +192,6 @@ mod tests {
         assert_eq!(redact_config_text("ada@example.com"), "ada@example.com");
     }
 
-    #[test]
     fn redacts_basic_auth_headers() {
         let raw = "http.extraHeader=Authorization: Basic YWxpY2U6czNjcmV0LXRva2Vu failed";
         let cleaned = redact(raw);
@@ -191,14 +200,12 @@ mod tests {
         assert!(!contains_secret("basic implementation details"));
     }
 
-    #[test]
     fn leaves_ordinary_paths_and_sentences() {
         let raw = "pathspec 'src/app.ts' did not match /Users/me/project";
         assert_eq!(redact(raw), raw);
         assert!(!contains_secret("修正 token 解析逻辑"));
     }
 
-    #[test]
     fn redacts_args_and_bounded_excerpts_safely() {
         assert_eq!(
             redact_arg("http.extraHeader=X-Custom-Auth: super-secret-value"),

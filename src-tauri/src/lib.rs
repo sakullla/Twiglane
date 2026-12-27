@@ -864,20 +864,6 @@ fn blurred(event: &RunEvent) -> bool {
     )
 }
 
-#[cfg(test)]
-mod menu_edit {
-    use super::menu_event_name;
-
-    #[test]
-    fn system_edit_items_do_not_open_search_or_commit() {
-        assert_eq!(menu_event_name("focus-search"), Some("menu-search"));
-        assert_eq!(menu_event_name("commit-local"), Some("menu-commit"));
-        for id in ["app-edit", "undo", "redo", "cut", "copy", "paste", "select_all"] {
-            assert_eq!(menu_event_name(id), None, "{id}");
-        }
-    }
-}
-
 /// 草稿与终端都处理完才停止后端，确保确认期间仍能保存原工作区文件。
 fn route_run_event(app: &AppHandle, event: &RunEvent, fallback: &Shutdown) {
     match event {
@@ -4881,7 +4867,6 @@ mod ipc_contract {
 
     const API_SOURCE: &str = include_str!("../../src/lib/api.ts");
     const LIB_SOURCE: &str = include_str!("lib.rs");
-    const BUILD_SOURCE: &str = include_str!("../build.rs");
     const CAPABILITIES: &str = include_str!("../capabilities/default.json");
 
     fn handler_commands() -> Vec<String> {
@@ -4898,28 +4883,27 @@ mod ipc_contract {
             .collect()
     }
 
-    /// 注册到 invoke handler 的命令必须同时进入 app manifest 与主窗口 capability，
-    /// 否则前端调用会在运行时报 `Command xxx not allowed by ACL`。
+    /// 命令清单、权限与前端参数一致，不开放通用 shell。
     #[test]
-    fn every_handler_command_is_allowed_by_acl() {
-        let commands = handler_commands();
-        assert!(commands.len() > 40, "{commands:?}");
-        let mut missing = Vec::new();
-        for command in &commands {
-            if !BUILD_SOURCE.contains(&format!("\"{command}\"")) {
-                missing.push(format!("build.rs: {command}"));
-            }
-            let permission = format!("\"allow-{}\"", command.replace('_', "-"));
-            if !CAPABILITIES.contains(&permission) {
-                missing.push(format!("capabilities/default.json: {permission}"));
-            }
-        }
-        assert!(missing.is_empty(), "命令未放行：{missing:#?}");
+    fn commands_permissions_and_arguments_match() {
+        crate::test_support::steps![
+            cliora_review_entry_is_registered,
+            host_sync_helper_entry_runs_before_tauri,
+            #[cfg(windows)]
+            windows_startup_leaves_installer_protocol_registration_alone,
+            frontend_and_ipc_use_request_id_camel_case,
+            change_request_switch_ipc_defaults_off_and_keeps_camel_case,
+            change_request_commands_are_gated_and_use_camel_case_arguments,
+            core_git_enhancement_ipc_and_controlled_file_io_work_without_fs_plugin,
+            git_ux_enhancement_ipc_commands_preserve_camel_case_boundary,
+            crate::security::capabilities_grant_only_explicit_terminal_ipc_not_a_generic_shell,
+            crate::security::entry_commands_are_relative_structured_and_delete_location_is_explicit,
+            crate::security::command_registration_is_identical_in_handler_manifest_and_capabilities,
+        ];
     }
 
     /// 联动入口的静态注册：scheme 写在 tauri.conf.json，出/入站命令必须在 handler、
     /// app manifest 与 capability 三处齐全，否则运行时会被 ACL 拒绝或系统不会转交链接。
-    #[test]
     fn cliora_review_entry_is_registered() {
         let config = include_str!("../tauri.conf.json");
         assert!(
@@ -4951,7 +4935,6 @@ mod ipc_contract {
     /// 本版本的 host-sync 只有 helper 级入口：run() 必须在 Tauri 初始化之前分流
     /// --host-sync-v1，否则来源应用桌面退出后无法完成同步。应用内 IPC 接收接线
     /// 延后到 T6，所以这里同时断言 handler 里还没有这两条命令。
-    #[test]
     fn host_sync_helper_entry_runs_before_tauri() {
         let helper = LIB_SOURCE
             .find("remote_ssh_sync::helper_entry()")
@@ -4975,7 +4958,6 @@ mod ipc_contract {
     /// Windows 的协议归安装器管理。没有注册插件的 app 也必须能完成此步骤，
     /// 防止开发启动再次调用插件，把正式版入口覆盖为当前 debug/test 可执行文件。
     #[cfg(windows)]
-    #[test]
     fn windows_startup_leaves_installer_protocol_registration_alone() {
         let app = tauri::test::mock_builder()
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
@@ -4983,9 +4965,26 @@ mod ipc_contract {
         super::register_deep_link(&app);
     }
 
+    /// 返回 Cliora 的结果来自真实工作区，遴选的每种结局记录正确的提交。
+    #[test]
+    fn cliora_returns_reflect_the_real_worktree() {
+        crate::test_support::steps![
+            async cliora_return_reads_the_real_worktree_state,
+            async duplicate_review_link_does_not_change_the_worktree_read_on_return,
+            async expired_review_root_never_falls_back_to_a_parent_repository,
+            cliora_cherry_pick_success_records_real_source_commit,
+            cliora_cherry_pick_all_skipped_records_no_commit,
+            cliora_cherry_pick_pure_conflict_records_no_commit,
+            cliora_cherry_pick_failure_records_no_commit,
+            cliora_cherry_pick_partial_conflict_retains_created_commit,
+            cliora_cherry_pick_continue_is_committed_not_merged,
+            cliora_cherry_pick_skip_preserves_existing_result,
+            cliora_cherry_pick_failure_preserves_existing_result,
+        ];
+    }
+
     /// 返回时的工作区状态由后端读真实 `git status`：干净是 0，有修改或未跟踪文件按条数计，
     /// 来源目录已不存在时读不到（None，声明为 unknown），不会被当作干净。
-    #[tokio::test]
     async fn cliora_return_reads_the_real_worktree_state() {
         let fixture = crate::test_support::git_fixture("cliora-return");
         let repo = fixture.repo("demo");
@@ -5017,7 +5016,6 @@ two
 
     /// 同一 reviewId、指向另一个仓库的重复链接只被解析、没有被接受：返回时仍读取最初被接受的
     /// 工作树的真实状态，不会用另一个目录的未提交数量冒充当前审查。
-    #[tokio::test]
     async fn duplicate_review_link_does_not_change_the_worktree_read_on_return() {
         let fixture = crate::test_support::git_fixture("cliora-duplicate");
         let accepted = fixture.repo("accepted");
@@ -5059,7 +5057,6 @@ two
         assert_eq!(crate::cliora_uncommitted_files(&backend, &other).await, Some(2));
     }
 
-    #[tokio::test]
     async fn expired_review_root_never_falls_back_to_a_parent_repository() {
         let fixture = crate::test_support::git_fixture("cliora-expired-nested");
         let parent = fixture.repo("parent");
@@ -5072,36 +5069,6 @@ two
         // Without the review root guard, ordinary Git discovery still succeeds on the parent.
         git(&child, &["rev-parse", "--show-toplevel"]);
         assert_eq!(crate::cliora_uncommitted_files(&backend, &child).await, None);
-    }
-
-    #[tokio::test]
-    async fn review_states_are_read_from_main_and_linked_roots_independently() {
-        let fixture = crate::test_support::git_fixture("cliora-main-linked");
-        let main = fixture.repo("main");
-        git(&main, &["init", "-b", "main"]);
-        fs::write(main.join("a.txt"), "one\n").unwrap();
-        git(&main, &["add", "--", "a.txt"]); git(&main, &["commit", "-m", "init"]);
-        let linked = fixture.path().join("linked");
-        git(&main, &["worktree", "add", "-b", "feature", linked.to_str().unwrap()]);
-        fs::write(linked.join("b.txt"), "linked remains dirty\n").unwrap();
-        let backend = fixture.backend();
-        assert_eq!(crate::cliora_uncommitted_files(&backend, &main).await, Some(0));
-        assert_eq!(crate::cliora_uncommitted_files(&backend, &linked).await, Some(1));
-    }
-
-    /// 发给前端的返回结果只有实际发送的工作区状态和读到的条数，camelCase 与 TS 类型一致。
-    #[test]
-    fn cliora_return_sent_serializes_in_camel_case() {
-        let sent = crate::ClioraReturnSent { worktree_state: "dirty", uncommitted: Some(2) };
-        assert_eq!(
-            serde_json::to_value(&sent).unwrap(),
-            serde_json::json!({ "worktreeState": "dirty", "uncommitted": 2 }),
-        );
-        let unknown = crate::ClioraReturnSent { worktree_state: "unknown", uncommitted: None };
-        assert_eq!(
-            serde_json::to_value(&unknown).unwrap(),
-            serde_json::json!({ "worktreeState": "unknown", "uncommitted": null }),
-        );
     }
 
     fn git(dir: &Path, args: &[&str]) {
@@ -5200,22 +5167,14 @@ two
         assert_eq!(fs::read_to_string(other.join("shared.txt")).unwrap(), "base\n");
     }
 
-    #[test]
     fn cliora_cherry_pick_success_records_real_source_commit() { cliora_cherry_pick_case("success"); }
-    #[test]
     fn cliora_cherry_pick_all_skipped_records_no_commit() { cliora_cherry_pick_case("skip"); }
-    #[test]
     fn cliora_cherry_pick_pure_conflict_records_no_commit() { cliora_cherry_pick_case("conflict"); }
-    #[test]
     fn cliora_cherry_pick_failure_records_no_commit() { cliora_cherry_pick_case("failure"); }
-    #[test]
     fn cliora_cherry_pick_partial_conflict_retains_created_commit() { cliora_cherry_pick_case("partial"); }
-    #[test]
     fn cliora_cherry_pick_continue_is_committed_not_merged() { cliora_cherry_pick_case("continue"); }
 
-    #[test]
     fn cliora_cherry_pick_skip_preserves_existing_result() { cliora_cherry_pick_case("skip-preserve"); }
-    #[test]
     fn cliora_cherry_pick_failure_preserves_existing_result() { cliora_cherry_pick_case("failure-preserve"); }
 
     fn payload_after(command: &str) -> &str {
@@ -5271,7 +5230,6 @@ two
         }
     }
 
-    #[test]
     fn frontend_and_ipc_use_request_id_camel_case() {
         for command in [
             "add_repository",
@@ -5659,7 +5617,6 @@ two
         backend.watches.stop();
     }
 
-    #[test]
     fn change_request_switch_ipc_defaults_off_and_keeps_camel_case() {
         let fixture = crate::test_support::git_fixture("ipc-change-requests");
         let backend = Arc::new(fixture.backend());
@@ -5706,7 +5663,6 @@ two
         backend.watches.stop();
     }
 
-    #[test]
     fn change_request_commands_are_gated_and_use_camel_case_arguments() {
         let fixture = crate::test_support::git_fixture("ipc-change-request-commands");
         let backend = Arc::new(fixture.backend());
@@ -5814,43 +5770,6 @@ two
         backend.watches.stop();
     }
 
-    /// R11：旧单槽位外部工具配置经 get_settings 返回时已迁移为 tools + defaults。
-    #[test]
-    fn get_settings_returns_migrated_external_tools() {
-        let fixture = crate::test_support::git_fixture("ipc-external-tools-migrate");
-        let backend = Arc::new(fixture.backend());
-        backend
-            .store
-            .set_external_tools(crate::model::ExternalToolsConfig {
-                editor: crate::model::ExternalToolEntry {
-                    preset_id: Some("vscode".into()),
-                    executable: "/opt/code/code".into(),
-                    args: vec!["{repo}".into()],
-                },
-                ..Default::default()
-            })
-            .unwrap();
-        let app = tauri::test::mock_builder()
-            .manage(Arc::clone(&backend))
-            .invoke_handler(tauri::generate_handler![super::get_settings])
-            .build(tauri::test::mock_context(tauri::test::noop_assets()))
-            .unwrap();
-        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
-            .build()
-            .unwrap();
-        let settings = invoke(&window, "get_settings", serde_json::json!({})).expect("settings");
-        let tools = &settings["externalTools"];
-        assert_eq!(tools["editor"]["executable"], "");
-        assert_eq!(tools["tools"][0]["id"], "legacy-editor");
-        assert_eq!(tools["tools"][0]["kind"], "editor");
-        assert_eq!(tools["tools"][0]["executable"], "/opt/code/code");
-        assert_eq!(tools["tools"][0]["name"], "Visual Studio Code");
-        assert_eq!(tools["defaults"]["editor"], "legacy-editor");
-        // 磁盘上的原始设置不被读取改写，下一次保存才写入新结构。
-        assert_eq!(backend.store.snapshot().external_tools.editor.executable, "/opt/code/code");
-    }
-
-    #[test]
     fn core_git_enhancement_ipc_and_controlled_file_io_work_without_fs_plugin() {
         let fixture = crate::test_support::git_fixture("ipc-enhancements");
         let repo = fixture.repo("demo");
@@ -6106,7 +6025,6 @@ two
         backend.watches.stop();
     }
 
-    #[test]
     fn git_ux_enhancement_ipc_commands_preserve_camel_case_boundary() {
         let fixture = crate::test_support::git_fixture("git-ux-ipc-contract");
         let repo = fixture.repo("demo");

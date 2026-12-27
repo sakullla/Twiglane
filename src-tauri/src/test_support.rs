@@ -194,3 +194,72 @@ pub fn system_git() -> PathBuf {
         })
         .unwrap_or_else(|| PathBuf::from("git"))
 }
+
+/// 单个步骤的时限。等待子进程、管道或网络的步骤卡住时报告失败，而不是挂住整个测试任务。
+#[cfg(test)]
+const STEP_LIMIT: Duration = Duration::from_secs(180);
+
+/// 在独立线程里运行一个步骤，失败或超时都指出步骤名。
+#[cfg(test)]
+pub(crate) fn run_step(name: &'static str, step: impl FnOnce() + Send + 'static) {
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        // 正常结束或 panic 都会释放发送端，等待方随即得知步骤已结束。
+        let _done = done;
+        step();
+    });
+    if finished.recv_timeout(STEP_LIMIT) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+        panic!("步骤超时（{} 秒）：{name}", STEP_LIMIT.as_secs());
+    }
+    if let Err(error) = worker.join() {
+        eprintln!("失败步骤：{name}");
+        std::panic::resume_unwind(error);
+    }
+}
+
+/// 每个异步步骤使用独立的运行时，后台任务和计时器不会带到下一步。
+#[cfg(test)]
+pub(crate) fn run_async<F: std::future::Future<Output = ()>>(
+    mut runtime: tokio::runtime::Builder,
+    step: impl FnOnce() -> F,
+) {
+    runtime.enable_all().build().unwrap().block_on(step());
+}
+
+/// 依次运行同一场景的步骤。各步骤自建夹具，不共享状态，任何一步失败都会让用例失败。
+/// 前缀与 `#[tokio::test]` 的运行方式对应：`async`、`multi_thread`、`paused`。
+#[cfg(test)]
+macro_rules! steps {
+    () => {};
+    ($(#[$meta:meta])* async $step:path, $($rest:tt)*) => {
+        $crate::test_support::steps!(@run [$(#[$meta])*] $step, $crate::test_support::run_async(
+            tokio::runtime::Builder::new_current_thread(), $step));
+        $crate::test_support::steps!($($rest)*);
+    };
+    ($(#[$meta:meta])* paused $step:path, $($rest:tt)*) => {
+        $crate::test_support::steps!(@run [$(#[$meta])*] $step, $crate::test_support::run_async(
+            {
+                let mut runtime = tokio::runtime::Builder::new_current_thread();
+                runtime.start_paused(true);
+                runtime
+            }, $step));
+        $crate::test_support::steps!($($rest)*);
+    };
+    ($(#[$meta:meta])* multi_thread $step:path, $($rest:tt)*) => {
+        $crate::test_support::steps!(@run [$(#[$meta])*] $step, $crate::test_support::run_async(
+            tokio::runtime::Builder::new_multi_thread(), $step));
+        $crate::test_support::steps!($($rest)*);
+    };
+    (@run [$(#[$meta:meta])*] $step:path, $run:expr) => {
+        $(#[$meta])*
+        {
+            $crate::test_support::run_step(stringify!($step), || $run);
+        }
+    };
+    ($(#[$meta:meta])* $step:path, $($rest:tt)*) => {
+        $crate::test_support::steps!(@run [$(#[$meta])*] $step, $step());
+        $crate::test_support::steps!($($rest)*);
+    };
+}
+#[cfg(test)]
+pub(crate) use steps;

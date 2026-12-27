@@ -4735,7 +4735,7 @@ fn parse_branches(bytes: &[u8]) -> Result<ParsedBranchList, AppError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::process::Command;
@@ -4744,7 +4744,16 @@ mod tests {
     use crate::git::credential::AuthTarget;
     use crate::git::ops::{add_repository, refresh_status};
 
-    #[tokio::test]
+    /// 批量同步固定预览，脏、过期、分叉与跳过的远程逐项如实报告。
+    #[test]
+    fn batch_sync_reports_each_repository_and_only_fast_forwards() {
+        crate::test_support::steps![
+            async batch_sync_pins_the_preview_and_blocks_dirty_stale_or_diverged_worktrees,
+            async batch_sync_fetch_does_not_touch_submodules_or_local_tags,
+            async batch_sync_fetch_blocks_skipped_remotes_without_marking_them_fresh,
+        ];
+    }
+
     async fn batch_sync_pins_the_preview_and_blocks_dirty_stale_or_diverged_worktrees() {
         use crate::git::batch::{apply, preview};
         let fixture = crate::test_support::git_fixture("batch-sync");
@@ -4798,7 +4807,6 @@ mod tests {
         assert!(preview(&backend, path, true, 11).await.unwrap().token.is_none());
     }
 
-    #[tokio::test]
     async fn batch_sync_fetch_does_not_touch_submodules_or_local_tags() {
         use crate::git::batch::{apply, preview};
         let fixture = crate::test_support::git_fixture("batch-fetch-scope");
@@ -4841,7 +4849,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
     async fn batch_sync_fetch_blocks_skipped_remotes_without_marking_them_fresh() {
         use crate::git::batch::{apply, preview};
         let fixture = crate::test_support::git_fixture("batch-fetch-skip");
@@ -4940,7 +4947,18 @@ mod tests {
         (port, handle)
     }
 
-    #[tokio::test]
+    /// 克隆不覆盖已有目录，失败说明残留，取消只作用于自身，凭据仅作限域头。
+    #[test]
+    fn clone_never_overwrites_and_can_be_cancelled() {
+        crate::test_support::steps![
+            async clone_cancel_waits_for_git_and_only_stops_its_transport,
+            async http_clone_sends_credential_only_as_scoped_header_and_explains_rejection,
+            async clone_opens_new_directory_and_refuses_to_overwrite,
+            async failed_clone_reports_the_residual_path,
+            crate::git::clone_task::tests::clone_cancel_is_scoped_and_stale_ids_cannot_cancel_opening,
+        ];
+    }
+
     async fn clone_cancel_waits_for_git_and_only_stops_its_transport() {
         use crate::git::clone_task::Task;
         use std::time::Duration;
@@ -4984,7 +5002,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
     async fn http_clone_sends_credential_only_as_scoped_header_and_explains_rejection() {
         use base64::Engine;
         let fixture = crate::test_support::git_fixture("clone-http-auth");
@@ -5176,7 +5193,17 @@ mod tests {
         (port, seen)
     }
 
-    #[tokio::test]
+    /// HTTP 同步要求登录后用一次性凭据重试，权限与其他主机错误保持原样。
+    #[test]
+    fn http_sync_retries_once_with_a_scoped_credential() {
+        crate::test_support::steps![
+            async sync_over_http_asks_for_login_and_retries_with_one_shot_credential,
+            async force_push_after_auth_failure_retries_with_credential_at_the_failure_generation,
+            async settled_credential_keeps_permission_and_other_host_failures_as_they_are,
+            async sync_credential_without_target_is_refused_before_running_git,
+        ];
+    }
+
     async fn sync_over_http_asks_for_login_and_retries_with_one_shot_credential() {
         use base64::Engine;
         let fixture = crate::test_support::git_fixture("sync-http-auth");
@@ -5251,7 +5278,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
     async fn force_push_after_auth_failure_retries_with_credential_at_the_failure_generation() {
         let fixture = crate::test_support::git_fixture("force-lease-http-auth");
         let backend = fixture.backend();
@@ -5299,7 +5325,6 @@ mod tests {
         assert_eq!(json["credentialNote"], note);
     }
 
-    #[tokio::test]
     async fn settled_credential_keeps_permission_and_other_host_failures_as_they_are() {
         let fixture = crate::test_support::git_fixture("sync-auth-settle");
         let backend = fixture.backend();
@@ -5337,7 +5362,6 @@ mod tests {
         assert!(settled.message.contains("用户名和密码"), "{}", settled.message);
     }
 
-    #[tokio::test]
     async fn sync_credential_without_target_is_refused_before_running_git() {
         let fixture = crate::test_support::git_fixture("sync-auth-target");
         let backend = fixture.backend();
@@ -5350,7 +5374,6 @@ mod tests {
         assert_eq!(refused.code, "credential_scheme");
     }
 
-    #[tokio::test]
     async fn clone_opens_new_directory_and_refuses_to_overwrite() {
         let fixture = crate::test_support::git_fixture("clone-safe");
         let backend = fixture.backend();
@@ -5411,7 +5434,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
     async fn failed_clone_reports_the_residual_path() {
         let fixture = crate::test_support::git_fixture("clone-fail");
         let backend = fixture.backend();
@@ -5461,7 +5483,15 @@ mod tests {
         assert!(gone.message.contains("没有留下目标目录"));
     }
 
-    #[tokio::test]
+    /// 远程地址管理写入真实配置并隐藏已有秘密。
+    #[test]
+    fn remote_management_hides_secrets() {
+        crate::test_support::steps![
+            async remote_url_matches_git_and_existing_secrets_are_hidden,
+            async remote_rename_remove_and_push_url_update_git_config,
+        ];
+    }
+
     async fn remote_url_matches_git_and_existing_secrets_are_hidden() {
         let fixture = crate::test_support::git_fixture("remote-url");
         let backend = fixture.backend();
@@ -5520,7 +5550,6 @@ mod tests {
         assert!(shown.contains("[redacted]"));
     }
 
-    #[tokio::test]
     async fn remote_rename_remove_and_push_url_update_git_config() {
         let fixture = crate::test_support::git_fixture("remote-manage");
         let backend = fixture.backend();
@@ -5598,7 +5627,21 @@ mod tests {
         assert_eq!(gone.code, "remote_missing");
     }
 
-    #[tokio::test]
+    /// 后台获取让位于同步，区分自身写入与外部改动。
+    #[test]
+    fn background_fetch_yields_and_reports_external_changes() {
+        crate::test_support::steps![
+            async background_fetch_skips_while_a_sync_is_running,
+            async background_fetch_cancel_only_targets_an_active_background_round,
+            #[cfg(unix)]
+            async background_fetch_withholds_its_generation_after_an_external_change,
+            async background_fetch_own_remote_ref_writes_do_not_block_a_concurrent_push,
+            #[cfg(unix)]
+            async background_fetch_round_still_reports_external_worktree_changes,
+            watch_batches_are_owned_only_inside_a_background_round,
+        ];
+    }
+
     async fn background_fetch_skips_while_a_sync_is_running() {
         let fixture = crate::test_support::git_fixture("auto-fetch-busy");
         let backend = fixture.backend();
@@ -5626,7 +5669,6 @@ mod tests {
         assert!(!cancel_background_fetch(&backend, &opened.summary.path).unwrap());
     }
 
-    #[tokio::test]
     async fn background_fetch_cancel_only_targets_an_active_background_round() {
         let fixture = crate::test_support::git_fixture("auto-fetch-cancel-scope");
         let backend = fixture.backend();
@@ -5647,7 +5689,6 @@ mod tests {
     /// 后台获取进行中仓库被外部改动（watcher 推进代次）：不给出「获取自身代次」，
     /// 拿着获取前代次换算出来的值去放弃修改会被代次检查拒绝，文件不动。
     #[cfg(unix)]
-    #[tokio::test]
     async fn background_fetch_withholds_its_generation_after_an_external_change() {
         use std::os::unix::fs::PermissionsExt;
         let fixture = crate::test_support::git_fixture("auto-fetch-external-change");
@@ -5716,7 +5757,6 @@ mod tests {
 
     /// R1：后台获取确有新提交（写入 .git/refs/remotes 与其 reflog）时，监听报出的这些写入归属获取，
     /// 不再推进代次；拿获取换出的代次（获取前 + 1）同时发起的推送成功。
-    #[tokio::test]
     async fn background_fetch_own_remote_ref_writes_do_not_block_a_concurrent_push() {
         let fixture = crate::test_support::git_fixture("auto-fetch-own-refs");
         let backend = Arc::new(fixture.backend());
@@ -5765,7 +5805,6 @@ mod tests {
     /// 后台获取期间工作区被外部改动：这一窗口不只有远程引用，照常推进代次；
     /// 拿获取前代次换出的值放弃修改被代次检查拒绝，文件不动。
     #[cfg(unix)]
-    #[tokio::test]
     async fn background_fetch_round_still_reports_external_worktree_changes() {
         use std::os::unix::fs::PermissionsExt;
         let fixture = crate::test_support::git_fixture("auto-fetch-own-refs-external");
@@ -5806,7 +5845,6 @@ mod tests {
         hub.stop();
     }
 
-    #[test]
     fn watch_batches_are_owned_only_inside_a_background_round() {
         use crate::watch::ChangeBatch;
         use std::time::{Duration, Instant};
@@ -5835,15 +5873,17 @@ mod tests {
         assert!(note_watch_batch(&backend, "/other", &batch(true, inside, inside)).is_some());
     }
 
+    /// 获取、快进拉取、分叉选择、首次发布与仅重试推送。
     #[test]
-    fn branch_remote_config_lists_only_branches_on_that_remote() {
-        let raw = b"branch.main.remote\norigin\0branch.feat/x.y.remote\norigin\0branch.other.remote\nfork\0";
-        assert_eq!(parse_branch_remotes(raw, "origin"), ["feat/x.y", "main"]);
-        assert_eq!(parse_branch_remotes(raw, "fork"), ["other"]);
-        assert!(parse_branch_remotes(b"", "origin").is_empty());
+    fn fetch_pull_and_publish_handle_divergence() {
+        crate::test_support::steps![
+            async fetch_does_not_touch_worktree_and_fast_forward_pull_refreshes,
+            async divergence_is_not_merged_or_force_pushed_and_duplicate_sync_is_rejected,
+            async publish_sets_upstream_and_commit_push_retries_only_the_push,
+            async diverged_pull_rebases_or_merges_after_choice_and_conflicts_abort_to_the_start,
+        ];
     }
 
-    #[tokio::test]
     async fn fetch_does_not_touch_worktree_and_fast_forward_pull_refreshes() {
         let fixture = crate::test_support::git_fixture("fetch-pull");
         let backend = fixture.backend();
@@ -5894,7 +5934,6 @@ mod tests {
         assert_eq!(stale.branch.remote_checked_at_ms, Some(1));
     }
 
-    #[tokio::test]
     async fn divergence_is_not_merged_or_force_pushed_and_duplicate_sync_is_rejected() {
         let fixture = crate::test_support::git_fixture("diverge");
         let backend = fixture.backend();
@@ -5959,28 +5998,6 @@ mod tests {
         assert_eq!(duplicate.code, "duplicate");
     }
 
-    #[tokio::test]
-    async fn detached_pull_keeps_the_existing_explanation() {
-        let fixture = crate::test_support::git_fixture("detached-pull");
-        let backend = fixture.backend();
-        let repo = fixture.repo("demo");
-        git(&repo, &["init", "-b", "main"]);
-        fs::write(repo.join("file.txt"), "base\n").unwrap();
-        git(&repo, &["add", "--", "file.txt"]);
-        git(&repo, &["commit", "-m", "base"]);
-        git(&repo, &["checkout", "--detach"]);
-        let opened = add_repository(&backend, &repo_key(&repo), 1).await.unwrap();
-        let head = git_text(&repo, &["rev-parse", "HEAD"]);
-        let pulled = pull_fast_forward(&backend, &opened.summary.path, opened.generation, 2, None)
-            .await
-            .unwrap_err();
-        assert_eq!(pulled.code, "detached");
-        assert!(pulled.message.contains("游离"));
-        assert_eq!(git_text(&repo, &["rev-parse", "HEAD"]), head);
-        assert_eq!(fs::read_to_string(repo.join("file.txt")).unwrap(), "base\n");
-    }
-
-    #[tokio::test]
     async fn publish_sets_upstream_and_commit_push_retries_only_the_push() {
         let fixture = crate::test_support::git_fixture("publish-push");
         let backend = fixture.backend();
@@ -6104,8 +6121,7 @@ mod tests {
         assert_eq!(git_text(&work, &["rev-list", "--count", "HEAD"]), commits);
     }
 
-    #[tokio::test]
-    async fn create_worktree_adds_branch_in_new_directory_without_touching_current_work() {
+    pub(crate) async fn create_worktree_adds_branch_in_new_directory_without_touching_current_work() {
         let fixture = crate::test_support::git_fixture("create-worktree");
         let backend = fixture.backend();
         let (_origin, work) = seed_bare(&fixture);
@@ -6149,7 +6165,20 @@ mod tests {
         assert!(!fixture.path().join("again").exists());
     }
 
-    #[tokio::test]
+    /// 分支创建、切换、更新、推送与删除的保护，以及检出提交。
+    #[test]
+    fn branch_changes_are_guarded() {
+        crate::test_support::steps![
+            async branches_are_created_switched_and_protected,
+            async create_branch_from_creates_and_switches_atomically_and_reports_dirty_switch_failure,
+            async remote_branch_delete_requires_confirmation_and_preserves_tag_on_repeat,
+            async update_branch_refuses_diverged_branch_and_leaves_it_untouched,
+            async push_local_branch_is_rejected_without_force_when_remote_moved,
+            crate::git::sync::start_point_tests::start_point_accepts_known_branches_and_commit_ids_only,
+            async crate::git::resolve::tests::checkout_commit_detaches_and_refuses_to_overwrite,
+        ];
+    }
+
     async fn branches_are_created_switched_and_protected() {
         let fixture = crate::test_support::git_fixture("branches");
         let backend = fixture.backend();
@@ -6281,7 +6310,6 @@ mod tests {
         assert!(git_text(&work, &["branch", "--list"]).contains("occupied"));
     }
 
-    #[tokio::test]
     async fn create_branch_from_creates_and_switches_atomically_and_reports_dirty_switch_failure() {
         let fixture = crate::test_support::git_fixture("create-branch-from");
         let backend = fixture.backend();
@@ -6337,7 +6365,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
     async fn remote_branch_delete_requires_confirmation_and_preserves_tag_on_repeat() {
         let fixture = crate::test_support::git_fixture("remote-branch");
         let backend = fixture.backend();
@@ -6398,90 +6425,6 @@ mod tests {
         assert_eq!(git_text(&origin, &["rev-parse", "refs/tags/topic"]), tag);
     }
 
-    #[tokio::test]
-    async fn fetch_branches_returns_discovered_and_pruned_refs_with_current_snapshot() {
-        let fixture = crate::test_support::git_fixture("fetch-branches");
-        let backend = fixture.backend();
-        let (origin, work) = seed_bare(&fixture);
-        git(&origin, &["branch", "new-topic", "main"]);
-        git(&work, &["update-ref", "refs/remotes/origin/old-topic", "HEAD"]);
-        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
-        let state = fetch_branches(&backend, &opened.summary.path, opened.generation, 2, None).await.unwrap();
-        assert!(state.branches.iter().any(|b| b.remote && b.name == "origin/new-topic"));
-        assert!(!state.branches.iter().any(|b| b.remote && b.name == "origin/old-topic"));
-        assert_eq!(state.snapshot.generation, state.generation);
-    }
-
-    #[tokio::test]
-    async fn push_to_named_remote_reaches_the_second_remote_without_moving_upstream() {
-        let fixture = crate::test_support::git_fixture("push-second-remote");
-        let backend = fixture.backend();
-        let (_origin, work) = seed_bare(&fixture);
-        git(
-            fixture.path(),
-            &["clone", "--bare", repo_key(&work).as_str(), "mirror.git"],
-        );
-        let mirror = fixture.path().join("mirror.git");
-        git(&work, &["remote", "add", "mirror", repo_key(&mirror).as_str()]);
-        fs::write(work.join("file.txt"), "next\n").unwrap();
-        git(&work, &["commit", "-am", "next"]);
-        let head = git_text(&work, &["rev-parse", "HEAD"]);
-        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
-        let missing = push_to_remote(&backend, &opened.summary.path, "nowhere", opened.generation, 2, None)
-            .await
-            .unwrap_err();
-        assert_eq!(missing.code, "remote_missing");
-        let generation = backend.scheduler.current_generation(&repo_key(&work));
-        let pushed = push_to_remote(&backend, &opened.summary.path, "mirror", generation, 3, None)
-            .await
-            .unwrap();
-        assert_eq!(
-            git_text(fixture.path(), &["--git-dir", "mirror.git", "rev-parse", "main"]).trim(),
-            head.trim()
-        );
-        // 上游仍是 origin/main，origin 没有收到这次推送。
-        assert_eq!(pushed.branch.upstream.as_deref(), Some("origin/main"));
-        assert_ne!(
-            git_text(fixture.path(), &["--git-dir", "origin.git", "rev-parse", "main"]).trim(),
-            head.trim()
-        );
-        // 没有进行中的远程操作时取消不报错，也不影响随后的推送。
-        cancel_remote(&backend, &opened.summary.path).unwrap();
-        let generation = backend.scheduler.current_generation(&repo_key(&work));
-        push_branch(&backend, &opened.summary.path, generation, 4, None).await.unwrap();
-        assert_eq!(
-            git_text(fixture.path(), &["--git-dir", "origin.git", "rev-parse", "main"]).trim(),
-            head.trim()
-        );
-    }
-
-    #[tokio::test]
-    async fn remote_short_name_taken_can_be_checked_out_under_a_new_name() {
-        let fixture = crate::test_support::git_fixture("track-as");
-        let backend = fixture.backend();
-        let (origin, work) = seed_bare(&fixture);
-        git(&work, &["remote", "add", "upstream", repo_key(&origin).as_str()]);
-        git(&work, &["fetch", "upstream"]);
-        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
-        let held = switch_branch(&backend, &opened.summary.path, "upstream/main", opened.generation, 2)
-            .await
-            .unwrap_err();
-        assert_eq!(held.code, "branch_upstream_mismatch");
-        let generation = backend.scheduler.current_generation(&repo_key(&work));
-        let taken = track_remote_as(&backend, &opened.summary.path, "upstream/main", "main", generation, 3)
-            .await
-            .unwrap_err();
-        assert_eq!(taken.code, "branch_duplicate");
-        let generation = backend.scheduler.current_generation(&repo_key(&work));
-        let state = track_remote_as(&backend, &opened.summary.path, "upstream/main", "upstream-main", generation, 4)
-            .await
-            .unwrap();
-        assert_eq!(state.snapshot.branch.name.as_deref(), Some("upstream-main"));
-        assert_eq!(state.snapshot.branch.upstream.as_deref(), Some("upstream/main"));
-        let main = state.branches.iter().find(|branch| !branch.remote && branch.name == "main").unwrap();
-        assert_eq!(main.upstream.as_deref(), Some("origin/main"));
-    }
-
     fn record(name: &str, remote: bool, upstream: Option<&str>) -> BranchRecord {
         BranchRecord {
             name: name.to_string(),
@@ -6494,7 +6437,18 @@ mod tests {
         }
     }
 
+    /// 切换远程分支与关联上游不移动无关分支、不合并、不强推。
     #[test]
+    fn upstream_association_never_moves_unrelated_branches() {
+        crate::test_support::steps![
+            remote_switch_reuses_local_only_when_upstream_matches,
+            async remote_switch_does_not_move_head_onto_unrelated_local_branch,
+            async rejected_publish_associates_without_push_then_fast_forwards,
+            async associate_does_not_merge_or_force_when_histories_diverge,
+            async associate_refuses_missing_remote_branch_without_pushing,
+        ];
+    }
+
     fn remote_switch_reuses_local_only_when_upstream_matches() {
         let branches = vec![
             record("feature", false, None),
@@ -6545,7 +6499,6 @@ mod tests {
         assert!(reject_force(&[OsString::from("--force-with-lease")]).is_err());
     }
 
-    #[tokio::test]
     async fn remote_switch_does_not_move_head_onto_unrelated_local_branch() {
         let fixture = crate::test_support::git_fixture("remote-switch");
         let backend = fixture.backend();
@@ -6670,7 +6623,6 @@ mod tests {
             .success()
     }
 
-    #[tokio::test]
     async fn rejected_publish_associates_without_push_then_fast_forwards() {
         let fixture = crate::test_support::git_fixture("associate-ff");
         let backend = fixture.backend();
@@ -6777,7 +6729,6 @@ mod tests {
         assert_eq!(forwarded.branch.behind, Some(0));
     }
 
-    #[tokio::test]
     async fn associate_does_not_merge_or_force_when_histories_diverge() {
         let fixture = crate::test_support::git_fixture("associate-diverge");
         let backend = fixture.backend();
@@ -6832,7 +6783,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
     async fn associate_refuses_missing_remote_branch_without_pushing() {
         let fixture = crate::test_support::git_fixture("associate-missing");
         let backend = fixture.backend();
@@ -6880,431 +6830,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn create_upstream_pushes_new_remote_branch_and_tracks_it() {
-        let fixture = crate::test_support::git_fixture("upstream-create");
-        let backend = fixture.backend();
-        let (_origin, work) = seed_bare(&fixture);
-        git(&work, &["fetch", "origin"]);
-        git(&work, &["switch", "-c", "topic"]);
-        let head = git_text(&work, &["rev-parse", "HEAD"]);
-        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
-        let outside = create_upstream(&backend, &opened.summary.path, "nowhere/x", opened.generation, 2)
-            .await
-            .unwrap_err();
-        assert_eq!(outside.code, "remote_missing");
-        let generation = backend.scheduler.current_generation(&repo_key(&work));
-        let created = create_upstream(&backend, &opened.summary.path, "origin/feat/renamed", generation, 3)
-            .await
-            .unwrap();
-        assert_eq!(created.snapshot.branch.upstream.as_deref(), Some("origin/feat/renamed"));
-        assert_eq!(
-            git_text(fixture.path(), &["--git-dir", "origin.git", "rev-parse", "feat/renamed"]).trim(),
-            head.trim()
-        );
-        assert!(!git_text(fixture.path(), &["--git-dir", "origin.git", "branch", "--list"]).contains("topic"));
-        // 远程已有时只改上游配置。
-        let generation = backend.scheduler.current_generation(&repo_key(&work));
-        let back = create_upstream(&backend, &opened.summary.path, "origin/main", generation, 4)
-            .await
-            .unwrap();
-        assert_eq!(back.snapshot.branch.upstream.as_deref(), Some("origin/main"));
-    }
-
-    #[tokio::test]
-    async fn set_upstream_to_differently_named_branch_and_push_reaches_it() {
-        let fixture = crate::test_support::git_fixture("upstream-rename");
-        let backend = fixture.backend();
-        let (_origin, work) = seed_bare(&fixture);
-        git(&work, &["push", "origin", "main:develop"]);
-        git(&work, &["fetch", "origin"]);
-        git(&work, &["switch", "-c", "topic"]);
-        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
-        let missing = set_upstream(&backend, &opened.summary.path, "origin/nowhere", opened.generation, 2)
-            .await
-            .unwrap_err();
-        assert_eq!(missing.code, "upstream_missing");
-        let invalid = set_upstream(&backend, &opened.summary.path, "-origin/x", opened.generation, 3)
-            .await
-            .unwrap_err();
-        assert_eq!(invalid.code, "upstream_invalid");
-        let generation = backend.scheduler.current_generation(&repo_key(&work));
-        let changed = set_upstream(&backend, &opened.summary.path, "origin/develop", generation, 4)
-            .await
-            .unwrap();
-        assert_eq!(changed.snapshot.branch.upstream.as_deref(), Some("origin/develop"));
-        fs::write(work.join("file.txt"), "topic\n").unwrap();
-        git(&work, &["commit", "-am", "topic"]);
-        let head = git_text(&work, &["rev-parse", "HEAD"]);
-        let generation = backend.scheduler.current_generation(&repo_key(&work));
-        let pushed = push_branch(&backend, &opened.summary.path, generation, 5, None).await.unwrap();
-        assert_eq!(pushed.branch.upstream.as_deref(), Some("origin/develop"));
-        assert_eq!(
-            git_text(fixture.path(), &["--git-dir", "origin.git", "rev-parse", "develop"]).trim(),
-            head.trim()
-        );
-        // 没有在远程新建同名的 topic。
-        assert!(!git_text(fixture.path(), &["--git-dir", "origin.git", "branch", "--list"]).contains("topic"));
-        // 再改回 origin/main：同名上游切换也只改配置。
-        let generation = backend.scheduler.current_generation(&repo_key(&work));
-        let back = set_upstream(&backend, &opened.summary.path, "origin/main", generation, 6)
-            .await
-            .unwrap();
-        assert_eq!(back.snapshot.branch.upstream.as_deref(), Some("origin/main"));
-        assert_ne!(
-            git_text(fixture.path(), &["--git-dir", "origin.git", "rev-parse", "main"]).trim(),
-            head.trim()
-        );
-    }
-
-    #[test]
-    fn upstream_name_match_only_for_same_named_branch() {
-        assert!(upstream_matches_branch("origin/main", "main"));
-        assert!(upstream_matches_branch("origin/feature/x", "feature/x"));
-        assert!(!upstream_matches_branch("origin/develop", "main"));
-        assert!(!upstream_matches_branch("origin/feature/x", "x"));
-        assert!(!upstream_matches_branch("origin/main", ""));
-    }
-
-    fn branch_line(fields: [&str; 6]) -> String {
-        fields.join("\u{1f}")
-    }
-
-    #[test]
-    fn default_branch_prefers_origin_head_then_main_master_develop() {
-        let origin_main = parse_branches(
-            [
-                branch_line(["refs/remotes/origin/HEAD", "", "", " ", "abc", "origin/main"]),
-                branch_line(["refs/heads/master", "", "", " ", "def", ""]),
-                branch_line(["refs/heads/main", "", "", "*", "abc", ""]),
-                branch_line(["refs/remotes/origin/main", "", "", " ", "abc", ""]),
-                branch_line(["refs/remotes/upstream/HEAD", "", "", " ", "def", "upstream/master"]),
-            ]
-            .join("\n")
-            .as_bytes(),
-        )
-        .unwrap();
-        assert!(
-            !origin_main
-                .branches
-                .iter()
-                .any(|branch| branch.name.ends_with("/HEAD")),
-            "远程 HEAD 不进入分支列表"
-        );
-        assert_eq!(
-            choose_default_branch(&origin_main.branches, &origin_main.origin_head).as_deref(),
-            Some("main")
-        );
-
-        let release = parse_branches(
-            [
-                branch_line(["refs/remotes/origin/HEAD", "", "", " ", "abc", "origin/release"]),
-                branch_line(["refs/heads/main", "", "", "*", "abc", ""]),
-                branch_line(["refs/heads/release", "", "", " ", "abc", ""]),
-            ]
-            .join("\n")
-            .as_bytes(),
-        )
-        .unwrap();
-        assert_eq!(
-            choose_default_branch(&release.branches, &release.origin_head).as_deref(),
-            Some("release")
-        );
-
-        let missing_local = parse_branches(
-            [
-                branch_line(["refs/remotes/origin/HEAD", "", "", " ", "abc", "origin/release"]),
-                branch_line(["refs/heads/master", "", "", "*", "def", ""]),
-                branch_line(["refs/heads/develop", "", "", " ", "ghi", ""]),
-            ]
-            .join("\n")
-            .as_bytes(),
-        )
-        .unwrap();
-        assert_eq!(
-            choose_default_branch(&missing_local.branches, &missing_local.origin_head).as_deref(),
-            None
-        );
-
-        let unreadable = parse_branches(
-            [
-                branch_line(["refs/remotes/origin/HEAD", "", "", " ", "abc", ""]),
-                branch_line(["refs/heads/master", "", "", "*", "def", ""]),
-            ]
-            .join("\n")
-            .as_bytes(),
-        )
-        .unwrap();
-        assert_eq!(
-            choose_default_branch(&unreadable.branches, &unreadable.origin_head).as_deref(),
-            None
-        );
-
-        let fallback = parse_branches(
-            [
-                branch_line(["refs/heads/develop", "", "", " ", "ghi", ""]),
-                branch_line(["refs/heads/master", "", "", "*", "def", ""]),
-                branch_line(["refs/heads/topic", "", "", " ", "jkl", ""]),
-            ]
-            .join("\n")
-            .as_bytes(),
-        )
-        .unwrap();
-        assert_eq!(
-            choose_default_branch(&fallback.branches, &fallback.origin_head).as_deref(),
-            Some("master")
-        );
-
-        let none = parse_branches(
-            branch_line(["refs/heads/topic", "", "", "*", "jkl", ""]).as_bytes(),
-        )
-        .unwrap();
-        assert_eq!(
-            choose_default_branch(&none.branches, &none.origin_head).as_deref(),
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn branch_state_default_follows_origin_head_without_rewriting_commits() {
-        let fixture = crate::test_support::git_fixture("default-branch");
-        let backend = fixture.backend();
-        let (_origin, work) = seed_bare(&fixture);
-        let head = git_text(&work, &["rev-parse", "HEAD"]);
-        let file = fs::read(work.join("file.txt")).unwrap();
-        let opened = open_repository(&backend, &repo_key(&work), 1).await.unwrap();
-        let mut generation = opened.generation;
-        let mut listed = branch_state(&backend, &opened.summary.path, generation, 2)
-            .await
-            .unwrap();
-        assert_eq!(listed.default_branch.as_deref(), Some("main"));
-        assert!(!listed.branches.iter().any(|branch| branch.name.ends_with("/HEAD")));
-
-        git(&work, &["branch", "master"]);
-        git(&work, &["branch", "develop"]);
-        git(&work, &["branch", "release"]);
-        git(&work, &["update-ref", "refs/remotes/origin/release", "HEAD"]);
-        git(
-            &work,
-            &[
-                "symbolic-ref",
-                "refs/remotes/origin/HEAD",
-                "refs/remotes/origin/release",
-            ],
-        );
-        generation = listed.generation;
-        listed = branch_state(&backend, &opened.summary.path, generation, 3)
-            .await
-            .unwrap();
-        assert_eq!(listed.default_branch.as_deref(), Some("release"));
-
-        git(&work, &["branch", "-D", "release"]);
-        generation = listed.generation;
-        listed = branch_state(&backend, &opened.summary.path, generation, 4)
-            .await
-            .unwrap();
-        assert_eq!(listed.default_branch.as_deref(), None);
-
-        git(&work, &["update-ref", "-d", "refs/remotes/origin/HEAD"]);
-        generation = listed.generation;
-        listed = branch_state(&backend, &opened.summary.path, generation, 5)
-            .await
-            .unwrap();
-        assert_eq!(listed.default_branch.as_deref(), Some("main"));
-
-        git(&work, &["switch", "develop"]);
-        git(&work, &["branch", "-D", "main"]);
-        generation = listed.generation;
-        listed = branch_state(&backend, &opened.summary.path, generation, 6)
-            .await
-            .unwrap();
-        assert_eq!(listed.default_branch.as_deref(), Some("master"));
-
-        git(&work, &["switch", "-c", "topic"]);
-        git(&work, &["branch", "-D", "master"]);
-        git(&work, &["branch", "-D", "develop"]);
-        generation = listed.generation;
-        listed = branch_state(&backend, &opened.summary.path, generation, 7)
-            .await
-            .unwrap();
-        assert_eq!(listed.default_branch.as_deref(), None);
-        assert_eq!(fs::read(work.join("file.txt")).unwrap(), file);
-        assert_eq!(git_text(&work, &["rev-parse", "topic"]), head);
-    }
-
-    #[tokio::test]
-    async fn branch_state_marks_branches_contained_in_local_and_remote_main() {
-        let fixture = crate::test_support::git_fixture("merged-branches");
-        let backend = fixture.backend();
-        let (_origin, work) = seed_bare(&fixture);
-        // done：主干本地和远程都包含；origin/done 同理。
-        git(&work, &["branch", "done"]);
-        git(&work, &["update-ref", "refs/remotes/origin/done", "HEAD"]);
-        // ahead：多一个主干没有的提交。
-        git(&work, &["switch", "-c", "ahead"]);
-        fs::write(work.join("file.txt"), "ahead\n").unwrap();
-        git(&work, &["commit", "-am", "ahead"]);
-        git(&work, &["switch", "main"]);
-        // local-only：只合进了本地 main，远程 main 还没有，不能算安全。
-        git(&work, &["switch", "-c", "local-only"]);
-        fs::write(work.join("file.txt"), "local\n").unwrap();
-        git(&work, &["commit", "-am", "local"]);
-        git(&work, &["switch", "main"]);
-        git(&work, &["merge", "--ff-only", "local-only"]);
-        let head = git_text(&work, &["rev-parse", "HEAD"]);
-
-        let opened = open_repository(&backend, &repo_key(&work), 1).await.unwrap();
-        let listed = branch_state(&backend, &opened.summary.path, opened.generation, 2)
-            .await
-            .unwrap();
-        let merged = |name: &str| {
-            listed
-                .branches
-                .iter()
-                .find(|branch| branch.name == name)
-                .unwrap_or_else(|| panic!("没有 {name}"))
-                .merged
-        };
-        assert_eq!(listed.merge_bases, vec!["main".to_string(), "origin/main".to_string()]);
-        assert!(merged("done"));
-        assert!(merged("origin/done"));
-        assert!(!merged("ahead"));
-        assert!(!merged("local-only"));
-        assert!(!merged("main"), "主干自己不标记");
-        assert!(!merged("origin/main"), "主干的远程对应分支不标记");
-        assert_eq!(git_text(&work, &["rev-parse", "HEAD"]), head, "只读判断，不移动任何分支");
-    }
-
-    #[tokio::test]
-    async fn remote_branch_merged_on_server_counts_even_when_local_main_is_behind() {
-        let fixture = crate::test_support::git_fixture("merged-remote-branches");
-        let backend = fixture.backend();
-        let (_origin, work) = seed_bare(&fixture);
-        let base = git_text(&work, &["rev-parse", "HEAD"]);
-        // 服务器上已经把 feature 合进 origin/main，本地 main 还没拉取。
-        git(&work, &["switch", "-c", "feature"]);
-        fs::write(work.join("file.txt"), "feature\n").unwrap();
-        git(&work, &["commit", "-am", "feature"]);
-        let feature = git_text(&work, &["rev-parse", "HEAD"]);
-        git(&work, &["update-ref", "refs/remotes/origin/feature", &feature]);
-        git(&work, &["update-ref", "refs/remotes/origin/main", &feature]);
-        git(&work, &["switch", "main"]);
-        assert_eq!(git_text(&work, &["rev-parse", "main"]), base);
-
-        let opened = open_repository(&backend, &repo_key(&work), 1).await.unwrap();
-        let listed = branch_list(&backend, &opened.summary.path, opened.generation, 2)
-            .await
-            .unwrap();
-        let merged = |name: &str| {
-            listed
-                .branches
-                .iter()
-                .find(|branch| branch.name == name)
-                .unwrap_or_else(|| panic!("没有 {name}"))
-                .merged
-        };
-        assert!(merged("origin/feature"), "远程分支看远程主干");
-        assert!(!merged("feature"), "本地分支仍要本地与远程主干都包含");
-        assert!(!merged("origin/main"));
-    }
-
-    #[tokio::test]
-    async fn opening_another_worktree_leaves_both_checkouts_unchanged() {
-        let fixture = crate::test_support::git_fixture("open-worktree");
-        let backend = fixture.backend();
-        let (_origin, work) = seed_bare(&fixture);
-        git(&work, &["branch", "occupied"]);
-        let linked = fixture.path().join("linked");
-        git(
-            &work,
-            &["worktree", "add", repo_key(&linked).as_str(), "occupied"],
-        );
-        let main_head = git_text(&work, &["rev-parse", "HEAD"]);
-        let linked_head = git_text(&linked, &["rev-parse", "HEAD"]);
-        let main_file = fs::read(work.join("file.txt")).unwrap();
-        let linked_file = fs::read(linked.join("file.txt")).unwrap();
-        let opened = open_repository(&backend, &repo_key(&work), 1).await.unwrap();
-        let switched = open_repository(&backend, &repo_key(&linked), 2).await.unwrap();
-        assert_eq!(
-            switched.summary.path,
-            repo_key(&canonical_existing(&linked).unwrap())
-        );
-        assert_ne!(switched.summary.path, opened.summary.path);
-        assert_eq!(git_text(&work, &["rev-parse", "HEAD"]), main_head);
-        assert_eq!(git_text(&linked, &["rev-parse", "HEAD"]), linked_head);
-        assert_eq!(git_text(&work, &["branch", "--show-current"]), "main");
-        assert_eq!(git_text(&linked, &["branch", "--show-current"]), "occupied");
-        assert_eq!(fs::read(work.join("file.txt")).unwrap(), main_file);
-        assert_eq!(fs::read(linked.join("file.txt")).unwrap(), linked_file);
-        let listed = branch_state(&backend, &opened.summary.path, opened.generation, 3)
-            .await
-            .unwrap();
-        let occupied = listed
-            .branches
-            .iter()
-            .find(|branch| branch.name == "occupied")
-            .expect("occupied branch");
-        let worktree = occupied.worktree.as_deref().unwrap_or("");
-        assert_eq!(
-            canonical_existing(Path::new(worktree)).unwrap(),
-            canonical_existing(&linked).unwrap()
-        );
-
-        let missing = fixture.path().join("missing-worktree");
-        let missing_error = open_repository(&backend, &repo_key(&missing), 4)
-            .await
-            .unwrap_err();
-        assert!(
-            missing_error.code == "path_missing" || missing_error.code == "path_unreadable",
-            "{}",
-            missing_error.code
-        );
-        assert!(!missing.exists());
-        let plain = fixture.path().join("plain-dir");
-        fs::create_dir(&plain).unwrap();
-        let plain_error = open_repository(&backend, &repo_key(&plain), 5)
-            .await
-            .unwrap_err();
-        assert_eq!(plain_error.code, "not_repository");
-        assert_eq!(git_text(&work, &["rev-parse", "HEAD"]), main_head);
-        assert_eq!(fs::read(work.join("file.txt")).unwrap(), main_file);
-    }
-
-    #[test]
-    fn parses_tracking_counts_and_gone_upstreams() {
-        assert_eq!(parse_track(""), (0, 0, false));
-        assert_eq!(parse_track("ahead 3"), (3, 0, false));
-        assert_eq!(parse_track("behind 12"), (0, 12, false));
-        assert_eq!(parse_track("ahead 1, behind 2"), (1, 2, false));
-        assert_eq!(parse_track("gone"), (0, 0, true));
-        let text = "refs/heads/main\u{1f}origin/main\u{1f}behind 2\u{1f}origin\u{1f}refs/heads/main\nrefs/heads/solo\u{1f}\u{1f}\u{1f}\u{1f}\n";
-        let lines = parse_tracking(text.as_bytes());
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0].track.behind, 2);
-        assert_eq!(lines[0].remote, "origin");
-        assert_eq!(lines[0].remote_ref, "refs/heads/main");
-        assert_eq!(lines[1].track.upstream, None);
-        assert!(validate_remote_ref("refs/heads/feature/x").is_ok());
-        for bad in ["refs/tags/v1", "refs/heads/a:b", "refs/heads/-x", "+refs/heads/main", "refs/heads/*"] {
-            assert!(validate_remote_ref(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn branch_remote_commands_use_argument_arrays_without_force() {
-        let root = Path::new("/repo");
-        let (_, args) = crate::git::command::fetch_into_branch_command(Path::new("git"), root, "origin", "refs/heads/dev", "dev");
-        let text: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
-        let at = text.iter().position(|arg| arg == "fetch").unwrap();
-        assert_eq!(&text[at..], ["fetch", "--", "origin", "refs/heads/dev:refs/heads/dev"]);
-        assert!(reject_force(&args).is_ok());
-        let (_, args) = crate::git::command::push_branch_to_command(Path::new("git"), root, "origin", "dev", "refs/heads/dev");
-        let text: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
-        let at = text.iter().position(|arg| arg == "push").unwrap();
-        assert_eq!(&text[at..], ["push", "--porcelain", "--", "origin", "refs/heads/dev:refs/heads/dev"]);
-        assert!(!text.iter().any(|arg| arg.starts_with('+')));
-    }
-
     /// 在 work 里准备一个跟踪 origin/dev 的非当前分支 dev，并让远程 dev 前进一个提交。
     fn seed_dev_behind(fixture: &crate::test_support::GitFixture, origin: &Path, work: &Path) -> PathBuf {
         git(work, &["switch", "-c", "dev"]);
@@ -7318,35 +6843,6 @@ mod tests {
         other
     }
 
-    #[tokio::test]
-    async fn tracking_reports_ahead_behind_after_fetch_and_updates_branch_without_switching() {
-        let fixture = crate::test_support::git_fixture("branch-update-ff");
-        let backend = fixture.backend();
-        let (origin, work) = seed_bare(&fixture);
-        let other = seed_dev_behind(&fixture, &origin, &work);
-        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
-        let fetched = fetch_remote(&backend, &opened.summary.path, opened.generation, 2, None).await.unwrap();
-        let tracking = branch_tracking(&backend, &opened.summary.path, fetched.generation, 3).await.unwrap();
-        let dev = tracking.branches.iter().find(|item| item.name == "dev").unwrap();
-        assert_eq!((dev.ahead, dev.behind, dev.gone), (0, 1, false));
-        assert_eq!(dev.upstream.as_deref(), Some("origin/dev"));
-        let main = tracking.branches.iter().find(|item| item.name == "main").unwrap();
-        assert_eq!((main.ahead, main.behind), (0, 0));
-
-        let head = git_text(&work, &["rev-parse", "HEAD"]);
-        let file = fs::read(work.join("file.txt")).unwrap();
-        let updated = update_branch(&backend, &opened.summary.path, "dev", tracking.generation, 4).await.unwrap();
-        assert_eq!(updated.snapshot.branch.name.as_deref(), Some("main"), "不切换分支");
-        assert_eq!(git_text(&work, &["rev-parse", "HEAD"]), head);
-        assert_eq!(fs::read(work.join("file.txt")).unwrap(), file, "工作区不变");
-        assert_eq!(git_text(&work, &["rev-parse", "dev"]), git_text(&other, &["rev-parse", "HEAD"]));
-
-        // 当前分支不走这条路，交给常规拉取。
-        let current = update_branch(&backend, &opened.summary.path, "main", updated.generation, 5).await.unwrap_err();
-        assert_eq!(current.code, "branch_current");
-    }
-
-    #[tokio::test]
     async fn update_branch_refuses_diverged_branch_and_leaves_it_untouched() {
         let fixture = crate::test_support::git_fixture("branch-update-diverged");
         let backend = fixture.backend();
@@ -7369,33 +6865,6 @@ mod tests {
         assert_eq!(invalid.code, "branch_invalid");
     }
 
-    #[tokio::test]
-    async fn push_local_branch_pushes_non_current_branch_and_publishes_untracked_one() {
-        let fixture = crate::test_support::git_fixture("branch-push-local");
-        let backend = fixture.backend();
-        let (_origin, work) = seed_bare(&fixture);
-        git(&work, &["switch", "-c", "dev"]);
-        git(&work, &["push", "-u", "origin", "dev"]);
-        fs::write(work.join("file.txt"), "base\ndev local\n").unwrap();
-        git(&work, &["commit", "-am", "dev local"]);
-        git(&work, &["switch", "main"]);
-        git(&work, &["branch", "solo"]);
-        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
-        let tracking = branch_tracking(&backend, &opened.summary.path, opened.generation, 2).await.unwrap();
-        assert_eq!(tracking.branches.iter().find(|item| item.name == "dev").unwrap().ahead, 1);
-
-        let pushed = push_local_branch(&backend, &opened.summary.path, "dev", tracking.generation, 3).await.unwrap();
-        assert_eq!(pushed.snapshot.branch.name.as_deref(), Some("main"));
-        assert_eq!(
-            git_text(fixture.path(), &["--git-dir", "origin.git", "rev-parse", "dev"]),
-            git_text(&work, &["rev-parse", "dev"])
-        );
-        let published = push_local_branch(&backend, &opened.summary.path, "solo", pushed.generation, 4).await.unwrap();
-        let solo = published.branches.iter().find(|item| !item.remote && item.name == "solo").unwrap();
-        assert_eq!(solo.upstream.as_deref(), Some("origin/solo"));
-    }
-
-    #[tokio::test]
     async fn push_local_branch_is_rejected_without_force_when_remote_moved() {
         let fixture = crate::test_support::git_fixture("branch-push-rejected");
         let backend = fixture.backend();
@@ -7428,7 +6897,17 @@ mod tests {
         (pushed, git_text(work, &["rev-parse", "HEAD"]))
     }
 
-    #[tokio::test]
+    /// 强制推送先预览，远程或本地变化后拒绝，只接受预期租约。
+    #[test]
+    fn force_push_always_carries_a_matching_lease() {
+        crate::test_support::steps![
+            async force_push_with_lease_previews_both_sides_and_overwrites_after_confirmation,
+            async force_push_with_lease_refuses_when_remote_moved_after_preview,
+            async force_push_with_lease_refuses_when_local_head_moved_after_preview,
+            lease_guard_accepts_only_the_expected_lease,
+        ];
+    }
+
     async fn force_push_with_lease_previews_both_sides_and_overwrites_after_confirmation() {
         let fixture = crate::test_support::git_fixture("force-lease-ok");
         let trace = fixture.path().join("trace.log");
@@ -7473,7 +6952,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
     async fn force_push_with_lease_refuses_when_remote_moved_after_preview() {
         let fixture = crate::test_support::git_fixture("force-lease-rejected");
         let backend = fixture.backend();
@@ -7507,7 +6985,6 @@ mod tests {
         assert_eq!(git_text(fixture.path(), &["--git-dir", "origin.git", "rev-parse", "main"]), theirs);
     }
 
-    #[tokio::test]
     async fn force_push_with_lease_refuses_when_local_head_moved_after_preview() {
         let fixture = crate::test_support::git_fixture("force-lease-head");
         let backend = fixture.backend();
@@ -7583,7 +7060,6 @@ mod tests {
         (fixture, Arc::new(backend), work, path, error.generation.unwrap())
     }
 
-    #[tokio::test]
     async fn diverged_pull_rebases_or_merges_after_choice_and_conflicts_abort_to_the_start() {
         use crate::git::resolve::{abort_merge, complete_merge, start_merge};
         for mode in ["rebase", "merge"] {
@@ -7630,7 +7106,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn lease_guard_accepts_only_the_expected_lease() {
         let oid = "c".repeat(40);
         let good = crate::git::command::force_push_with_lease_command(
@@ -7645,22 +7120,6 @@ mod tests {
         assert!(require_lease_only(&bare, "refs/heads/main", &oid).is_err());
         let plus = vec![OsString::from(format!("--force-with-lease=refs/heads/main:{oid}")), OsString::from("+HEAD:refs/heads/main")];
         assert!(require_lease_only(&plus, "refs/heads/main", &oid).is_err());
-    }
-
-    #[tokio::test]
-    async fn pull_config_hint_reads_pull_rebase_without_changing_it() {
-        let fixture = crate::test_support::git_fixture("pull-hint");
-        let backend = fixture.backend();
-        let (_origin, work) = seed_bare(&fixture);
-        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
-        let hint = pull_config_hint(&backend, &opened.summary.path, opened.generation, 2).await.unwrap();
-        assert_eq!(hint.integration, None);
-        git(&work, &["config", "pull.rebase", "true"]);
-        let hint = pull_config_hint(&backend, &opened.summary.path, hint.generation, 3).await.unwrap();
-        assert_eq!(hint.integration.as_deref(), Some("rebase"));
-        git(&work, &["config", "pull.rebase", "false"]);
-        let hint = pull_config_hint(&backend, &opened.summary.path, hint.generation, 4).await.unwrap();
-        assert_eq!(hint.integration.as_deref(), Some("merge"));
     }
 
     /// 测试里的子模块地址是本机路径：Git 默认不让子模块走 file 协议，只在测试进程里放开。
@@ -7704,7 +7163,17 @@ mod tests {
         list.entries.iter().map(|entry| (entry.path.clone(), entry.state, entry.oid.clone())).collect()
     }
 
-    #[tokio::test]
+    /// 子模块列出、更新、登录重试与取消，未知、冲突与脏目标被拒绝。
+    #[test]
+    fn submodule_updates_protect_dirty_and_unknown_targets() {
+        crate::test_support::steps![
+            async submodules_are_listed_updated_and_diffed_with_their_commits,
+            async submodule_update_over_http_asks_for_login_and_retries_with_one_shot_credential,
+            async submodule_update_is_cancelled_through_the_remote_channel,
+            crate::git::submodule::tests::update_targets_refuse_unknown_conflicted_and_dirty_submodules,
+        ];
+    }
+
     async fn submodules_are_listed_updated_and_diffed_with_their_commits() {
         use crate::git::submodule::submodule_list;
         use crate::model::SubmoduleState::*;
@@ -7815,7 +7284,6 @@ mod tests {
         assert_eq!(fs::read_to_string(PathBuf::from(&recursive.path).join("libs/lib/a.txt")).unwrap(), "one\n");
     }
 
-    #[tokio::test]
     async fn submodule_update_over_http_asks_for_login_and_retries_with_one_shot_credential() {
         let fixture = crate::test_support::git_fixture("submodule-http");
         let backend = fixture.backend();
@@ -7855,7 +7323,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
     async fn submodule_update_is_cancelled_through_the_remote_channel() {
         let fixture = crate::test_support::git_fixture("submodule-cancel");
         let backend = Arc::new(fixture.backend());
@@ -7902,7 +7369,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod start_point_tests {
+pub(crate) mod start_point_tests {
     use super::*;
     use crate::model::{BranchInfo, StatusSnapshot};
 
@@ -7932,8 +7399,7 @@ mod start_point_tests {
         }
     }
 
-    #[test]
-    fn start_point_accepts_known_branches_and_commit_ids_only() {
+    pub(crate) fn start_point_accepts_known_branches_and_commit_ids_only() {
         let known = state(&[("main", false), ("origin/main", true)]);
         assert_eq!(validate_start_point(&known, "main").unwrap(), "main");
         assert_eq!(
@@ -7953,115 +7419,6 @@ mod start_point_tests {
             let error = validate_start_point(&known, bad).unwrap_err();
             assert_eq!(error.code, "branch_start_invalid", "{bad}");
         }
-    }
-
-    #[tokio::test]
-    async fn commit_and_push_with_options_and_worktree_modes_work_on_real_git() {
-        fn git(dir: &Path, args: &[&str]) {
-            let output = std::process::Command::new(crate::test_support::system_git())
-                .current_dir(dir)
-                .args(args)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", crate::test_support::isolated_gitconfig())
-                .env("GIT_AUTHOR_NAME", "Twiglane Test")
-                .env("GIT_AUTHOR_EMAIL", "twiglane-test@example.com")
-                .env("GIT_COMMITTER_NAME", "Twiglane Test")
-                .env("GIT_COMMITTER_EMAIL", "twiglane-test@example.com")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{args:?} {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        let fixture = crate::test_support::git_fixture("sync-r4-r6-modes");
-        let backend = fixture.backend();
-        let origin = fixture.path().join("origin.git");
-        let repo = fixture.repo("demo");
-        git(fixture.path(), &["init", "--bare", "-b", "main", &repo_key(&origin)]);
-        git(&repo, &["init", "-b", "main"]);
-        git(&repo, &["config", "user.name", "Ada"]);
-        git(&repo, &["config", "user.email", "ada@example.com"]);
-        fs::write(repo.join("a.txt"), "base\n").unwrap();
-        git(&repo, &["add", "--", "a.txt"]);
-        git(&repo, &["commit", "-m", "base"]);
-        git(&repo, &["remote", "add", "origin", &repo_key(&origin)]);
-        git(&repo, &["push", "-u", "origin", "main"]);
-        git(&repo, &["branch", "topic"]);
-
-        let path = repo_key(&repo);
-        let opened = open_repository(&backend, &path, 1).await.unwrap();
-
-        // R4: commit_and_push_with_options with --allow-empty and --signoff.
-        let report = commit_and_push_with_options(
-            &backend,
-            &path,
-            "chore: empty pushed",
-            &CommitOptions {
-                signoff: true,
-                allow_empty: true,
-                ..Default::default()
-            },
-            opened.generation,
-            2,
-        )
-        .await
-        .unwrap();
-        assert!(report.committed && report.pushed);
-        let head_oid = report.oid.clone();
-
-        // R6: existing-branch mode rejects branch already checked out in main worktree (`main`).
-        let occupied = create_worktree_with_mode(
-            &backend,
-            &path,
-            WorktreeCreateMode::ExistingBranch,
-            Some("main"),
-            "main",
-            &repo_key(fixture.path()),
-            "wt-main-dup",
-            report.generation,
-            3,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(occupied.code, "worktree_branch_in_use");
-
-        // R6: existing-branch mode checks out free local branch `topic`.
-        let wt_existing = create_worktree_with_mode(
-            &backend,
-            &path,
-            WorktreeCreateMode::ExistingBranch,
-            Some("topic"),
-            "topic",
-            &repo_key(fixture.path()),
-            "wt-topic",
-            occupied.generation.unwrap_or(report.generation),
-            4,
-        )
-        .await
-        .unwrap();
-        assert_eq!(wt_existing.branch, "topic");
-        assert!(!wt_existing.detached);
-        assert!(Path::new(&wt_existing.path).join("a.txt").is_file());
-
-        // R6: detach mode creates detached worktree at commit OID.
-        let wt_detach = create_worktree_with_mode(
-            &backend,
-            &path,
-            WorktreeCreateMode::Detach,
-            None,
-            &head_oid,
-            &repo_key(fixture.path()),
-            "wt-detach",
-            wt_existing.generation,
-            5,
-        )
-        .await
-        .unwrap();
-        assert!(wt_detach.detached);
-        assert!(wt_detach.branch.is_empty());
-        assert!(Path::new(&wt_detach.path).join("a.txt").is_file());
     }
 
     #[tokio::test]

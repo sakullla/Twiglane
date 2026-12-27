@@ -91,7 +91,7 @@ pub(crate) fn install(dir: &Path, password: &str) -> Result<Askpass, AppError> {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn answer(script: &Path, prompt: &str, secret: &Path, host: &str) -> std::process::Output {
@@ -104,8 +104,7 @@ mod tests {
             .expect("askpass script runs")
     }
 
-    #[test]
-    fn answers_only_prompts_naming_the_bound_host() {
+    pub(crate) fn answers_only_prompts_naming_the_bound_host() {
         let dir = tempfile::tempdir().unwrap();
         let askpass = install(dir.path(), "s3cret").unwrap();
         let host = "build.example.com";
@@ -151,8 +150,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn secret_file_is_private_and_removed_with_the_directory() {
+    pub(crate) fn secret_file_is_private_and_removed_with_the_directory() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();

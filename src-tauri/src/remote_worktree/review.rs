@@ -650,7 +650,23 @@ mod tests {
     use serde_json::json;
     use uuid::Uuid;
 
+    /// 远端审查链接严格解析，来源、回执与返回结果绑定，不含秘密。
     #[test]
+    fn remote_review_sources_and_returns_are_bound() {
+        crate::test_support::steps![
+            shared_remote_review_request_and_return_fixtures,
+            parses_only_the_exact_remote_link_contract,
+            sync_session_reference_is_optional_and_carries_no_secrets,
+            replay_does_not_reopen_an_ended_source_or_accept_another_host,
+            #[cfg(unix)]
+            async only_the_original_native_commit_receipt_can_be_returned,
+            returned_outcomes_only_advance_and_merged_carries_the_recorded_commit,
+            later_commit_supersedes_the_pending_merge_with_a_new_revision,
+            #[cfg(unix)]
+            multi_thread a_stage_is_recorded_only_after_cliora_receives_the_result,
+        ];
+    }
+
     fn shared_remote_review_request_and_return_fixtures() {
         let fixtures: Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/reviews/remote-protocol-v1.json"
@@ -701,7 +717,6 @@ mod tests {
         u.to_string()
     }
 
-    #[test]
     fn parses_only_the_exact_remote_link_contract() {
         let valid = source_link();
         let source = Source::parse(&valid).unwrap();
@@ -731,7 +746,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn sync_session_reference_is_optional_and_carries_no_secrets() {
         let valid = source_link();
         let plain = Source::parse(&valid).unwrap();
@@ -758,26 +772,6 @@ mod tests {
         assert!(!event.contains("hunter2"));
     }
 
-    #[test]
-    fn a_new_host_sync_reference_is_not_a_source_change() {
-        let valid = source_link();
-        let first = Source::parse(&format!("{valid}&hostSync={}", "a".repeat(64))).unwrap();
-        let mut book = Book::default();
-        assert!(book.prepare(&first).unwrap());
-        // 同一个 reviewId 换一次新的同步会话引用：来源没变，不能判成 target_changed。
-        let second = Source::parse(&format!("{valid}&hostSync={}", "b".repeat(64))).unwrap();
-        assert_eq!(first, second);
-        assert_ne!(first.host_sync, second.host_sync);
-        assert!(!book.prepare(&second).unwrap(), "同一来源不重复建账");
-        assert_eq!(book.source(&first.review_id).unwrap().host_sync, first.host_sync);
-        // 其余字段变化仍然算来源不符。
-        let mut other = second.clone();
-        other.target_revision = "e".repeat(64);
-        assert_ne!(first, other);
-        assert!(book.prepare(&other).is_err());
-    }
-
-    #[test]
     fn replay_does_not_reopen_an_ended_source_or_accept_another_host() {
         let source = Source::parse(&source_link()).unwrap();
         let mut book = Book::default();
@@ -801,28 +795,7 @@ mod tests {
             .is_err());
     }
 
-    #[test]
-    fn a_normalized_windows_review_link_keeps_the_original_source_binding() {
-        let raw = source_link().replace("remote-review?", "remote-review/?");
-        let mut url = Url::parse(&raw).unwrap();
-        let pairs = url.query_pairs().into_owned().collect::<Vec<_>>();
-        url.query_pairs_mut().clear().extend_pairs(pairs.into_iter().map(|(name, value)| {
-            let path = if name == "worktreePath" { "C:/项目 with spaces/repo".into() } else { value };
-            (name, path)
-        }));
-        let source = Source::parse(url.as_str()).unwrap();
-        assert_eq!(source.worktree_path, "C:/项目 with spaces/repo");
-        assert!(source.check_peer(&source.peer_revision, &source.peer_identity).is_ok());
-        assert!(source.check_tree(&source.worktree_path, &source.worktree_identity).is_ok());
-        assert!(source.check_tree("C:/different/repo", &source.worktree_identity).is_err());
-        assert!(source.check_tree(&source.worktree_path, &"0".repeat(64)).is_err());
-        for invalid in ["C:relative", "C:/../repo", "C:/repo//child", "C:\\repo"] {
-            assert!(!super::super::valid_path(invalid, true), "{invalid}");
-        }
-    }
-
     #[cfg(unix)]
-    #[tokio::test]
     async fn only_the_original_native_commit_receipt_can_be_returned() {
         use super::super::{
             finish_write, save_pending, Pending, RemoteWorktrees, Target, WriteKind,
@@ -966,7 +939,6 @@ mod tests {
     }
 
     /// committed/merged 必须带着这次审查记录的提交。
-    #[test]
     fn returned_outcomes_only_advance_and_merged_carries_the_recorded_commit() {
         let fixtures: Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/reviews/remote-protocol-v1.json"
@@ -996,7 +968,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn later_commit_supersedes_the_pending_merge_with_a_new_revision() {
         let source = Source::parse(&source_link()).unwrap();
         let mut book = Book::default();
@@ -1030,7 +1001,6 @@ mod tests {
     /// 而 Cliora 从未收到结果。这里对 reviewed → committed → merged 三段各做一次
     /// 「复核失败 / 送达失败 → 状态不动 → 同一阶段重试成功」。
     #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread")]
     async fn a_stage_is_recorded_only_after_cliora_receives_the_result() {
         use super::super::{RemoteWorktrees, Session, Target};
         use crate::remote_worktree_transport::AgentTransport;

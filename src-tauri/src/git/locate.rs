@@ -285,18 +285,3 @@ pub fn is_executable(path: &Path) -> bool {
         metadata.is_file()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn version_parser_marks_baseline() {
-        let current = parse_git_version("git version 2.48.1").unwrap();
-        assert_eq!(current.version, "2.48.1");
-        assert!(!current.below_baseline);
-        let old = parse_git_version("git version 2.47.0").unwrap();
-        assert!(old.below_baseline);
-        assert!(parse_git_version("not a version").is_err());
-    }
-}

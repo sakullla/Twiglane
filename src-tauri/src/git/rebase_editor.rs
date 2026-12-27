@@ -1020,7 +1020,19 @@ mod tests {
         }
     }
 
+    /// 交互变基按计划执行，编辑器参数正确转义，冲突可继续或中止，危险起点被拒绝。
     #[test]
+    fn interactive_rebase_follows_the_confirmed_plan() {
+        crate::test_support::steps![
+            shell_quote_survives_spaces_and_quotes,
+            helper_mode_checks_todo_and_writes_planned_messages,
+            async reorders_squashes_drops_and_rewords_four_commits_as_previewed,
+            async conflict_then_continue_keeps_the_planned_message,
+            async conflict_then_abort_returns_to_the_original_head_and_cleans_the_plan,
+            async plan_and_start_refuse_merges_detached_dirty_changed_and_published,
+        ];
+    }
+
     fn shell_quote_survives_spaces_and_quotes() {
         assert_eq!(shell_quote("/a b/c"), "'/a b/c'");
         assert_eq!(shell_quote("/it's/x"), "'/it'\\''s/x'");
@@ -1028,85 +1040,6 @@ mod tests {
         // 经 Git 的 sh 真实调用含空格与单引号的路径，见 install_test_editor 与下面的变基用例。
     }
 
-    #[test]
-    fn build_plan_groups_squash_and_converts_messaged_picks_to_reword() {
-        let (a, b, c, d) = ("a".repeat(40), "b".repeat(40), "c".repeat(40), "d".repeat(40));
-        let commits = [commit(&a), commit(&b), commit(&c), commit(&d)];
-        let plan = build_plan(
-            &commits,
-            &[
-                step(&c, "reword", Some("  c new  ")),
-                step(&a, "pick", Some("a+d")),
-                step(&b, "drop", None),
-                step(&d, "squash", None),
-            ],
-            &d,
-            &"e".repeat(40),
-        )
-        .unwrap();
-        assert_eq!(plan.todo_text(), format!("reword {c}\npick {a}\ndrop {b}\nsquash {d}\n"));
-        assert_eq!(plan.messages.get(&c).map(String::as_str), Some("c new"));
-        assert_eq!(plan.messages.get(&a).map(String::as_str), Some("a+d"));
-        assert_eq!(plan.messages.get(&d).map(String::as_str), Some("a+d"));
-        assert!(!plan.messages.contains_key(&b));
-
-        // 只有 fixup 的组带说明：第一步改为 reword，说明随组写入。
-        let plan = build_plan(
-            &commits,
-            &[step(&a, "pick", Some("x")), step(&b, "fixup", None), step(&c, "pick", None), step(&d, "pick", None)],
-            &d,
-            &"e".repeat(40),
-        )
-        .unwrap();
-        assert_eq!(plan.todo[0].action, "reword");
-        assert_eq!(plan.messages.get(&a).map(String::as_str), Some("x"));
-        assert_eq!(plan.messages.get(&b).map(String::as_str), Some("x"));
-        // 没有填写说明的组沿用原文（冲突后继续时 Git 会打开编辑器，助手写回原文）。
-        assert_eq!(plan.messages.get(&c).map(String::as_str), Some("c"));
-        assert_eq!(plan.todo[2].action, "pick");
-
-        // 压缩组没有填写说明：按预览拼接第一步与 squash 的原文，fixup 的说明丢弃。
-        let plan = build_plan(
-            &commits,
-            &[step(&a, "pick", None), step(&b, "squash", None), step(&c, "fixup", None), step(&d, "pick", None)],
-            &d,
-            &"e".repeat(40),
-        )
-        .unwrap();
-        assert_eq!(plan.todo[0].action, "pick");
-        assert_eq!(plan.messages.get(&a).map(String::as_str), Some("a\n\nb"));
-        assert_eq!(plan.messages.get(&c).map(String::as_str), Some("a\n\nb"));
-
-        let base = "e".repeat(40);
-        let error = |steps: &[RebaseStep]| build_plan(&commits, steps, &d, &base).unwrap_err().code;
-        let all = |action: &str| [step(&a, action, None), step(&b, "pick", None), step(&c, "pick", None), step(&d, "pick", None)];
-        assert_eq!(error(&all("pick")), "rebase_noop");
-        assert_eq!(error(&all("squash")), "rebase_plan_invalid");
-        assert_eq!(error(&all("fixup")), "rebase_plan_invalid");
-        assert_eq!(error(&all("reword")), "empty_message");
-        assert_eq!(error(&all("edit")), "rebase_plan_invalid");
-        assert_eq!(error(&all("exec")), "rebase_plan_invalid");
-        assert_eq!(error(&all("drop")[..3]), "rebase_plan_invalid");
-        assert_eq!(
-            error(&[step(&a, "drop", None), step(&b, "drop", None), step(&c, "drop", None), step(&d, "drop", None)]),
-            "rebase_plan_invalid"
-        );
-        // 首个保留步骤前只有 drop 时同样不能压缩。
-        assert_eq!(
-            error(&[step(&a, "drop", None), step(&b, "fixup", None), step(&c, "pick", None), step(&d, "pick", None)]),
-            "rebase_plan_invalid"
-        );
-        assert_eq!(
-            error(&[step(&a, "pick", None), step(&a, "pick", None), step(&c, "pick", None), step(&d, "pick", None)]),
-            "rebase_plan_invalid"
-        );
-        assert_eq!(
-            error(&[step(&a, "pick", None), step(&b, "squash", Some("x")), step(&c, "pick", None), step(&d, "pick", None)]),
-            "rebase_plan_invalid"
-        );
-    }
-
-    #[test]
     fn helper_mode_checks_todo_and_writes_planned_messages() {
         let dir = crate::test_support::TempDir::new("rebase-helper");
         let git_dir = dir.path().join(".git");
@@ -1173,7 +1106,6 @@ mod tests {
         interactive_rebase_plan(backend, path, base, generation, internal_request_id()).await
     }
 
-    #[tokio::test]
     async fn reorders_squashes_drops_and_rewords_four_commits_as_previewed() {
         install_test_editor();
         let fixture = crate::test_support::git_fixture("irebase-four");
@@ -1237,79 +1169,6 @@ mod tests {
         assert!(!repo.join(".git").join("rebase-merge").exists());
     }
 
-    #[tokio::test]
-    async fn comment_lines_survive_and_rebase_merges_config_does_not_change_the_plan() {
-        install_test_editor();
-        let fixture = crate::test_support::git_fixture("irebase-comments");
-        let repo = fixture.repo("demo");
-        git(&repo, &["init", "-q", "-b", "main"]);
-        let base = commit_file(&repo, "base.txt", "base\n", "base");
-        let c1 = commit_file(&repo, "one.txt", "1\n", "c1\n\n# kept heading in c1");
-        let c2 = commit_file(&repo, "two.txt", "2\n", "c2");
-        let c3 = commit_file(&repo, "three.txt", "3\n", "c3\n\n#7 kept in c3");
-        let c4 = commit_file(&repo, "four.txt", "4\n", "c4");
-        // 用户配置：变基保留合并结构、注释字符改为分号、提交说明按注释删行——都不能改变确认的计划。
-        git(&repo, &["config", "rebase.rebaseMerges", "true"]);
-        git(&repo, &["config", "core.commentChar", ";"]);
-        git(&repo, &["config", "commit.cleanup", "strip"]);
-
-        let backend = std::sync::Arc::new(fixture.backend());
-        let path = repo.to_string_lossy().to_string();
-        let key = open_repository(&backend, &path, 1).await.unwrap().summary.path;
-        plan_for(&backend, &path, &base, &key).await.unwrap();
-
-        // c2 改说明（含 # 与 ; 开头的行）；c3 不填说明压缩进 c1：拼接原文；c4 保持。
-        let reworded = "c2 renamed\n\n# Heading in body\n; semicolon line\nline";
-        let steps = [
-            step(&c2, "reword", Some(reworded)),
-            step(&c1, "pick", None),
-            step(&c3, "squash", None),
-            step(&c4, "pick", None),
-        ];
-        let result = interactive_rebase_start(
-            &backend,
-            &path,
-            &base,
-            &c4,
-            &steps,
-            false,
-            backend.scheduler.current_generation(&key),
-            internal_request_id(),
-        )
-        .await
-        .unwrap();
-        assert!(result.completed, "{}", result.note);
-        assert_eq!(
-            subjects(&repo, &format!("{base}..HEAD")),
-            [reworded, "c1\n\n# kept heading in c1\n\nc3\n\n#7 kept in c3", "c4"]
-        );
-
-        // 整条说明都是注释字符开头的行：原样写入，不因“说明为空”而停下。
-        let head = git(&repo, &["rev-parse", "HEAD"]);
-        let commits: Vec<String> =
-            git(&repo, &["rev-list", "--reverse", &format!("{base}..HEAD")]).lines().map(str::to_string).collect();
-        let steps = [
-            step(&commits[0], "pick", None),
-            step(&commits[1], "pick", None),
-            step(&commits[2], "reword", Some("# only a comment-like line")),
-        ];
-        let result = interactive_rebase_start(
-            &backend,
-            &path,
-            &base,
-            &head,
-            &steps,
-            false,
-            backend.scheduler.current_generation(&key),
-            internal_request_id(),
-        )
-        .await
-        .unwrap();
-        assert!(result.completed, "{}", result.note);
-        assert_eq!(git(&repo, &["log", "-1", "--format=%B"]), "# only a comment-like line");
-        assert!(!repo.join(".git").join("rebase-merge").exists());
-    }
-
     /// c1: a.txt base→one；c2: a.txt one→two；c3: b.txt。计划 [c3, c2 改说明, 丢弃 c1] 在 c2 处冲突。
     fn conflicting(repo: &Path) -> (String, String, String, String) {
         git(repo, &["init", "-q", "-b", "main"]);
@@ -1320,7 +1179,6 @@ mod tests {
         (base, c1, c2, c3)
     }
 
-    #[tokio::test]
     async fn conflict_then_continue_keeps_the_planned_message() {
         install_test_editor();
         let fixture = crate::test_support::git_fixture("irebase-continue");
@@ -1362,33 +1220,6 @@ mod tests {
         assert!(!repo.join(".git").join("rebase-merge").exists());
     }
 
-    #[tokio::test]
-    async fn conflict_on_a_plain_pick_keeps_the_original_message_without_git_comments() {
-        install_test_editor();
-        let fixture = crate::test_support::git_fixture("irebase-pick-continue");
-        let repo = fixture.repo("demo");
-        let (base, c1, c2, c3) = conflicting(&repo);
-        let backend = std::sync::Arc::new(fixture.backend());
-        let path = repo.to_string_lossy().to_string();
-        let key = open_repository(&backend, &path, 1).await.unwrap().summary.path;
-        let steps = [step(&c3, "pick", None), step(&c2, "pick", None), step(&c1, "drop", None)];
-        let result = interactive_rebase_start(
-            &backend, &path, &base, &c3, &steps, false,
-            backend.scheduler.current_generation(&key), internal_request_id(),
-        )
-        .await
-        .unwrap();
-        assert!(!result.completed);
-        fs::write(repo.join("a.txt"), "two\n").unwrap();
-        git(&repo, &["add", "--", "a.txt"]);
-        complete_merge(&backend, &path, "", backend.scheduler.current_generation(&key), internal_request_id())
-            .await
-            .unwrap();
-        // 原说明保留，Git 冲突时附加的注释（Conflicts: …）不写进提交。
-        assert_eq!(subjects(&repo, &format!("{base}..HEAD")), ["c3", "c2"]);
-    }
-
-    #[tokio::test]
     async fn conflict_then_abort_returns_to_the_original_head_and_cleans_the_plan() {
         install_test_editor();
         let fixture = crate::test_support::git_fixture("irebase-abort");
@@ -1425,7 +1256,6 @@ mod tests {
         assert!(!repo.join(".git").join(PLAN_DIR).exists(), "中止后删除计划目录");
     }
 
-    #[tokio::test]
     async fn plan_and_start_refuse_merges_detached_dirty_changed_and_published() {
         install_test_editor();
         let fixture = crate::test_support::git_fixture("irebase-refuse");

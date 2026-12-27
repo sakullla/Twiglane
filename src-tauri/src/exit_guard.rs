@@ -139,11 +139,10 @@ pub(crate) fn window_exit_guard<R: Runtime>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{Answer, Phase};
 
-    #[test]
-    fn repeated_close_and_quit_share_request_but_late_answers_are_invalid() {
+    pub(crate) fn repeated_close_and_quit_share_request_but_late_answers_are_invalid() {
         let mut phase = Phase::default();
         assert_eq!(phase.request(false), None);
         phase.answer(Answer::Ready, None, false).unwrap();

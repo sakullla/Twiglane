@@ -894,7 +894,21 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
-    #[tokio::test]
+    /// 工作区创建、锁定、清理与删除：核对原目标，保留分支与相邻工作区。
+    #[test]
+    fn worktree_creation_lock_and_removal_are_guarded() {
+        crate::test_support::steps![
+            async anchored_removal_does_not_follow_a_replacement_worktree,
+            async removes_clean_linked_worktree_and_keeps_branch,
+            async removal_can_also_delete_merged_local_and_remote_branches,
+            async locked_worktree_is_refused_even_with_force,
+            async worktree_lock_unlock_and_prune_preview_execute_on_real_git,
+            async removes_missing_linked_worktree_with_main_path_and_keeps_siblings_and_branch,
+            async refuses_missing_worktree_when_unregistered_or_locked,
+            async crate::git::sync::tests::create_worktree_adds_branch_in_new_directory_without_touching_current_work,
+        ];
+    }
+
     async fn anchored_removal_does_not_follow_a_replacement_worktree() {
         let fixture = crate::test_support::git_fixture("wt-remove-replaced");
         let backend = fixture.backend();
@@ -939,7 +953,6 @@ mod tests {
         assert_eq!(fs::read_to_string(other.join("kept.txt")).unwrap(), "foreign data\n");
     }
 
-    #[tokio::test]
     async fn removes_clean_linked_worktree_and_keeps_branch() {
         let fixture = crate::test_support::git_fixture("wt-remove");
         let backend = fixture.backend();
@@ -973,7 +986,6 @@ mod tests {
         assert!(!git(&main, &["worktree", "list"]).contains("linked"));
     }
 
-    #[tokio::test]
     async fn removal_can_also_delete_merged_local_and_remote_branches() {
         let fixture = crate::test_support::git_fixture("wt-remove-branches");
         let backend = fixture.backend();
@@ -1017,7 +1029,6 @@ mod tests {
         assert_eq!(git(&main, &["branch", "--list", "wip"]), "wip");
     }
 
-    #[tokio::test]
     async fn locked_worktree_is_refused_even_with_force() {
         let fixture = crate::test_support::git_fixture("wt-locked");
         let backend = fixture.backend();
@@ -1034,7 +1045,6 @@ mod tests {
         assert!(linked.join("a.txt").exists());
     }
 
-    #[tokio::test]
     async fn worktree_lock_unlock_and_prune_preview_execute_on_real_git() {
         let fixture = crate::test_support::git_fixture("wt-r6-lock-prune");
         let backend = fixture.backend();
@@ -1131,7 +1141,6 @@ mod tests {
         assert!(after.entries.is_empty());
     }
 
-    #[tokio::test]
     async fn removes_missing_linked_worktree_with_main_path_and_keeps_siblings_and_branch() {
         let fixture = crate::test_support::git_fixture("wt-remove-missing-single");
         let backend = fixture.backend();
@@ -1175,7 +1184,6 @@ mod tests {
         assert_eq!(git(&main, &["branch", "--list", "feat-two"]), "feat-two");
     }
 
-    #[tokio::test]
     async fn refuses_missing_worktree_when_unregistered_or_locked() {
         let fixture = crate::test_support::git_fixture("wt-remove-missing-refused");
         let backend = fixture.backend();

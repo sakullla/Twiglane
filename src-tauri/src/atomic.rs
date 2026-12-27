@@ -218,7 +218,18 @@ fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    /// 原子写入要么完整替换，要么保留原文件且不留临时文件。
     #[test]
+    fn atomic_writes_replace_fully_or_leave_no_trace() {
+        crate::test_support::steps![
+            replaces_existing_file_and_removes_temp,
+            failed_replace_drops_temp_only_while_the_original_still_exists,
+            streaming_file_replaces_target_only_on_commit,
+            streaming_file_dropped_without_commit_leaves_no_trace,
+            streaming_file_failures_leave_no_trace,
+        ];
+    }
+
     fn replaces_existing_file_and_removes_temp() {
         let dir = crate::test_support::TempDir::new("atomic");
         let path = dir.path().join("state.json");
@@ -233,7 +244,6 @@ mod tests {
         assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
-    #[test]
     fn failed_replace_drops_temp_only_while_the_original_still_exists() {
         let dir = crate::test_support::TempDir::new("atomic-failed-replace");
         let target = dir.path().join("note.txt");
@@ -273,7 +283,6 @@ mod tests {
             .collect()
     }
 
-    #[test]
     fn streaming_file_replaces_target_only_on_commit() {
         let dir = crate::test_support::TempDir::new("atomic-streaming");
         let target = dir.path().join("CHANGELOG.md");
@@ -300,7 +309,6 @@ mod tests {
         assert!(temp_leftovers(dir.path()).is_empty());
     }
 
-    #[test]
     fn streaming_file_dropped_without_commit_leaves_no_trace() {
         let dir = crate::test_support::TempDir::new("atomic-streaming-cancel");
         let existing = dir.path().join("existing.md");
@@ -320,7 +328,6 @@ mod tests {
         assert!(temp_leftovers(dir.path()).is_empty());
     }
 
-    #[test]
     fn streaming_file_failures_leave_no_trace() {
         let dir = crate::test_support::TempDir::new("atomic-streaming-fail");
         // 父目录不存在：不替调用方创建目录。

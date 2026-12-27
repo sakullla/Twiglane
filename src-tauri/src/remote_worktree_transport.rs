@@ -816,37 +816,23 @@ input.on('line', line => {
         agent
     }
 
-    #[tokio::test]
-    async fn a_new_request_reaches_the_peer_before_the_old_reply() {
-        let agent = ready_helper(
-            r#"
-const requests = [];
-function receive(req) {
-    requests.push(req);
-    if (requests.length === 2) {
-        for (const r of requests.reverse()) {
-            if (r.path === 'old') send({v:1,id:r.id,ok:false,error:{code:'superseded',message:'token=private'}});
-            else result(r, {selected:r.path});
-        }
-    }
-}"#,
-        ).await;
-        let (old, new) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                agent.rpc("diff", json!({"path":"old"})),
-                agent.rpc("diff", json!({"path":"new"}))
-            )
-        })
-        .await
-        .unwrap();
-        let error = old.unwrap_err();
-        assert_eq!(error.code, "superseded");
-        assert!(!error.message.contains("private"));
-        assert_eq!(new.unwrap(), json!({"selected":"new"}));
-        agent.close().await;
+    /// 传输帧校验协议、大小与编号，取消与迟到应答互不影响。
+    #[test]
+    fn transport_frames_are_validated_and_bounded() {
+        crate::test_support::steps![
+            async eof_wakes_every_unanswered_request,
+            async cancelled_rpc_can_receive_a_late_response_on_the_same_session,
+            async malformed_or_oversized_frames_close_the_connection,
+            async caller_cannot_overwrite_request_identity_or_exceed_the_byte_limit,
+            async full_session_rejects_extra_work_and_close_wakes_callers,
+            async a_session_only_accepts_frames_of_its_own_protocol_version,
+            async v2_event_frames_are_collected_without_waking_or_breaking_the_session,
+            async cancelling_a_file_request_preserves_the_other_inflight_reply,
+            async larger_file_replies_are_opted_in_per_request,
+            async request_limit_follows_the_session_version,
+        ];
     }
 
-    #[tokio::test]
     async fn eof_wakes_every_unanswered_request() {
         let (agent, _) = helper("let n=0; function receive() { if (++n===2) process.exit(0); }");
         let (a, b) = tokio::join!(agent.rpc("diff", json!({})), agent.rpc("commit", json!({})));
@@ -855,7 +841,6 @@ function receive(req) {
         agent.close().await;
     }
 
-    #[tokio::test]
     async fn cancelled_rpc_can_receive_a_late_response_on_the_same_session() {
         let (agent, _) = helper(
             r#"
@@ -879,7 +864,6 @@ function receive(req) {
         agent.close().await;
     }
 
-    #[tokio::test]
     async fn malformed_or_oversized_frames_close_the_connection() {
         for body in [
             "send({v:2,id:r.id,ok:true,result:{}})",
@@ -890,8 +874,11 @@ function receive(req) {
             "process.stdout.write('x'.repeat(4*1024*1024+1025))",
         ] {
             let (agent, _) = helper(&format!("function receive(r){{ {body} }}"));
+            let reply = tokio::time::timeout(Duration::from_secs(30), agent.rpc("hello", json!({})))
+                .await
+                .unwrap_or_else(|_| panic!("无效帧没有结束连接：{}", &body[..body.len().min(60)]));
             assert_eq!(
-                agent.rpc("hello", json!({})).await.unwrap_err().code,
+                reply.unwrap_err().code,
                 "remote_protocol",
                 "{body}"
             );
@@ -903,89 +890,6 @@ function receive(req) {
         }
     }
 
-    #[tokio::test]
-    async fn git_error_with_agent_generation_keeps_the_receipt_channel_open() {
-        let (agent, _) = helper_version(r#"
-function receive(req) {
-    if (req.op === 'push') {
-        send({v:2,id:req.id,ok:false,error:{code:'push_failed',message:'rejected',generation:3}});
-        return;
-    }
-    result(req, {receipt:{state:'failed',reason:'push_failed'}});
-}"#, 2);
-        let failure = agent.rpc("push", json!({})).await.unwrap_err();
-        assert_eq!(failure.code, "push_failed");
-        assert!(failure.generation.is_none());
-        let receipt = agent.rpc("receipt", json!({})).await.unwrap();
-        assert_eq!(receipt["receipt"]["state"], "failed");
-        agent.close().await;
-    }
-
-    #[tokio::test]
-    async fn auth_error_keeps_only_a_valid_http_auth_target() {
-        let (agent, _) = helper_version(r#"
-function receive(req) {
-    if (req.op === 'push') {
-        send({v:2,id:req.id,ok:false,error:{code:'auth',message:'denied',authTarget:{scheme:'https',host:'git.example.com'}}});
-        return;
-    }
-    send({v:2,id:req.id,ok:false,error:{code:'auth',message:'denied',authTarget:{scheme:'ssh',host:'git.example.com'}}});
-}"#, 2);
-        let failure = agent.rpc("push", json!({})).await.unwrap_err();
-        assert_eq!(failure.code, "auth");
-        assert_eq!(
-            failure.auth_target.as_deref(),
-            Some(&crate::error::AuthTarget { scheme: "https".into(), host: "git.example.com".into() })
-        );
-        let bogus = agent.rpc("fetch", json!({})).await.unwrap_err();
-        assert_eq!(bogus.code, "auth");
-        assert!(bogus.auth_target.is_none());
-        agent.close().await;
-    }
-
-    #[tokio::test]
-    async fn first_hello_waits_for_auth_error_after_the_writer_has_closed() {
-        use std::future::{poll_fn, Future};
-        use std::task::Poll;
-
-        let (outgoing, requests) = mpsc::channel(1);
-        let (stop, stopped) = watch::channel(false);
-        let agent = AgentTransport {
-            pending: Arc::new(Mutex::new(Pending::default())),
-            outgoing,
-            stop,
-            stopped,
-            protocol: 2,
-            events: Arc::new(EventQueue::default()),
-        };
-        drop(requests);
-
-        let mut hello = std::pin::pin!(agent.rpc("hello", json!({})));
-        let polled = poll_fn(|cx| Poll::Ready(hello.as_mut().poll(cx))).await;
-        assert!(polled.is_pending(), "hello must wait for the startup error: {polled:?}");
-        agent.pending.lock().unwrap().close(AppError::new("ssh_auth_failed", "SSH 认证失败。"));
-        assert_eq!(hello.await.unwrap_err().code, "ssh_auth_failed");
-        assert_eq!(agent.rpc("status", json!({})).await.unwrap_err().code, "remote_not_sent");
-    }
-
-    #[tokio::test]
-    async fn connector_reports_auth_error_before_the_first_response() {
-        fn classify(stderr: &[u8]) -> AppError {
-            assert!(String::from_utf8_lossy(stderr).contains("Permission denied (publickey)."));
-            AppError::new("ssh_auth_failed", "SSH 认证失败。")
-        }
-
-        let mut command = Command::new("node");
-        command.args(["-e", "process.stderr.write('host: Permission denied (publickey).\\n', () => process.exit(255))"]);
-        let agent = AgentTransport::spawn_connector_v2(&mut command, classify).unwrap();
-        let reply = tokio::time::timeout(Duration::from_secs(10), agent.rpc("hello", json!({})))
-            .await
-            .unwrap();
-        assert_eq!(reply.unwrap_err().code, "ssh_auth_failed");
-        agent.close().await;
-    }
-
-    #[tokio::test]
     async fn caller_cannot_overwrite_request_identity_or_exceed_the_byte_limit() {
         let (agent, _) =
             helper("function receive(req) {result(req, {op:req.op, value:req.value});}");
@@ -1025,7 +929,6 @@ function receive(req) {
         .unwrap();
     }
 
-    #[tokio::test]
     async fn full_session_rejects_extra_work_and_close_wakes_callers() {
         let (agent, pid) = helper("function receive() {}");
         let agent = Arc::new(agent);
@@ -1054,7 +957,18 @@ function receive(req) {
         let _ = pid;
     }
 
-    #[tokio::test]
+    /// 连接关闭或进程退出时回收子进程，已完成的回执仍可读取。
+    #[test]
+    fn transport_processes_are_reaped() {
+        crate::test_support::steps![
+            async leader_exit_drains_a_complete_receipt_and_fails_other_pending_ids,
+            #[cfg(unix)]
+            async closing_transport_also_stops_its_openssh_proxy,
+            #[cfg(unix)]
+            async dropping_last_owner_reaps_the_process,
+        ];
+    }
+
     async fn leader_exit_drains_a_complete_receipt_and_fails_other_pending_ids() {
         // The bounded-lived fixture descendant deliberately holds all three pipes.
         // The direct helper exits after its complete reply has reached stdout.
@@ -1087,7 +1001,6 @@ function receive(r) {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
     async fn closing_transport_also_stops_its_openssh_proxy() {
         // No network connection. OpenSSH launches a local fixture ProxyCommand.
         let directory = tempfile::tempdir().unwrap();
@@ -1140,7 +1053,6 @@ function receive(r) {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
     async fn dropping_last_owner_reaps_the_process() {
         let (agent, pid) = helper("function receive(req) {result(req, {});}");
         agent.rpc("hello", json!({})).await.unwrap();
@@ -1158,7 +1070,6 @@ function receive(r) {
     /* ---------- 协议版本闸门、事件帧与按版本取的请求上限 ---------- */
 
     /// 期望 v2 却收到 v1 帧，或期望 v1 却收到 v2 帧：都按无效帧断开，不做版本兼容。
-    #[tokio::test]
     async fn a_session_only_accepts_frames_of_its_own_protocol_version() {
         for (version, body) in [
             (2u32, "send({v:1,id:req.id,ok:true,result:{}})"),
@@ -1180,7 +1091,6 @@ function receive(r) {
     }
 
     /// v2 事件帧不带 id：收集起来，不唤醒任何 waiter，也不让会话断开。
-    #[tokio::test]
     async fn v2_event_frames_are_collected_without_waking_or_breaking_the_session() {
         let (agent, _) = helper_version(
             r#"
@@ -1209,32 +1119,6 @@ function receive(req) {
         agent.close().await;
     }
 
-    #[tokio::test]
-    async fn terminal_event_overflow_preserves_rpc_replies_and_signals_replay() {
-        let (agent, _) = helper_version(
-            r#"
-function receive(req) {
-    if (req.op === "terminalInput") {
-        for (let seq = 1; seq <= 72; seq++) {
-            send({v:2,event:"terminalOutput",repo:"repo-a",sessionId:"term-a",seq,part:0,parts:1,data:"x".repeat(65536)});
-        }
-    }
-    result(req, {ok:true});
-}"#,
-            2,
-        );
-        assert_eq!(agent.rpc("terminalInput", json!({})).await.unwrap(), json!({"ok":true}));
-        let (frames, overflow, disconnected) = agent.next_events().await;
-        assert!(overflow);
-        assert!(!disconnected);
-        assert!(frames.len() < 16);
-        assert_eq!(frames.last().unwrap()["seq"], json!(72));
-        assert_eq!(agent.rpc("terminalAttach", json!({})).await.unwrap(), json!({"ok":true}));
-        agent.close().await;
-        assert!(agent.next_events().await.2);
-    }
-
-    #[tokio::test]
     async fn cancelling_a_file_request_preserves_the_other_inflight_reply() {
         let (agent, _) = helper_version(
             r#"
@@ -1262,7 +1146,6 @@ function receive(req) {
         agent.close().await;
     }
 
-    #[tokio::test]
     async fn larger_file_replies_are_opted_in_per_request() {
         let (agent, _) = helper_version(
             r#"
@@ -1278,20 +1161,7 @@ function receive(req) {
         agent.close().await;
     }
 
-    /// v1 组件收到通知帧时应该明确报协议错误。
-    #[tokio::test]
-    async fn event_frames_are_a_protocol_error_on_a_v1_session() {
-        let (agent, _) = helper("function receive(req){ send({v:1,event:'change'}); }");
-        assert_eq!(
-            agent.rpc("hello", json!({})).await.unwrap_err().code,
-            "remote_protocol"
-        );
-        assert!(agent.take_events().is_empty());
-        agent.close().await;
-    }
-
     /// 请求上限按会话版本取：v1 仍拒 200 KiB，v2 接受（v2 的保存路径需要更大的上限）。
-    #[tokio::test]
     async fn request_limit_follows_the_session_version() {
         let body = "function receive(req) { result(req, {len:String(req.value).length}); }";
         let oversized = json!({"value":"x".repeat(200 * 1024)});

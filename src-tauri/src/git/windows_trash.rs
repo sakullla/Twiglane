@@ -445,7 +445,7 @@ pub(super) fn recycle(target: &BoundTrashTarget) -> Result<(), AppError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn boundary(root: &Path) -> EditBoundary {
@@ -455,8 +455,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn windows_trash_rejects_metadata_nested_repos_and_reparse_points() {
+    pub(crate) fn windows_trash_rejects_metadata_nested_repos_and_reparse_points() {
         let fixture = crate::test_support::TempDir::new("windows-trash-boundary");
         let root = fixture.path();
         fs::create_dir(root.join(".git")).unwrap();
@@ -483,8 +482,7 @@ mod tests {
         fs::remove_dir(root.join("junction")).unwrap();
     }
 
-    #[test]
-    fn windows_trash_pins_parents_and_rejects_replaced_targets() {
+    pub(crate) fn windows_trash_pins_parents_and_rejects_replaced_targets() {
         let fixture = crate::test_support::TempDir::new("windows-trash-race");
         let root = fixture.path();
         fs::create_dir(root.join(".git")).unwrap();
@@ -509,8 +507,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn windows_trash_rechecks_directory_contents_and_refuses_permanent_delete() {
+    pub(crate) fn windows_trash_rechecks_directory_contents_and_refuses_permanent_delete() {
         let fixture = crate::test_support::TempDir::new("windows-trash-recheck");
         let root = fixture.path();
         fs::create_dir(root.join(".git")).unwrap();
@@ -543,8 +540,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn windows_trash_recycles_real_files_and_nonempty_directories() {
+    pub(crate) async fn windows_trash_recycles_real_files_and_nonempty_directories() {
         let fixture = crate::test_support::git_fixture("windows-real-trash");
         let root = fixture.repo("repo");
         let backend = fixture.backend();

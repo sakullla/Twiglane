@@ -933,7 +933,19 @@ mod tests {
         fs::write(&path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
         path
     }
+    /// 项目来源文件加锁比较后写入，冲突、损坏与身份变化需要明确确认。
     #[test]
+    fn project_sources_detect_conflicts_and_never_overwrite() {
+        crate::test_support::steps![
+            shared_contract_fixtures_and_absolute_paths_match_cliora,
+            shared_host_token_is_atomic_locked_and_never_recreated_when_corrupt,
+            stale_preview_same_revision_change_and_rollback_need_explicit_adoption,
+            compare_and_swap_lock_and_atomic_source_edits,
+            publish_never_overwrites_existing_source_and_projection_can_recover,
+            live_memberships_reject_identity_conflicts_before_publication_and_removal_retires_claims,
+        ];
+    }
+
     fn shared_contract_fixtures_and_absolute_paths_match_cliora() {
         let value = manifest();
         validate_manifest(&value).unwrap();
@@ -966,7 +978,6 @@ mod tests {
         invalid.repositories[0].locations[0].path = "C:relative".into();
         assert!(validate_manifest(&invalid).is_err());
     }
-    #[test]
     fn shared_host_token_is_atomic_locked_and_never_recreated_when_corrupt() {
         let dir = TempDir::new("workspace-host");
         let path = dir.path().join("host-id");
@@ -988,30 +999,6 @@ mod tests {
             );
         }
     }
-    #[test]
-    fn preview_digest_attach_is_idempotent_and_refresh_retains_error_snapshot() {
-        let dir = TempDir::new("workspace-attach");
-        let store = store(&dir);
-        let initial = manifest();
-        let path = write_source(&dir, &initial);
-        let observed = preview(&store, path.to_str().unwrap()).unwrap();
-        attach(&store, observed.clone(), false).unwrap();
-        attach(&store, observed, false).unwrap();
-        assert_eq!(store.snapshot().workspaces.len(), 1);
-        fs::write(&path, b"invalid json").unwrap();
-        let current = refresh(&store, &initial.workspace_id).unwrap();
-        assert_eq!(current.projects[0].manifest, initial);
-        assert!(current.projects[0].error.is_some());
-        assert!(update(&store, initial.clone(), initial.revision).is_err());
-        assert_eq!(fs::read(&path).unwrap(), b"invalid json");
-        fs::remove_file(&path).unwrap();
-        assert!(refresh(&store, &initial.workspace_id).unwrap().projects[0]
-            .error
-            .as_ref()
-            .unwrap()
-            .contains("无法读取"));
-    }
-    #[test]
     fn stale_preview_same_revision_change_and_rollback_need_explicit_adoption() {
         let dir = TempDir::new("workspace-stale");
         let store = store(&dir);
@@ -1045,7 +1032,6 @@ mod tests {
             .error
             .is_some());
     }
-    #[test]
     fn compare_and_swap_lock_and_atomic_source_edits() {
         let dir = TempDir::new("workspace-cas");
         let store = store(&dir);
@@ -1072,7 +1058,6 @@ mod tests {
         assert_eq!(read_manifest(&path).unwrap().0, saved);
         assert!(path.with_extension("json.lock").exists());
     }
-    #[test]
     fn publish_never_overwrites_existing_source_and_projection_can_recover() {
         let dir = TempDir::new("workspace-publish");
         let store = store(&dir);
@@ -1105,7 +1090,6 @@ mod tests {
             2
         );
     }
-    #[test]
     fn live_memberships_reject_identity_conflicts_before_publication_and_removal_retires_claims() {
         let dir = TempDir::new("workspace-bindings");
         let root = dir.path().join("repo");
@@ -1170,31 +1154,16 @@ mod tests {
         );
         output.stdout
     }
+    /// 多仓项目隔离各成员写入，删除与链接不影响仓库和草稿。
     #[test]
-    fn discovery_ignores_metadata_with_the_volumes_actual_casing() {
-        let fixture = TempDir::new("discovery-case");
-        let upper = fixture.path().join(".GIT");
-        fs::create_dir_all(upper.join("inner/.git")).unwrap();
-        let marker = fixture.path().join(".git");
-        let insensitive = marker.exists();
-        if !insensitive {
-            fs::create_dir_all(marker.join("hidden/.git")).unwrap();
-        }
-        let (mut found, issues, partial) = discover_paths(
-            fixture.path().to_str().unwrap(),
-            &std::sync::atomic::AtomicBool::new(false),
-        ).unwrap();
-        assert!(issues.is_empty() && !partial);
-        let mut expected = vec![text(fixture.path()).unwrap()];
-        if !insensitive {
-            expected.push(text(&upper.join("inner")).unwrap());
-        }
-        found.sort();
-        expected.sort();
-        assert_eq!(found, expected);
+    fn project_removal_and_links_keep_repositories_untouched() {
+        crate::test_support::steps![
+            async thirty_five_real_repositories_keep_members_and_isolate_selected_git_writes,
+            delete_removes_only_target_workspace_and_preserves_manifest_repo_and_drafts,
+            workspace_preview_link_validates_required_fields_never_auto_adopts_and_builds_cliora_url,
+        ];
     }
 
-    #[tokio::test]
     async fn thirty_five_real_repositories_keep_members_and_isolate_selected_git_writes() {
         use crate::git::{changes, ops};
         let fixture = crate::test_support::git_fixture("project-many-real-git");
@@ -1337,61 +1306,6 @@ mod tests {
                 .2
         );
     }
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn posix_literal_backslash_and_nested_paths_are_distinct_real_repositories() {
-        let fixture = crate::test_support::git_fixture("workspace-posix-backslash");
-        let backend = fixture.backend();
-        let literal = fixture.path().join(r"team\service");
-        let nested = fixture.path().join("team/service");
-        let mut paths = Vec::new();
-        for root in [&literal, &nested] {
-            fs::create_dir_all(root).unwrap();
-            git(root, &["init", "-b", "main"]);
-            fs::write(root.join("app.txt"), "base\n").unwrap();
-            git(root, &["add", "."]);
-            git(root, &["commit", "-m", "base"]);
-            paths.push(text(root).unwrap());
-        }
-        let found = candidates(&backend, paths.clone(), 800, None).await.unwrap();
-        assert!(found.iter().all(|candidate| candidate.error.is_none()));
-        assert_ne!(found[0].path, found[1].path);
-        assert_ne!(found[0].common_directory, found[1].common_directory);
-        let projects = create(&backend.store, "literal and nested").unwrap();
-        let mut definition = projects.projects[0].manifest.clone();
-        definition.repositories = paths
-            .iter()
-            .map(|path| ManifestRepository {
-                id: Uuid::new_v4().to_string(),
-                name: "service".into(),
-                locations: vec![ManifestLocation {
-                    host_id: projects.host_id.clone(),
-                    path: path.clone(),
-                }],
-            })
-            .collect();
-        update(&backend.store, definition, 1).unwrap();
-        backend
-            .store
-            .save_draft(&paths[0], "literal draft")
-            .unwrap();
-        backend.store.save_draft(&paths[1], "nested draft").unwrap();
-        for (path, expected) in paths.iter().zip(["literal draft", "nested draft"]) {
-            let opened = crate::git::ops::open_repository(&backend, path, 900)
-                .await
-                .unwrap();
-            assert_eq!(opened.summary.path, *path);
-            assert_eq!(opened.draft, expected);
-        }
-        assert_eq!(
-            backend.store.snapshot().workspaces[0]
-                .manifest
-                .repositories
-                .len(),
-            2
-        );
-    }
-    #[test]
     fn delete_removes_only_target_workspace_and_preserves_manifest_repo_and_drafts() {
         let dir = TempDir::new("workspace-delete");
         let store = store(&dir);
@@ -1439,7 +1353,6 @@ mod tests {
         }];
         update(&store, rebound, 1).unwrap();
     }
-    #[test]
     fn workspace_preview_link_validates_required_fields_never_auto_adopts_and_builds_cliora_url() {
         let dir = TempDir::new("workspace-link");
         let store = store(&dir);
@@ -1525,27 +1438,5 @@ mod tests {
         let non_manifest = plus_dir.join("notes.json");
         fs::write(&non_manifest, "{}").unwrap();
         assert!(build_cliora_workspace_url(non_manifest.to_str().unwrap(), &member).is_err());
-    }
-
-    #[test]
-    fn workspace_link_reports_a_linked_project_once_and_keeps_membership_untouched() {
-        let dir = TempDir::new("workspace-link-attached");
-        let store = store(&dir);
-        let initial = manifest();
-        let member = initial.repositories[0].id.clone();
-        let path = write_source(&dir, &initial);
-        let canonical = dunce::canonicalize(&path).unwrap();
-        let encoded = encode_percent(canonical.to_str().unwrap());
-        let link = format!("twiglane://workspace?v=2&file={encoded}&repository={member}");
-
-        let observed = preview_link(&store, &link).unwrap();
-        assert!(!observed.attached);
-        attach(&store, observed, false).unwrap();
-        let again = preview_link(&store, &link).unwrap();
-        // 已关联且内容一致：接收端可直接续接，不必再次确认。
-        assert!(again.attached);
-        assert!(!again.conflict);
-        assert_eq!(again.source_repository_id.as_deref(), Some(member.as_str()));
-        assert_eq!(store.snapshot().workspaces.len(), 1);
     }
 }

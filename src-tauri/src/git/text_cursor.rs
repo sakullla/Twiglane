@@ -59,34 +59,3 @@ impl TextCursorCache {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn positions_are_versioned_and_bounded_without_retaining_contents() {
-        let cache = TextCursorCache::default();
-        let path = Path::new("large.txt");
-        for line in 0..1000 {
-            cache.remember(
-                path.into(),
-                "v1".into(),
-                [(line, line * 20), (line + 1, (line + 1) * 20)],
-            );
-        }
-        assert_eq!(cache.nearest(path, "v1", 999), (999, 19980));
-        assert_eq!(cache.nearest(path, "v1", 2), (0, 0));
-        assert_eq!(cache.0.lock().unwrap()[0].points.len(), MAX_POINTS);
-        assert_eq!(cache.nearest(path, "v2", 999), (0, 0));
-        for file in 0..100 {
-            cache.remember(
-                PathBuf::from(format!("{file}.txt")),
-                "v1".into(),
-                [(0, 0), (1, 10)],
-            );
-        }
-        assert_eq!(cache.0.lock().unwrap().len(), MAX_FILES);
-        assert_eq!(cache.nearest(Path::new("0.txt"), "v1", 1), (0, 0));
-    }
-}

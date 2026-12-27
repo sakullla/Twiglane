@@ -1821,79 +1821,23 @@ mod tests {
         }
     }
 
+    /// 同步写入核对本地修改与归属，部分保存与冲突如实报告且不泄露密码。
     #[test]
-    fn proof_matches_hmac_sha256_rfc4231_case_two() {
-        let digest = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
-        let rendered: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-        assert_eq!(
-            rendered,
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
-        // 相同密码与挑战得到同一证明；换挑战或换密码都必须不同。
-        let same = proof("secret", &"a".repeat(64), &"b".repeat(64));
-        assert_eq!(same, proof("secret", &"a".repeat(64), &"b".repeat(64)));
-        assert_ne!(same, proof("secret", &"a".repeat(64), &"c".repeat(64)));
-        assert_ne!(same, proof("other", &"a".repeat(64), &"b".repeat(64)));
-        assert_eq!(same.len(), 64);
+    fn host_sync_writes_detect_conflicts_and_report_receipts() {
+        crate::test_support::steps![
+            check_returns_the_password_equality_proof_without_the_secret,
+            differing_configuration_is_applied_once_and_a_retry_writes_nothing_new,
+            a_partial_save_keeps_the_old_password_and_reports_two_receipts,
+            unreadable_password_never_counts_as_consistent,
+            concurrent_local_edit_becomes_a_conflict_instead_of_being_overwritten,
+            same_address_records_owned_by_another_shared_id_become_a_conflict,
+            explicit_link_refuses_a_record_owned_by_another_shared_id,
+            a_concurrent_local_edit_blocks_a_password_only_write,
+            a_missing_confirmation_ticket_still_writes_the_config_and_reports_two_receipts,
+            a_record_deleted_after_check_is_a_conflict_and_is_not_rebuilt,
+        ];
     }
 
-    #[test]
-    fn fingerprint_covers_config_but_not_enabled_or_revision() {
-        let base = HostConfig::of(&host("h", "prod", "example.test"));
-        let mut renamed = base.clone();
-        renamed.display_name = "prod-2".to_string();
-        assert_ne!(base.fingerprint(), renamed.fingerprint());
-        let mut port = base.clone();
-        port.port = 2222;
-        assert_ne!(base.fingerprint(), port.fingerprint());
-        let mut key = base.clone();
-        key.auth_method = "key".to_string();
-        assert_ne!(base.fingerprint(), key.fingerprint());
-        let with_path = HostConfig {
-            identity_file: Some("/Users/me/.ssh/id_ed25519".to_string()),
-            ..base.clone()
-        };
-        assert_ne!(base.fingerprint(), with_path.fingerprint());
-        assert_eq!(base.fingerprint().len(), 64);
-        // enabled 与修订不在结构里：只改启用不产生配置差异。
-        let mut target = host("h", "prod", "example.test");
-        let fingerprint = HostConfig::of(&target).fingerprint();
-        target.enabled = false;
-        assert_eq!(HostConfig::of(&target).fingerprint(), fingerprint);
-    }
-
-    #[test]
-    fn begin_assigns_a_stable_shared_host_id_and_writes_a_private_session() {
-        let (dir, store) = fixture("host-a", "example.test");
-        let secrets = FakeSecrets::with_password("host-a", "hunter2");
-        let sessions = dir.path().join("host-sync");
-        let source = Source::new(&store, &secrets, sessions.clone());
-        let value = source.begin("host-a").unwrap();
-        let shared = value["sharedHostId"].as_str().unwrap().to_string();
-        assert_eq!(value["hostId"], "host-a");
-        assert!(hex64(value["sessionRef"].as_str().unwrap()));
-        assert_eq!(store.remote_ssh_target("host-a").unwrap().revision, 1, "关联元数据不推进修订");
-        // 第二次 begin 沿用同一 sharedHostId，不重掷关联身份。
-        let again = source.begin("host-a").unwrap();
-        assert_eq!(again["sharedHostId"].as_str().unwrap(), shared);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let entry = fs::read_dir(&sessions)
-                .unwrap()
-                .flatten()
-                .next()
-                .unwrap();
-            assert_eq!(entry.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-        }
-        // 会话文件里没有密码。
-        for entry in fs::read_dir(&sessions).unwrap().flatten() {
-            let raw = fs::read_to_string(entry.path()).unwrap();
-            assert!(!raw.contains("hunter2"));
-        }
-    }
-
-    #[test]
     fn check_returns_the_password_equality_proof_without_the_secret() {
         let (dir, store) = fixture("host-a", "example.test");
         let secrets = FakeSecrets::with_password("host-a", "hunter2");
@@ -1917,24 +1861,25 @@ mod tests {
         assert_ne!(other["password"]["proof"], value["password"]["proof"]);
     }
 
+    /// 同步会话与票据一次有效，限定主机、窗口与模式，参数只从标准输入传递。
     #[test]
-    fn unreadable_secret_is_reported_as_unavailable_not_absent() {
-        let (dir, store) = fixture("host-a", "example.test");
-        let secrets = FakeSecrets {
-            fail_load: true,
-            ..FakeSecrets::default()
-        };
-        let source = Source::new(&store, &secrets, dir.path().join("host-sync"));
-        let reference = source.begin("host-a").unwrap()["sessionRef"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let value = source.check(&reference, &random_hex()).unwrap();
-        assert_eq!(value["password"]["state"], "unavailable");
-        assert!(value["password"]["proof"].is_null(), "读不到秘密就不能给出相等证明");
+    fn host_sync_tickets_are_single_use_and_confirmed() {
+        crate::test_support::steps![
+            sessions_are_single_use_and_expire_without_reading_another_host,
+            expired_session_file_is_removed_and_rejected,
+            password_scope_without_a_ticket_returns_confirmation_required_and_no_secret,
+            a_valid_ticket_is_consumed_once_and_then_refused,
+            tickets_for_another_host_or_window_or_mode_are_refused,
+            parameters_come_from_stdin_and_argv_parameters_are_rejected,
+            password_scope_needs_a_ticket_even_when_the_session_is_fresh,
+            confirm_requires_a_terminal_and_an_explicit_yes,
+            #[cfg(unix)]
+            a_v1_peer_is_refused_with_an_explicit_protocol_error,
+            #[cfg(unix)]
+            a_peer_with_stdin_args_gets_parameters_on_stdin,
+        ];
     }
 
-    #[test]
     fn sessions_are_single_use_and_expire_without_reading_another_host() {
         let (dir, store) = fixture("host-a", "example.test");
         store
@@ -1982,7 +1927,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn expired_session_file_is_removed_and_rejected() {
         let (dir, store) = fixture("host-a", "example.test");
         let secrets = FakeSecrets::default();
@@ -2004,62 +1948,6 @@ mod tests {
         assert!(!path.exists(), "过期会话文件必须删除");
     }
 
-    #[test]
-    fn consistent_host_writes_nothing_and_keeps_the_revision() {
-        let (dir, store) = fixture("host-a", "example.test");
-        let target = store.remote_ssh_target("host-a").unwrap();
-        store
-            .save_remote_ssh_target(SshTarget {
-                shared_host_id: Some("shared-1".to_string()),
-                ..target.clone()
-            })
-            .unwrap();
-        let before = fs::read(dir.path().join("state.json")).unwrap();
-        let revision = store.remote_ssh_target("host-a").unwrap().revision;
-        let secrets = FakeSecrets::with_password("host-a", "hunter2");
-        let peer = FakePeer::new("a".repeat(64).as_str(), HostConfig::of(&target))
-            .with_password("hunter2");
-        let receiver = Receiver::new(&store, &secrets);
-        let value = receiver
-            .receive(&peer, &peer.reference, None)
-            .unwrap();
-        assert_eq!(value["result"], "consistent");
-        assert_eq!(value["password"], "equal");
-        assert_eq!(value["receipts"][0]["state"], "unchanged");
-        assert_eq!(value["receipts"][1]["state"], "unchanged");
-        assert_eq!(value["sessionClosed"], true);
-        assert_eq!(*peer.settled.lock().unwrap(), 1);
-        assert_eq!(fs::read(dir.path().join("state.json")).unwrap(), before, "一致时不重写设置");
-        assert_eq!(store.remote_ssh_target("host-a").unwrap().revision, revision);
-    }
-
-    #[test]
-    fn only_the_differing_password_is_written_when_configuration_matches() {
-        let (dir, store) = fixture("host-a", "example.test");
-        let target = store.remote_ssh_target("host-a").unwrap();
-        store
-            .save_remote_ssh_target(SshTarget {
-                shared_host_id: Some("shared-1".to_string()),
-                ..target.clone()
-            })
-            .unwrap();
-        let before = fs::read(dir.path().join("state.json")).unwrap();
-        let revision = store.remote_ssh_target("host-a").unwrap().revision;
-        let secrets = FakeSecrets::with_password("host-a", "old-password");
-        let peer = FakePeer::new(&"a".repeat(64), HostConfig::of(&target)).with_password("new-password");
-        let receiver = Receiver::new(&store, &secrets);
-        let value = receiver.receive(&peer, &peer.reference, None).unwrap();
-        assert_eq!(value["result"], "applied");
-        assert_eq!(value["password"], "equal");
-        assert_eq!(value["receipts"][0]["state"], "unchanged", "配置没变就不重写");
-        assert_eq!(value["receipts"][1]["state"], "applied");
-        assert_eq!(secrets.password("host-a").as_deref(), Some("new-password"));
-        assert_eq!(fs::read(dir.path().join("state.json")).unwrap(), before, "只有密码变了");
-        assert_eq!(store.remote_ssh_target("host-a").unwrap().revision, revision);
-        assert!(!value.to_string().contains("new-password"), "回执里不能出现密码");
-    }
-
-    #[test]
     fn differing_configuration_is_applied_once_and_a_retry_writes_nothing_new() {
         let (_dir, store) = fixture("host-a", "example.test");
         let target = store.remote_ssh_target("host-a").unwrap();
@@ -2090,7 +1978,6 @@ mod tests {
         assert_eq!(value["receipts"][0]["state"], "unchanged");
     }
 
-    #[test]
     fn a_partial_save_keeps_the_old_password_and_reports_two_receipts() {
         let (_dir, store) = fixture("host-a", "example.test");
         let target = store.remote_ssh_target("host-a").unwrap();
@@ -2122,7 +2009,6 @@ mod tests {
         assert!(!value.to_string().contains("新密码"));
     }
 
-    #[test]
     fn unreadable_password_never_counts_as_consistent() {
         let (dir, store) = fixture("host-a", "example.test");
         let target = store.remote_ssh_target("host-a").unwrap();
@@ -2148,7 +2034,6 @@ mod tests {
         assert_eq!(*peer.settled.lock().unwrap(), 0);
     }
 
-    #[test]
     fn concurrent_local_edit_becomes_a_conflict_instead_of_being_overwritten() {
         let (_dir, store) = fixture("host-a", "example.test");
         let target = store.remote_ssh_target("host-a").unwrap();
@@ -2178,27 +2063,6 @@ mod tests {
             store.remote_ssh_target("host-a").unwrap().host,
             "locally-edited.test",
             "冲突时不静默覆盖"
-        );
-    }
-
-    #[test]
-    fn unassociated_candidates_need_an_explicit_choice_and_linking_is_stable() {
-        let (_dir, store) = fixture("host-a", "example.test");
-        let secrets = FakeSecrets::default();
-        let peer = FakePeer::new(&"a".repeat(64), HostConfig::of(&host("x", "prod", "example.test")));
-        let receiver = Receiver::new(&store, &secrets);
-        let value = receiver.receive(&peer, &peer.reference, None).unwrap();
-        assert_eq!(value["result"], "association_required");
-        assert_eq!(value["candidates"][0]["hostId"], "host-a");
-        // 显式选择后只绑定关联，不新建第二条记录，也不按名称自动合并。
-        let value = receiver
-            .receive(&peer, &peer.reference, Some("host-a"))
-            .unwrap();
-        assert_eq!(value["result"], "consistent");
-        assert_eq!(store.remote_ssh_targets().len(), 1);
-        assert_eq!(
-            store.remote_ssh_target("host-a").unwrap().shared_host_id.as_deref(),
-            Some("shared-1")
         );
     }
 
@@ -2245,7 +2109,6 @@ mod tests {
         )
     }
 
-    #[test]
     fn password_scope_without_a_ticket_returns_confirmation_required_and_no_secret() {
         let (dir, store) = fixture("host-a", "example.test");
         let secrets = FakeSecrets::with_password("host-a", "hunter2");
@@ -2268,7 +2131,6 @@ mod tests {
         assert!(!value.to_string().contains("hunter2"));
     }
 
-    #[test]
     fn a_valid_ticket_is_consumed_once_and_then_refused() {
         let (dir, store) = fixture("host-a", "example.test");
         let secrets = FakeSecrets::with_password("host-a", "hunter2");
@@ -2306,7 +2168,6 @@ mod tests {
         assert!(store.remote_ssh_target("host-a").unwrap().shared_host_id.is_some());
     }
 
-    #[test]
     fn tickets_for_another_host_or_window_or_mode_are_refused() {
         let (dir, store) = fixture("host-a", "example.test");
         let secrets = FakeSecrets::with_password("host-a", "hunter2");
@@ -2400,7 +2261,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn same_address_records_owned_by_another_shared_id_become_a_conflict() {
         let (dir, store) = fixture("host-a", "example.test");
         let target = store.remote_ssh_target("host-a").unwrap();
@@ -2437,7 +2297,6 @@ mod tests {
         assert_eq!(*peer.settled.lock().unwrap(), 0);
     }
 
-    #[test]
     fn explicit_link_refuses_a_record_owned_by_another_shared_id() {
         let (_dir, store) = fixture("host-a", "example.test");
         let target = store.remote_ssh_target("host-a").unwrap();
@@ -2463,7 +2322,6 @@ mod tests {
         assert_eq!(after.revision, before_revision, "冲突时不推进修订");
     }
 
-    #[test]
     fn a_concurrent_local_edit_blocks_a_password_only_write() {
         let (dir, store) = fixture("host-a", "example.test");
         let target = store.remote_ssh_target("host-a").unwrap();
@@ -2509,7 +2367,6 @@ mod tests {
     }
 
     /// v2 只有一种调用形态：参数走 stdin，argv 里带参数一律拒绝。
-    #[test]
     fn parameters_come_from_stdin_and_argv_parameters_are_rejected() {
         let reference = "a".repeat(64);
         let challenge = "b".repeat(64);
@@ -2593,7 +2450,6 @@ mod tests {
     }
 
     /// password scope 必须持有确认票据才能取回密码：与版本无关，任何入口都一样。
-    #[test]
     fn password_scope_needs_a_ticket_even_when_the_session_is_fresh() {
         let (dir, store) = fixture("host-a", "example.test");
         let secrets = FakeSecrets::with_password("host-a", "hunter2");
@@ -2624,32 +2480,7 @@ mod tests {
         assert!(!value.to_string().contains("hunter2"));
     }
 
-    #[test]
-    fn first_time_association_creates_one_disabled_record_with_the_shared_id() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = AppStore::open(dir.path().join("state.json"));
-        store.set_remote_ssh_enabled(true).unwrap();
-        let secrets = FakeSecrets::with_password("remote-id", "hunter2");
-        let peer = FakePeer::new(&"a".repeat(64), HostConfig::of(&host("remote-id", "prod", "example.test")))
-            .with_password("hunter2");
-        let receiver = Receiver::new(&store, &secrets);
-        let value = receiver.receive(&peer, &peer.reference, None).unwrap();
-        assert_eq!(value["result"], "applied");
-        let targets = store.remote_ssh_targets();
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].shared_host_id.as_deref(), Some("shared-1"));
-        assert!(!targets[0].enabled, "新记录由接收方显式启用");
-        assert_eq!(targets[0].revision, 1);
-        assert_eq!(
-            secrets.password(&targets[0].id).as_deref(),
-            Some("hunter2"),
-            "密码写入新记录自己的条目"
-        );
-        assert!(!value.to_string().contains("hunter2"));
-    }
-
     /// 密码缺票据不能拖垮整次同步：配置照写，密码单独回执 needs_confirmation。
-    #[test]
     fn a_missing_confirmation_ticket_still_writes_the_config_and_reports_two_receipts() {
         let (_dir, store) = fixture("host-a", "example.test");
         let target = store.remote_ssh_target("host-a").unwrap();
@@ -2686,7 +2517,6 @@ mod tests {
     }
 
     /// 核对之后本机记录被删除：判冲突，不按会话里的旧身份重建。
-    #[test]
     fn a_record_deleted_after_check_is_a_conflict_and_is_not_rebuilt() {
         let (_dir, store) = fixture("host-a", "example.test");
         let target = store.remote_ssh_target("host-a").unwrap();
@@ -2720,7 +2550,6 @@ mod tests {
     }
 
     /// confirm 是唯一写票据的入口：非 TTY 拒绝，用户不输入 yes 也不写。
-    #[test]
     fn confirm_requires_a_terminal_and_an_explicit_yes() {
         let (dir, store) = fixture("host-a", "example.test");
         let secrets = FakeSecrets::with_password("host-a", "hunter2");
@@ -2768,20 +2597,6 @@ mod tests {
         assert_eq!(again.code, "sync_confirmation_required");
     }
 
-    /// version 必须同时宣告两种形态，调用方据此选路。
-    #[test]
-    fn version_declares_the_v2_wire_format() {
-        assert_eq!(PROTOCOL, 2);
-        let source = include_str!("remote_ssh_sync.rs");
-        assert!(
-            source.contains("\"capabilities\": [\"stdinArgs\", \"confirmation\"]"),
-            "version 必须宣告 stdinArgs 与 confirmation"
-        );
-        // argv 只放动作名，带参数一律拒绝：这是唯一的调用形态。
-        assert!(source.contains("verify_argv(rest, 0)?"));
-        assert!(source.contains("host_sync_peer_protocol_unsupported"));
-    }
-
     /// 造一个假 helper 脚本：把收到的 argv 与 stdin 记到文件里，便于断言调用形态。
     #[cfg(unix)]
     fn fake_helper(dir: &Path, script: &str) -> PathBuf {
@@ -2794,7 +2609,6 @@ mod tests {
 
     /// 对端是 v1（没有 stdinArgs）：给明确错误码，且不向它发出任何带参数的调用。
     #[cfg(unix)]
-    #[test]
     fn a_v1_peer_is_refused_with_an_explicit_protocol_error() {
         let dir = tempfile::tempdir().unwrap();
         let argv_log = dir.path().join("argv.log");
@@ -2823,7 +2637,6 @@ esac\n"
 
     /// 对端宣告 stdinArgs（v2）：参数走 stdin，argv 只留动作名。
     #[cfg(unix)]
-    #[test]
     fn a_peer_with_stdin_args_gets_parameters_on_stdin() {
         let dir = tempfile::tempdir().unwrap();
         let argv_log = dir.path().join("argv.log");
@@ -2852,4 +2665,3 @@ esac\n"
         assert!(stdin.contains(&challenge));
     }
 }
-

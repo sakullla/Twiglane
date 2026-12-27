@@ -217,7 +217,7 @@ fn digest_mismatch() -> AppError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
 
@@ -242,8 +242,7 @@ mod tests {
         fs::write(dir.join("manifest.json"), value).unwrap();
     }
 
-    #[test]
-    fn windows_amd64_selects_an_executable_and_its_digest_signature() {
+    pub(crate) fn windows_amd64_selects_an_executable_and_its_digest_signature() {
         let dir = tempfile::tempdir().unwrap();
         let file = "Windows-x86_64/twiglane-agent-v2.exe";
         write(dir.path(), file, b"windows-agent");
@@ -263,8 +262,7 @@ mod tests {
         assert!(normalize("Windows", "ARM64").is_none());
     }
 
-    #[test]
-    fn macos_gzip_resources_provide_the_original_signed_binary() {
+    pub(crate) fn macos_gzip_resources_provide_the_original_signed_binary() {
         use flate2::{write::GzEncoder, Compression};
         use std::io::Write;
 
@@ -303,8 +301,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn selects_the_artifact_for_the_probed_target_only() {
+    pub(crate) fn selects_the_artifact_for_the_probed_target_only() {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "linux-x86_64/twiglane-agent-v2", b"linux-agent");
         write(dir.path(), "macos-aarch64/twiglane-agent-v2", b"mac-agent");
@@ -341,8 +338,7 @@ mod tests {
         assert_eq!(mac.bytes, b"mac-agent");
     }
 
-    #[test]
-    fn missing_target_fails_before_any_bytes_are_read() {
+    pub(crate) fn missing_target_fails_before_any_bytes_are_read() {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "linux-x86_64/twiglane-agent-v2", b"linux-agent");
         manifest(
@@ -365,8 +361,7 @@ mod tests {
         assert_eq!(unsupported.code, "agent_artifact_unavailable");
     }
 
-    #[test]
-    fn tampered_or_unsigned_artifacts_are_rejected() {
+    pub(crate) fn tampered_or_unsigned_artifacts_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "linux-x86_64/twiglane-agent-v2", b"replaced");
         manifest(
@@ -424,8 +419,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn missing_manifest_is_reported_not_guessed() {
+    pub(crate) fn missing_manifest_is_reported_not_guessed() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
             select(dir.path(), "Linux", "x86_64").unwrap_err().code,

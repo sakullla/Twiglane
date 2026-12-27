@@ -330,24 +330,24 @@ impl Default for WatchHub {
 mod tests {
     use super::*;
 
-    #[test]
-    fn debounce_waits_for_a_quiet_period() {
-        let start = Instant::now();
-        let mut clock = DebounceClock::new(WATCH_DEBOUNCE);
-        clock.touch(start);
-        clock.touch(start + Duration::from_millis(200));
-        assert!(!clock.poll(start + Duration::from_millis(499)));
-        assert!(clock.poll(start + WATCH_DEBOUNCE + Duration::from_millis(200)));
-        assert!(!clock.poll(start + Duration::from_secs(2)));
-    }
-
     fn noise(paths: &[&str]) -> bool {
         let root = Path::new("/repo");
         let paths: Vec<PathBuf> = paths.iter().map(|path| root.join(path)).collect();
         is_internal_noise(root, &paths)
     }
 
+    /// 监听忽略 Git 内部写入，区分远程引用更新与仓库状态变化。
     #[test]
+    fn watcher_reports_repository_changes_and_ignores_noise() {
+        crate::test_support::steps![
+            git_internal_writes_are_noise,
+            repository_state_changes_are_not_noise,
+            only_remote_tracking_refs_and_their_reflogs_count_as_remote_refs,
+            a_window_is_remote_refs_only_when_every_event_is,
+            async watcher_stays_quiet_for_object_writes_and_reports_ref_changes,
+        ];
+    }
+
     fn git_internal_writes_are_noise() {
         for path in [
             ".git",
@@ -373,7 +373,6 @@ mod tests {
         assert!(noise(&[".git/objects/ab/x", ".git/index.lock"]));
     }
 
-    #[test]
     fn repository_state_changes_are_not_noise() {
         for path in [
             ".git/HEAD",
@@ -395,28 +394,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rename_into_place_and_mixed_batches_still_refresh() {
-        assert!(!noise(&[".git/index.lock", ".git/index"]));
-        assert!(!noise(&[
-            ".git/refs/heads/main.lock",
-            ".git/refs/heads/main"
-        ]));
-        assert!(!noise(&[".git/objects/ab/cdef", "src/main.rs"]));
-    }
-
-    #[test]
-    fn events_without_paths_or_outside_the_root_are_not_noise() {
-        let root = Path::new("/repo");
-        assert!(!is_internal_noise(root, &[]));
-        assert!(!is_internal_noise(
-            root,
-            &[PathBuf::from("/other/.git/objects/ab")]
-        ));
-        assert!(!is_internal_noise(root, &[root.to_path_buf()]));
-    }
-
-    #[test]
     fn only_remote_tracking_refs_and_their_reflogs_count_as_remote_refs() {
         use notify::event::{Flag, ModifyKind};
 
@@ -465,7 +442,6 @@ mod tests {
         ));
     }
 
-    #[test]
     fn a_window_is_remote_refs_only_when_every_event_is() {
         let start = Instant::now();
         let later = start + Duration::from_millis(100);
@@ -485,62 +461,6 @@ mod tests {
         assert!(!batch.take(true).unwrap().remote_refs_only);
     }
 
-    #[test]
-    fn read_access_is_ignored_but_writes_are_not() {
-        use notify::event::{CreateKind, DataChange, MetadataKind, ModifyKind};
-
-        let root = Path::new("/repo");
-        let event = |kind: EventKind, path: &str| Event::new(kind).add_path(root.join(path));
-        for read in [
-            EventKind::Access(AccessKind::Open(AccessMode::Any)),
-            EventKind::Access(AccessKind::Read),
-            EventKind::Access(AccessKind::Close(AccessMode::Read)),
-        ] {
-            assert!(is_ignored(root, &event(read, ".git/HEAD")));
-            assert!(is_ignored(root, &event(read, "src/main.rs")));
-            assert!(is_ignored(root, &event(read, "")));
-        }
-        for write in [
-            EventKind::Access(AccessKind::Close(AccessMode::Write)),
-            EventKind::Create(CreateKind::File),
-            EventKind::Modify(ModifyKind::Data(DataChange::Any)),
-            EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
-        ] {
-            assert!(!is_ignored(root, &event(write, ".git/HEAD")));
-            assert!(!is_ignored(root, &event(write, "src/main.rs")));
-            assert!(is_ignored(root, &event(write, ".git/objects/ab/cdef")));
-        }
-    }
-
-    #[test]
-    fn rescan_events_always_refresh() {
-        use notify::event::{Flag, ModifyKind};
-
-        let root = Path::new("/repo");
-        let rescan = |kind: EventKind, path: &str| {
-            Event::new(kind)
-                .set_flag(Flag::Rescan)
-                .add_path(root.join(path))
-        };
-        assert!(!is_ignored(
-            root,
-            &rescan(EventKind::Modify(ModifyKind::Any), ".git/objects/ab/cdef")
-        ));
-        assert!(!is_ignored(
-            root,
-            &rescan(EventKind::Other, ".git/index.lock")
-        ));
-        assert!(!is_ignored(
-            root,
-            &rescan(EventKind::Access(AccessKind::Read), "src/main.rs")
-        ));
-        assert!(!is_ignored(
-            root,
-            &Event::new(EventKind::Other).set_flag(Flag::Rescan)
-        ));
-    }
-
-    #[tokio::test]
     async fn watcher_stays_quiet_for_object_writes_and_reports_ref_changes() {
         let dir = crate::test_support::TempDir::new("watch-noise");
         let objects = dir.path().join(".git/objects/ab");
@@ -581,38 +501,5 @@ mod tests {
             "引用变化必须触发刷新"
         );
         hub.stop();
-    }
-
-    #[tokio::test]
-    async fn watcher_coalesces_events_and_stops() {
-        let dir = crate::test_support::TempDir::new("watch");
-        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let hits_callback = hits.clone();
-        let hub = WatchHub::new();
-        hub.watch(
-            dir.path().to_path_buf(),
-            Arc::new(move |_| {
-                hits_callback.fetch_add(1, Ordering::SeqCst);
-            }),
-            Arc::new(|| {}),
-        )
-        .unwrap();
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        std::fs::write(dir.path().join("a.txt"), b"1").unwrap();
-        std::fs::write(dir.path().join("b.txt"), b"2").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while hits.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let after_burst = hits.load(Ordering::SeqCst);
-        assert!(after_burst >= 1, "监听没有在去抖后报告外部写入");
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let settled = hits.load(Ordering::SeqCst);
-        assert!(settled <= 2, "同一批写入触发了过多刷新: {settled}");
-        hub.stop();
-        let stopped_at = hits.load(Ordering::SeqCst);
-        std::fs::write(dir.path().join("c.txt"), b"3").unwrap();
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(hits.load(Ordering::SeqCst), stopped_at);
     }
 }

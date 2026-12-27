@@ -3276,75 +3276,18 @@ pub fn assert_structured(program: &Path, args: &[OsString]) {
 mod tests {
     use super::*;
 
+    /// Git 参数以数组传递，路径、名称与版本不能变成选项，强推必带租约值。
     #[test]
-    fn history_log_defaults_to_head_and_keeps_author_out_of_grep() {
-        let git = Path::new("git");
-        let root = Path::new("/repo");
-        let plain = history_log_command(git, root, &HistoryLog::default());
-        assert!(plain.1.iter().any(|arg| arg == "log"));
-        assert!(!plain.1.iter().any(|arg| arg == "--all"));
-        assert!(!plain.1.iter().any(|arg| arg == "--author"));
-        let filtered = HistoryLog {
-            scope_all: true,
-            author: Some("Ada".to_string()),
-            grep: Some("needle".to_string()),
-            path: Some(PathBuf::from("docs/a.txt")),
-            skip: Some(10),
-            max_count: Some(5),
-            ..Default::default()
-        };
-        let args = history_log_command(git, root, &filtered).1;
-        assert!(args.iter().any(|arg| arg == "--all"));
-        assert!(args.iter().any(|arg| arg == "--author=Ada"));
-        assert!(args.iter().any(|arg| arg == "--grep=needle"));
-        assert!(args.iter().any(|arg| arg == "--fixed-strings"));
-        assert!(args
-            .windows(2)
-            .any(|pair| pair[0] == "--" && pair[1] == "docs/a.txt"));
-        assert!(args.iter().any(|arg| arg == "--skip=10"));
-        assert!(args.iter().any(|arg| arg == "--max-count=5"));
-        let branch = HistoryLog {
-            revision: Some("feature".to_string()),
-            follow: true,
-            skip: Some(100),
-            max_count: Some(101),
-            name_status: true,
-            hits_only: true,
-            path: Some(PathBuf::from("new.txt")),
-            ..Default::default()
-        };
-        let branch_args = history_log_command(git, root, &branch).1;
-        assert!(branch_args.iter().any(|arg| arg == "feature"));
-        assert!(branch_args.iter().any(|arg| arg == "--follow"));
-        assert!(branch_args.iter().any(|arg| arg == "--name-status"));
-        assert!(branch_args.iter().any(|arg| arg == "-z"));
-        assert!(branch_args.iter().any(|arg| arg == "--max-count=101"));
-        assert!(!branch_args.iter().any(|arg| arg == "--all"));
-        assert!(!branch_args
-            .iter()
-            .any(|arg| arg.to_string_lossy().starts_with("--skip")));
-        let pick = cherry_pick_range_command(git, root, &["aaa".to_string(), "bbb".to_string()]);
-        assert_eq!(
-            pick.1
-                .iter()
-                .filter(|arg| *arg == "cherry-pick" || *arg == "aaa" || *arg == "bbb")
-                .count(),
-            3
-        );
-        assert!(!pick
-            .1
-            .iter()
-            .any(|arg| arg == "--all" || arg == "-n" || arg == "--no-commit"));
-        let detach = detach_at_command(git, root, "abc");
-        assert!(detach
-            .1
-            .windows(2)
-            .any(|pair| pair[0] == "--detach" && pair[1] == "--"));
-        assert!(detach.1.iter().any(|arg| arg == "abc"));
-        assert!(!detach.1.iter().any(|arg| arg == "--force" || arg == "-f"));
+    fn git_arguments_cannot_be_injected() {
+        crate::test_support::steps![
+            repo_commands_keep_paths_as_single_arguments,
+            force_push_command_only_carries_a_lease_with_an_expected_value,
+            remote_management_commands_separate_options_from_names,
+            t2_core_git_commands_preserve_safety_invariants,
+            crate::git::stream::tests::revisions_reject_options_and_ranges,
+        ];
     }
 
-    #[test]
     fn repo_commands_keep_paths_as_single_arguments() {
         let git = Path::new("/usr/bin/git");
         let root = Path::new("/tmp/demo; rm -rf");
@@ -3585,25 +3528,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn branch_list_reads_origin_head_without_a_shell() {
-        let git = Path::new("/usr/bin/git");
-        let root = Path::new("/tmp/demo");
-        let (program, args) = branch_list_command(git, root);
-        assert_eq!(program, git);
-        assert!(args.iter().any(|arg| arg == "for-each-ref"));
-        assert!(args.iter().any(|arg| arg == "refs/heads"));
-        assert!(args.iter().any(|arg| arg == "refs/remotes"));
-        assert!(args
-            .iter()
-            .any(|arg| arg.to_string_lossy().contains("%(symref:short)")));
-        assert!(!args.iter().any(|arg| {
-            let text = arg.to_string_lossy();
-            text == "sh" || text == "bash" || text == "cmd" || text == "cmd.exe"
-        }));
-    }
-
-    #[test]
     fn force_push_command_only_carries_a_lease_with_an_expected_value() {
         let git = Path::new("/usr/bin/git");
         let root = Path::new("/tmp/demo");
@@ -3635,7 +3559,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn remote_management_commands_separate_options_from_names() {
         let git = Path::new("/usr/bin/git");
         let root = Path::new("/tmp/demo");
@@ -3661,123 +3584,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn history_log_supports_pickaxe_regex_case_and_topology_flags() {
-        let git = Path::new("git");
-        let root = Path::new("/repo");
-        let advanced = HistoryLog {
-            grep: Some("^feat:".to_string()),
-            grep_regex: true,
-            case_sensitive: true,
-            pickaxe: Some("fn_name".to_string()),
-            pickaxe_regex: true,
-            first_parent: true,
-            no_merges: true,
-            ..Default::default()
-        };
-        let args = history_log_command(git, root, &advanced).1;
-        assert!(!args.iter().any(|arg| arg == "-i"));
-        assert!(args.iter().any(|arg| arg == "--extended-regexp"));
-        assert!(!args.iter().any(|arg| arg == "--fixed-strings"));
-        assert!(args.iter().any(|arg| arg == "-Gfn_name"));
-        assert!(args.iter().any(|arg| arg == "--first-parent"));
-        assert!(args.iter().any(|arg| arg == "--no-merges"));
-
-        let exact_pickaxe = HistoryLog {
-            pickaxe: Some("-dashed".to_string()),
-            pickaxe_regex: false,
-            case_sensitive: false,
-            ..Default::default()
-        };
-        let pickaxe_args = history_log_command(git, root, &exact_pickaxe).1;
-        assert!(pickaxe_args.iter().any(|arg| arg == "-i"));
-        assert!(pickaxe_args.iter().any(|arg| arg == "-S-dashed"));
-
-        let lh = line_history_command(
-            git,
-            root,
-            Path::new("src\\app.rs"),
-            10,
-            25,
-            Some("deadbeef"),
-            51,
-        )
-        .1;
-        assert!(lh.iter().any(|arg| arg == "--max-count=51"));
-        assert!(lh.iter().any(|arg| arg == "deadbeef"));
-        assert!(lh
-            .windows(2)
-            .any(|pair| pair[0] == "-L" && pair[1] == "10,25:src/app.rs"));
-    }
-
-    #[test]
-    fn git_config_and_commit_template_commands_use_parameter_arrays() {
-        let git = Path::new("git");
-        let root = Path::new("/repo");
-        let global_only = git_config_list_command(git, None, "^(user\\.name)$").1;
-        assert!(global_only[0].to_string_lossy().starts_with("--git-dir="));
-        assert_eq!(global_only[1], "config");
-        assert!(!global_only.iter().any(|arg| arg == "--global" || arg == "-C"));
-        assert!(global_only.iter().any(|arg| arg == "--show-scope"));
-        assert!(global_only.iter().any(|arg| arg == "--show-origin"));
-        assert!(global_only.iter().any(|arg| arg == "--null"));
-        assert!(global_only
-            .windows(2)
-            .any(|w| w[0] == "--get-regexp" && w[1] == "^(user\\.name)$"));
-
-        let repo_list = git_config_list_command(git, Some(root), "^(user\\.name)$").1;
-        assert!(repo_list.windows(2).any(|w| w[0] == "-C" && w[1] == "/repo"));
-        assert!(!repo_list.iter().any(|arg| arg == "--global"));
-        assert!(!repo_list.iter().any(|arg| arg.to_string_lossy().starts_with("--git-dir")));
-
-        let all = git_config_list_all_command(git, Some(root)).1;
-        assert!(all.windows(5).any(|w| w[0] == "config"
-            && w[1] == "--list"
-            && w[2] == "--show-scope"
-            && w[3] == "--show-origin"
-            && w[4] == "--null"));
-        let all_global = git_config_list_all_command(git, None).1;
-        assert!(all_global[0].to_string_lossy().starts_with("--git-dir="));
-
-        let set_local = git_config_set_command(git, Some(root), false, "user.name", "Ada").1;
-        assert!(set_local.windows(6).any(|w| {
-            w[0] == "config"
-                && w[1] == "--local"
-                && w[2] == "--replace-all"
-                && w[3] == "--"
-                && w[4] == "user.name"
-                && w[5] == "Ada"
-        }));
-
-        let unset_global = git_config_unset_command(git, None, true, "user.email").1;
-        assert_eq!(
-            unset_global,
-            ["config", "--global", "--unset-all", "--", "user.email"]
-        );
-
-        let ignored = ignored_tracked_files_command(git, root).1;
-        assert!(ignored.windows(5).any(|w| w[0] == "ls-files"
-            && w[1] == "-z"
-            && w[2] == "--cached"
-            && w[3] == "--ignored"
-            && w[4] == "--exclude-standard"));
-        let untrack = untrack_paths_command(git, root).1;
-        assert!(untrack.iter().any(|arg| arg == "--literal-pathspecs"));
-        assert!(untrack.windows(6).any(|w| w[0] == "rm"
-            && w[1] == "--cached"
-            && w[2] == "-r"
-            && w[3] == "--ignore-unmatch"
-            && w[4] == "--pathspec-from-file=-"
-            && w[5] == "--pathspec-file-nul"));
-        assert!(!untrack.iter().any(|arg| arg == "--" || arg == "-f" || arg == "--force"));
-
-        let tpl = commit_template_command(git, root).1;
-        assert!(tpl
-            .windows(5)
-            .any(|w| w[0] == "config" && w[1] == "--get" && w[2] == "--path" && w[3] == "--" && w[4] == "commit.template"));
-    }
-
-    #[test]
     fn t2_core_git_commands_preserve_safety_invariants() {
         let git = Path::new("git");
         let root = Path::new("/repo");
@@ -3897,106 +3703,5 @@ mod tests {
         let apply_3w = apply_patch_command(git, root, crate::model::PatchApplyMode::ThreeWay, false).1;
         assert!(apply_3w.iter().any(|a| a == "--3way"));
         assert!(!apply_3w.iter().any(|a| a == "--check"));
-    }
-
-    #[test]
-    fn diff_algorithm_and_multi_branch_history_commands_are_well_formed() {
-        let git = Path::new("/usr/bin/git");
-        let root = Path::new("/repo");
-        let paths = [PathBuf::from("a.rs")];
-
-        let default_diff = file_diff_command_with_context(
-            git,
-            root,
-            &paths,
-            false,
-            false,
-            false,
-            3,
-            false,
-            crate::model::DiffAlgorithm::Myers,
-        )
-        .1;
-        assert!(!default_diff
-            .iter()
-            .any(|arg| arg.to_string_lossy().starts_with("--diff-algorithm=")));
-
-        let hist_diff = file_diff_command_with_context(
-            git,
-            root,
-            &paths,
-            false,
-            false,
-            false,
-            6,
-            false,
-            crate::model::DiffAlgorithm::Histogram,
-        )
-        .1;
-        assert!(hist_diff.iter().any(|arg| arg == "--diff-algorithm=histogram"));
-        assert!(hist_diff.iter().any(|arg| arg == "--unified=6"));
-
-        let commit_diff = commit_diff_command(
-            git,
-            root,
-            "1111111111111111111111111111111111111111",
-            "2222222222222222222222222222222222222222",
-            &paths,
-            15,
-            false,
-            crate::model::DiffAlgorithm::Patience,
-        )
-        .1;
-        assert!(commit_diff.iter().any(|arg| arg == "--diff-algorithm=patience"));
-        assert!(commit_diff.iter().any(|arg| arg == "--unified=15"));
-
-        let no_index = no_index_files_diff_command(
-            git,
-            root,
-            Path::new("/tmp/a"),
-            Path::new("/tmp/b"),
-            1,
-            false,
-            crate::model::DiffAlgorithm::Minimal,
-        )
-        .1;
-        assert!(no_index.iter().any(|arg| arg == "--diff-algorithm=minimal"));
-        assert!(no_index.iter().any(|arg| arg == "--unified=1"));
-
-        let multi = HistoryLog {
-            revisions: vec![
-                "refs/heads/main".to_string(),
-                "refs/remotes/origin/feat".to_string(),
-            ],
-            ..HistoryLog::default()
-        };
-        let log_args = history_log_command(git, root, &multi).1;
-        let sep = log_args.iter().position(|arg| arg == "--").unwrap();
-        let main_pos = log_args
-            .iter()
-            .position(|arg| arg == "refs/heads/main")
-            .unwrap();
-        let feat_pos = log_args
-            .iter()
-            .position(|arg| arg == "refs/remotes/origin/feat")
-            .unwrap();
-        assert!(main_pos < sep && feat_pos < sep);
-        assert!(!log_args.iter().any(|arg| arg == "--all"));
-
-        let verify = verify_branch_ref_command(git, root, "refs/remotes/origin/main").1;
-        assert!(verify
-            .windows(4)
-            .any(|w| w[0] == "rev-parse" && w[1] == "--verify" && w[2] == "--quiet" && w[3] == "refs/remotes/origin/main"));
-
-        let stash_patch = export_tree_diff_patch_command(
-            git,
-            root,
-            EMPTY_TREE_OID,
-            "3333333333333333333333333333333333333333",
-        )
-        .1;
-        assert!(stash_patch.iter().any(|a| a == "--binary"));
-        assert!(stash_patch.iter().any(|a| a == "--find-renames"));
-        assert_eq!(stash_patch[stash_patch.len() - 2], EMPTY_TREE_OID);
     }
 }

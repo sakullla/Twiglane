@@ -5,8 +5,7 @@
 use super::*;
 use std::env;
 
-#[test]
-fn terminal_exit_and_close_win_over_stale_snapshots() {
+pub(crate) fn terminal_exit_and_close_win_over_stale_snapshots() {
     let directory = tempfile::tempdir().unwrap();
     let state = RemoteWorktrees::new(directory.path().to_owned());
     state.record_terminal("older", "shell", 4, true);
@@ -58,11 +57,9 @@ async fn platform_evidence(session: &Session) -> Value {
 }
 
 #[tokio::test]
+#[ignore = "真机验证：需要受控 SSH 主机、Cliora 测试库和 TWIGLANE_T4_* 环境变量"]
 async fn real_v2_opens_native_and_cliora_task() {
-    let Ok(config) = env::var("TWIGLANE_T4_SSH_CONFIG") else {
-        println!("Skipped real SSH: TWIGLANE_T4_SSH_CONFIG is unset");
-        return;
-    };
+    let config = env::var("TWIGLANE_T4_SSH_CONFIG").expect("controlled SSH config");
     let path = env::var("TWIGLANE_T4_SSH_REPO").expect("controlled remote repository");
     let host = env::var("TWIGLANE_T4_SSH_HOST").expect("SSH fixture target alias");
     let user = env::var("TWIGLANE_T4_SSH_USER").expect("SSH fixture user");

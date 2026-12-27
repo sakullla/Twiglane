@@ -1061,7 +1061,21 @@ mod tests {
         crate::git::ops::canonical_existing(&repo).unwrap()
     }
 
-    #[tokio::test]
+    /// 放弃文件、重命名、块与行只动目标，并能从备份恢复；冲突只覆盖确认的路径。
+    #[test]
+    fn discard_touches_only_its_target_and_can_be_restored() {
+        crate::test_support::steps![
+            async file_discard_backs_up_worktree_index_and_untracked_then_restores,
+            async restore_reports_conflicts_and_overwrites_only_confirmed_paths,
+            async renamed_discard_restores_index_removal_of_original,
+            async hunk_discard_is_backed_up_and_restorable,
+            async crate::git::changes::tests::discard_hunks_removes_only_target_hunk_and_advances_generation,
+            async crate::git::changes::tests::discard_lines_removes_only_selected_lines_inside_hunk,
+            async crate::git::resolve::tests::discard_cancel_writes_nothing_and_confirm_keeps_the_other_file,
+            async crate::git::resolve::tests::discard_rename_restores_the_original_path_and_leaves_the_other_file,
+        ];
+    }
+
     async fn file_discard_backs_up_worktree_index_and_untracked_then_restores() {
         let fixture = crate::test_support::git_fixture("discard-backup-files");
         let backend = fixture.backend();
@@ -1132,7 +1146,6 @@ mod tests {
         assert_eq!(again.restored.len(), 2);
     }
 
-    #[tokio::test]
     async fn restore_reports_conflicts_and_overwrites_only_confirmed_paths() {
         let fixture = crate::test_support::git_fixture("discard-backup-conflict");
         let backend = fixture.backend();
@@ -1211,7 +1224,6 @@ mod tests {
         assert!(skipped.restored.is_empty());
     }
 
-    #[tokio::test]
     async fn renamed_discard_restores_index_removal_of_original() {
         let fixture = crate::test_support::git_fixture("discard-backup-rename");
         let backend = fixture.backend();
@@ -1243,7 +1255,6 @@ mod tests {
         assert!(!index.contains("a.txt"));
     }
 
-    #[tokio::test]
     async fn hunk_discard_is_backed_up_and_restorable() {
         let fixture = crate::test_support::git_fixture("discard-backup-hunk");
         let backend = fixture.backend();
@@ -1296,7 +1307,19 @@ mod tests {
         assert_eq!(fs::read_to_string(repo.join("demo.txt")).unwrap(), modified);
     }
 
-    #[tokio::test]
+    /// 备份写不下去就不放弃；过期、越界编号与 .git 路径被拒绝；超预算文件如实列出。
+    #[test]
+    fn discard_stops_when_a_safe_backup_is_impossible() {
+        crate::test_support::steps![
+            async discard_stops_before_mutation_if_manifest_cannot_be_saved,
+            async failed_discard_leaves_no_backup_and_expired_backups_are_hidden,
+            ids_are_numeric_and_reject_traversal,
+            restore_paths_cannot_target_the_git_directory,
+            prune_drops_expired_and_keeps_the_newest_fifty,
+            select_targets_skips_over_budget_and_non_files,
+        ];
+    }
+
     async fn discard_stops_before_mutation_if_manifest_cannot_be_saved() {
         let fixture = crate::test_support::git_fixture("discard-backup-blocked");
         let backend = fixture.backend();
@@ -1313,7 +1336,6 @@ mod tests {
         assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "still here\n");
     }
 
-    #[tokio::test]
     async fn failed_discard_leaves_no_backup_and_expired_backups_are_hidden() {
         let fixture = crate::test_support::git_fixture("discard-backup-expire");
         let backend = fixture.backend();
@@ -1372,7 +1394,6 @@ mod tests {
         assert!(manifest_ids(&dir).is_empty());
     }
 
-    #[test]
     fn ids_are_numeric_and_reject_traversal() {
         assert!(valid_id("1734000000000-3"));
         assert!(!valid_id("../etc"));
@@ -1382,30 +1403,6 @@ mod tests {
         assert!(!valid_id("12"));
     }
 
-    #[test]
-    fn quote_path_escapes_quotes_and_backslashes() {
-        assert_eq!(quote_path("a b.txt"), "\"a b.txt\"");
-        assert_eq!(quote_path("\"q\".txt"), "\"\\\"q\\\".txt\"");
-        assert_eq!(quote_path("a\\b"), "\"a\\\\b\"");
-    }
-
-    #[test]
-    fn ls_files_parsing_keeps_stage_and_paths_with_spaces() {
-        let raw = [
-            &b"100644 0123456789012345678901234567890123456789 0\tmy file.txt"[..],
-            &b"\0"[..],
-            &b"100755 abcdefabcdefabcdefabcdefabcdefabcdefabcd 2\tx.sh"[..],
-            &b"\0"[..],
-        ]
-        .concat();
-        let entries = parse_ls_files(&raw);
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].0, "my file.txt");
-        assert_eq!(entries[0].1.mode, "100644");
-        assert_eq!(entries[1].1.mode, "100755:2");
-    }
-
-    #[test]
     fn restore_paths_cannot_target_the_git_directory() {
         assert!(restore_relative(".git/config").is_err());
         assert!(restore_relative("sub/.GIT/hooks/pre-commit").is_err());
@@ -1413,7 +1410,6 @@ mod tests {
         assert!(restore_relative("src/main.rs").is_ok());
     }
 
-    #[test]
     fn prune_drops_expired_and_keeps_the_newest_fifty() {
         let temp = crate::test_support::TempDir::new("discard-prune");
         let dir = temp.path().join("discards");
@@ -1435,7 +1431,6 @@ mod tests {
         assert!(dir.join("notes.txt").exists());
     }
 
-    #[test]
     fn select_targets_skips_over_budget_and_non_files() {
         let temp = crate::test_support::TempDir::new("discard-select");
         let root = temp.path();

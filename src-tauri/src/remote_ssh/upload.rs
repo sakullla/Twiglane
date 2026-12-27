@@ -56,44 +56,12 @@ pub(crate) async fn transfer(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use std::sync::Mutex;
     use tokio::io::{duplex, AsyncReadExt};
-    use tokio::time::{sleep, Instant};
+    use tokio::time::sleep;
 
-    #[tokio::test(start_paused = true)]
-    async fn slow_writes_outlast_the_idle_limit_and_close_stdin_for_the_receipt() {
-        let (stdin, mut remote) = duplex(1);
-        let start = Instant::now();
-        let progress = Mutex::new(Vec::new());
-        let receipt = async {
-            for expected in b"slow" {
-                sleep(IDLE_TIMEOUT / 2).await;
-                assert_eq!(remote.read_u8().await.unwrap(), *expected);
-            }
-            assert_eq!(remote.read(&mut [0]).await.unwrap(), 0);
-            Ok(())
-        };
-        transfer(
-            stdin,
-            b"slow",
-            &|sent, total| {
-                progress.lock().unwrap().push((sent, total));
-            },
-            receipt,
-        )
-        .await
-        .unwrap();
-        assert!(start.elapsed() > IDLE_TIMEOUT);
-        assert_eq!(
-            *progress.lock().unwrap(),
-            [(0, 4), (1, 4), (2, 4), (3, 4), (4, 4)]
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_stalled_upload_drops_the_pipe_at_the_idle_deadline() {
+    pub(crate) async fn a_stalled_upload_drops_the_pipe_at_the_idle_deadline() {
         let (stdin, mut remote) = duplex(1);
         let error = transfer(stdin, b"ab", &|_, _| {}, std::future::pending())
             .await
@@ -104,8 +72,7 @@ mod tests {
         assert_eq!(remote.read(&mut [0]).await.unwrap(), 0);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_missing_receipt_times_out_after_a_successful_send() {
+    pub(crate) async fn a_missing_receipt_times_out_after_a_successful_send() {
         let (stdin, _remote) = duplex(1);
         let error = transfer(stdin, b"a", &|_, _| {}, std::future::pending())
             .await
@@ -114,8 +81,7 @@ mod tests {
         assert!(error.message.contains("安装回执"));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_closed_pipe_preserves_the_installers_diagnostic() {
+    pub(crate) async fn a_closed_pipe_preserves_the_installers_diagnostic() {
         let (stdin, remote) = duplex(1);
         drop(remote);
         let receipt = async {

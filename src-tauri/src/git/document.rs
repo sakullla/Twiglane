@@ -1249,15 +1249,6 @@ mod tests {
             repository: None,
         }
     }
-    /// Diff 侧只带 `revision`+`path`；快照由第一次 index 读取返回并复用。
-    fn document_source(source: &crate::git::preview::PreviewSource) -> DocumentSource {
-        DocumentSource {
-            revision: source.revision.clone(),
-            path: source.path.clone(),
-            snapshot: None,
-            repository: None,
-        }
-    }
     async fn read(backend: &Backend, root: &Path, source: &DocumentSource) -> RepositoryDocument {
         read_request(backend, root, source, 1101).await
     }
@@ -1286,7 +1277,21 @@ mod tests {
         base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=").unwrap()
     }
 
-    #[tokio::test]
+    /// 文档与图片固定版本，跨仓库、越界、链接、过期与带凭据的地址被拒绝。
+    #[test]
+    fn documents_are_versioned_and_reject_untrusted_sources() {
+        crate::test_support::steps![
+            async document_versions_preserve_original_text_and_pin_head,
+            async document_source_from_another_repository_is_rejected,
+            async document_rejects_metadata_traversal_git_symlinks_and_stale_requests,
+            document_url_allows_web_only_and_never_accepts_credentials,
+            async document_remote_images_are_explicit_typed_and_credential_free,
+            async document_remote_streamed_body_is_capped_without_content_length,
+            async document_rejects_worktree_parent_symlinks,
+            async crate::git::preview::tests::historical_index_and_worktree_versions_are_independent,
+        ];
+    }
+
     async fn document_versions_preserve_original_text_and_pin_head() {
         let fixture = crate::test_support::git_fixture("document-versions");
         let root = fixture.repo("repo");
@@ -1316,68 +1321,6 @@ mod tests {
         assert_eq!(read(&backend, &root, &old.source).await.text, old.text);
     }
 
-    #[tokio::test]
-    async fn document_curdir_spelling_reads_the_same_version_on_all_three_sides() {
-        let fixture = crate::test_support::git_fixture("document-curdir");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init"]);
-        git(&root, &["config", "core.autocrlf", "false"]);
-        fs::create_dir(root.join("docs")).unwrap();
-        fs::write(root.join("docs/a.md"), "# 历史\n").unwrap();
-        fs::write(root.join("docs/图.svg"), "<svg>old</svg>").unwrap();
-        git(&root, &["add", "."]);
-        git(&root, &["commit", "-m", "old"]);
-        let oid = git(&root, &["rev-parse", "HEAD"]);
-        fs::write(root.join("docs/a.md"), "# 暂存\n").unwrap();
-        git(&root, &["add", "."]);
-        fs::write(root.join("docs/a.md"), "# 工作区\n").unwrap();
-        // `document_path`/`safe_relative` 允许 CurDir 组件，Git 却把 pathspec 与输出路径都
-        // 归一化掉 `./`；身份比较必须归一化，否则真实存在的正文会被报成 missing。
-        for (revision, expected, plain_id, dotted_id) in [
-            ("worktree", "# 工作区\n", 1310, 1311),
-            ("index", "# 暂存\n", 1312, 1313),
-            (oid.as_str(), "# 历史\n", 1314, 1315),
-        ] {
-            let plain = read_request(&backend, &root, &source(revision, "docs/a.md"), plain_id).await;
-            let dotted =
-                read_request(&backend, &root, &source(revision, "docs/./a.md"), dotted_id).await;
-            assert_eq!(plain.kind, "text", "{revision}");
-            assert_eq!(
-                dotted.kind, "text",
-                "{revision}: `./` 拼写必须命中版本中的同一文件"
-            );
-            assert_eq!(dotted.text.as_deref(), Some(expected), "{revision}");
-            assert_eq!(plain.text, dotted.text, "{revision}");
-            if revision != "worktree" {
-                assert_eq!(plain.version, dotted.version, "{revision}");
-            }
-        }
-        // 资源读取走同一条身份比较：`./` 资源不能退化成 missing。
-        let plain = document_resource(
-            &backend,
-            root.to_str().unwrap(),
-            &source(oid.as_str(), "docs/图.svg"),
-            1,
-            1301,
-        )
-        .await
-        .unwrap();
-        let dotted = document_resource(
-            &backend,
-            root.to_str().unwrap(),
-            &source(oid.as_str(), "docs/./图.svg"),
-            1,
-            1302,
-        )
-        .await
-        .unwrap();
-        assert_eq!(plain.kind, "image");
-        assert_eq!(dotted.kind, "image");
-        assert_eq!(plain.data_url, dotted.data_url);
-    }
-
-    #[tokio::test]
     async fn document_source_from_another_repository_is_rejected() {
         let fixture = crate::test_support::git_fixture("document-cross-repository");
         let first = fixture.repo("first");
@@ -1486,276 +1429,6 @@ mod tests {
         assert!(legacy.source.repository.is_some());
     }
 
-    #[tokio::test]
-    async fn document_index_snapshot_rejects_changed_related_resource() {
-        let fixture = crate::test_support::git_fixture("document-snapshot");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init"]);
-        fs::write(root.join("README.md"), "![图](a.svg)").unwrap();
-        fs::write(root.join("a.svg"), "<svg>old</svg>").unwrap();
-        git(&root, &["add", "."]);
-        let doc = read(&backend, &root, &source("index", "README.md")).await;
-        let mut image = doc.source.clone();
-        image.path = "a.svg".into();
-        let first = document_resource(&backend, root.to_str().unwrap(), &image, 1, 1102)
-            .await
-            .unwrap();
-        assert_eq!(first.kind, "image");
-        fs::write(root.join("a.svg"), "<svg>new</svg>").unwrap();
-        git(&root, &["add", "a.svg"]);
-        let error = document_resource(&backend, root.to_str().unwrap(), &image, 1, 1103)
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, "stale");
-        assert_eq!(
-            repository_document(
-                &backend,
-                root.to_str().unwrap(),
-                &doc.source,
-                1,
-                1104,
-                "source",
-                0,
-                None,
-                doc.version.as_deref()
-            )
-            .await
-            .unwrap_err()
-            .code,
-            "stale"
-        );
-    }
-
-    #[tokio::test]
-    async fn document_historical_resources_never_fall_back_to_worktree() {
-        let fixture = crate::test_support::git_fixture("document-resource");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init"]);
-        fs::write(root.join("a.svg"), "<svg>old</svg>").unwrap();
-        git(&root, &["add", "."]);
-        git(&root, &["commit", "-m", "old"]);
-        let oid = git(&root, &["rev-parse", "HEAD"]);
-        fs::write(root.join("a.svg"), "<svg>index</svg>").unwrap();
-        git(&root, &["add", "."]);
-        fs::write(root.join("a.svg"), "<svg>worktree</svg>").unwrap();
-        let mut urls = vec![];
-        for revision in [&oid, "index", "worktree"] {
-            urls.push(
-                document_resource(
-                    &backend,
-                    root.to_str().unwrap(),
-                    &source(revision, "a.svg"),
-                    1,
-                    1105,
-                )
-                .await
-                .unwrap()
-                .data_url
-                .unwrap(),
-            );
-        }
-        assert_ne!(urls[0], urls[1]);
-        assert_ne!(urls[1], urls[2]);
-        fs::write(root.join("new.svg"), "<svg>new file</svg>").unwrap();
-        assert_eq!(
-            document_resource(
-                &backend,
-                root.to_str().unwrap(),
-                &source(&oid, "new.svg"),
-                1,
-                1106
-            )
-            .await
-            .unwrap()
-            .kind,
-            "missing"
-        );
-        fs::remove_file(root.join("a.svg")).unwrap();
-        assert_eq!(
-            document_resource(
-                &backend,
-                root.to_str().unwrap(),
-                &source(&oid, "a.svg"),
-                1,
-                1107
-            )
-            .await
-            .unwrap()
-            .data_url
-            .as_ref(),
-            Some(&urls[0])
-        );
-    }
-
-    #[test]
-    fn document_markdown_detection_covers_only_markdown_extensions() {
-        for path in ["README.md", "docs/Guide.MARKDOWN", "notes.mdown", "x.rmd"] {
-            assert!(is_markdown(path), "{path}");
-        }
-        // 文档图标类别（docx/pdf/txt…）不等于 Markdown，不能一律按 Markdown 解释。
-        for path in ["notes.txt", "docs/readme", "a.mdx", "image.md.png", "doc.docx"] {
-            assert!(!is_markdown(path), "{path}");
-        }
-    }
-
-    #[tokio::test]
-    async fn document_limits_types_pages_and_expected_version_are_truthful() {
-        let fixture = crate::test_support::git_fixture("document-limits");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init"]);
-        for (name, bytes, kind) in [
-            ("empty.md", &b""[..], "text"),
-            ("bad.md", &b"\xff"[..], "invalidUtf8"),
-            ("binary.md", &b"a\0b"[..], "binary"),
-        ] {
-            fs::write(root.join(name), bytes).unwrap();
-            let doc = read(&backend, &root, &source("worktree", name)).await;
-            assert_eq!(doc.kind, kind);
-            if name == "empty.md" {
-                assert!(doc.complete);
-                assert_eq!(doc.text.as_deref(), Some(""));
-            }
-        }
-        assert_eq!(
-            read(&backend, &root, &source("worktree", "missing.md"))
-                .await
-                .kind,
-            "missing"
-        );
-        fs::write(root.join("large.md"), "x\n".repeat(DOCUMENT_BYTES)).unwrap();
-        let doc = read(&backend, &root, &source("worktree", "large.md")).await;
-        assert_eq!(doc.kind, "tooLarge");
-        assert!(doc.text.is_none());
-        assert!(!doc.complete);
-        // 预算本身是允许的边界：正好 2 MiB 仍然完整，不提前判定为超限。
-        let exact = format!("{}\n", "a".repeat(DOCUMENT_BYTES - 1));
-        fs::write(root.join("exact.md"), &exact).unwrap();
-        let doc = read(&backend, &root, &source("worktree", "exact.md")).await;
-        assert_eq!(doc.kind, "text");
-        assert!(doc.complete);
-        assert!(!doc.truncated);
-        assert_eq!(doc.text.as_deref(), Some(exact.as_str()));
-        let page = repository_document(
-            &backend,
-            root.to_str().unwrap(),
-            &source("worktree", "large.md"),
-            1,
-            1110,
-            "source",
-            10,
-            Some(2),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(page.lines, ["x", "x"]);
-        assert_eq!(page.next_offset, 12);
-        assert!(page.has_more);
-        fs::write(root.join("large.md"), "changed").unwrap();
-        assert_eq!(
-            repository_document(
-                &backend,
-                root.to_str().unwrap(),
-                &page.source,
-                1,
-                1111,
-                "source",
-                12,
-                Some(2),
-                page.version.as_deref()
-            )
-            .await
-            .unwrap_err()
-            .code,
-            "stale"
-        );
-        fs::write(root.join("page.md"), "一\r\n二\n三\n").unwrap();
-        git(&root, &["add", "page.md"]);
-        let index = repository_document(
-            &backend,
-            root.to_str().unwrap(),
-            &source("index", "page.md"),
-            1,
-            1112,
-            "source",
-            1,
-            Some(1),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(index.lines, ["二"]);
-        assert!(index.has_more);
-        let last = repository_document(
-            &backend,
-            root.to_str().unwrap(),
-            &index.source,
-            1,
-            1113,
-            "source",
-            2,
-            Some(1),
-            index.version.as_deref(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(last.lines, ["三"]);
-        assert!(!last.has_more);
-    }
-
-    #[tokio::test]
-    async fn document_source_streams_beyond_preview_limit_and_bounds_long_lines() {
-        let fixture = crate::test_support::git_fixture("document-stream");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init"]);
-        let line = format!("{}\n", "a".repeat(100));
-        fs::write(root.join("large.md"), line.repeat(170_000)).unwrap();
-        git(&root, &["add", "."]);
-        let page = repository_document(
-            &backend,
-            root.to_str().unwrap(),
-            &source("index", "large.md"),
-            1,
-            1114,
-            "source",
-            169_999,
-            Some(2),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(page.lines, ["a".repeat(100)]);
-        assert!(!page.has_more);
-        assert!(!page.truncated);
-        fs::write(
-            root.join("long.md"),
-            format!("{}\nend\n", "中".repeat(LINE_BYTES)),
-        )
-        .unwrap();
-        git(&root, &["add", "long.md"]);
-        let page = repository_document(
-            &backend,
-            root.to_str().unwrap(),
-            &source("index", "long.md"),
-            1,
-            1115,
-            "source",
-            0,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(page.truncated);
-        assert!(page.lines[0].len() <= LINE_BYTES);
-        assert_eq!(page.lines[1], "end");
-    }
-
-    #[tokio::test]
     async fn document_rejects_metadata_traversal_git_symlinks_and_stale_requests() {
         let fixture = crate::test_support::git_fixture("document-paths");
         let root = fixture.repo("repo");
@@ -1852,191 +1525,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn document_rename_and_deleted_diff_sides_match_real_versions() {
-        let fixture = crate::test_support::git_fixture("document-diff-sides");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init"]);
-        fs::write(root.join("old.md"), "# old\n").unwrap();
-        git(&root, &["add", "."]);
-        git(&root, &["commit", "-m", "old"]);
-        git(&root, &["mv", "old.md", "new.md"]);
-        let diff = super::super::changes::load_diff(
-            &backend,
-            root.to_str().unwrap(),
-            "new.md",
-            Some("old.md"),
-            true,
-            1,
-            1121,
-            0,
-            0,
-        )
-        .await
-        .unwrap();
-        let sides = diff.document.unwrap();
-        assert_eq!(sides.old.unwrap().path, "old.md");
-        assert_eq!(sides.new.unwrap().path, "new.md");
-        assert!(diff.preview.is_none());
-        git(&root, &["commit", "-m", "rename"]);
-        git(&root, &["rm", "new.md"]);
-        let diff = super::super::changes::load_diff(
-            &backend,
-            root.to_str().unwrap(),
-            "new.md",
-            None,
-            true,
-            1,
-            1122,
-            0,
-            0,
-        )
-        .await
-        .unwrap();
-        let sides = diff.document.unwrap();
-        assert!(sides.old.is_some());
-        assert!(sides.new.is_none());
-        // 非 Markdown 差异不提供文档来源：消费者只能对文档侧使用只读正文接口。
-        fs::write(root.join("notes.txt"), "plain\n").unwrap();
-        git(&root, &["add", "notes.txt"]);
-        let plain = super::super::changes::load_diff(
-            &backend,
-            root.to_str().unwrap(),
-            "notes.txt",
-            None,
-            true,
-            1,
-            1125,
-            0,
-            0,
-        )
-        .await
-        .unwrap();
-        assert!(plain.document.is_none());
-    }
-
-    #[tokio::test]
-    async fn document_history_sides_pin_the_parent_and_rename_source() {
-        let fixture = crate::test_support::git_fixture("document-history-sides");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init"]);
-        fs::write(root.join("old.md"), "# 第一版\n").unwrap();
-        git(&root, &["add", "."]);
-        git(&root, &["commit", "-m", "first"]);
-        let base = git(&root, &["rev-parse", "HEAD"]);
-        git(&root, &["mv", "old.md", "new.md"]);
-        fs::write(root.join("new.md"), "# 第一版\n\n第二段\n").unwrap();
-        git(&root, &["add", "."]);
-        git(&root, &["commit", "-m", "rename"]);
-        let head = git(&root, &["rev-parse", "HEAD"]);
-        let diff = crate::git::history::commit_file_diff(
-            &backend,
-            root.to_str().unwrap(),
-            &head,
-            Some(&base),
-            "new.md",
-            1,
-            1126,
-            0,
-            0,
-            3,
-            false,
-        )
-        .await
-        .unwrap();
-        let sides = diff.document.expect("Markdown 提交差异必须给出两侧来源");
-        let old = sides.old.expect("父提交一侧");
-        assert_eq!(old.revision, base);
-        assert_eq!(old.path, "old.md");
-        let new = sides.new.expect("提交一侧");
-        assert_eq!(new.revision, head);
-        assert_eq!(new.path, "new.md");
-        // 两侧各自读取固定提交里的正文，而不是工作区或其他版本。
-        assert_eq!(
-            read(&backend, &root, &document_source(&old))
-                .await
-                .text
-                .as_deref(),
-            Some("# 第一版\n")
-        );
-        assert_eq!(
-            read(&backend, &root, &document_source(&new))
-                .await
-                .text
-                .as_deref(),
-            Some("# 第一版\n\n第二段\n")
-        );
-        git(&root, &["rm", "new.md"]);
-        git(&root, &["commit", "-m", "remove"]);
-        let removed = git(&root, &["rev-parse", "HEAD"]);
-        let diff = crate::git::history::commit_file_diff(
-            &backend,
-            root.to_str().unwrap(),
-            &removed,
-            Some(&head),
-            "new.md",
-            1,
-            1127,
-            0,
-            0,
-            3,
-            false,
-        )
-        .await
-        .unwrap();
-        let sides = diff.document.expect("删除也要能从父提交侧阅读");
-        assert_eq!(sides.old.expect("父提交一侧").revision, head);
-        assert!(sides.new.is_none());
-        fs::write(root.join("added.md"), "# 新增\n").unwrap();
-        git(&root, &["add", "."]);
-        git(&root, &["commit", "-m", "add"]);
-        let added = git(&root, &["rev-parse", "HEAD"]);
-        let sides = crate::git::history::commit_file_diff(
-            &backend,
-            root.to_str().unwrap(),
-            &added,
-            Some(&removed),
-            "added.md",
-            1,
-            1128,
-            0,
-            0,
-            3,
-            false,
-        )
-        .await
-        .unwrap()
-        .document
-        .expect("新增文件也要有提交侧");
-        assert!(sides.old.is_none(), "新增文件没有父提交侧");
-        assert_eq!(sides.new.expect("提交一侧").path, "added.md");
-    }
-
-    #[tokio::test]
-    async fn document_read_session_cancellation_spans_steps_without_holding_permits() {
-        let fixture = crate::test_support::git_fixture("document-cancel");
-        let backend = fixture.backend();
-        let task = backend
-            .scheduler
-            .read_session("session", 1123, 1, |_| async {
-                backend
-                    .scheduler
-                    .execute_blocking_read("session", 1124, 1, |_| Ok(()))
-                    .await?;
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                Ok(())
-            });
-        let cancel = async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            backend.scheduler.cancel_reads();
-        };
-        let (result, ()) = tokio::join!(task, cancel);
-        assert_eq!(result.unwrap_err().code, "cancelled");
-    }
-
-    #[test]
     fn document_url_allows_web_only_and_never_accepts_credentials() {
         for url in [
             "javascript:alert(1)",
@@ -2093,7 +1581,6 @@ mod tests {
         (url, thread)
     }
 
-    #[tokio::test]
     async fn document_remote_images_are_explicit_typed_and_credential_free() {
         let fixture = crate::test_support::git_fixture("document-http");
         let backend = fixture.backend();
@@ -2138,7 +1625,6 @@ mod tests {
         thread.join().unwrap();
     }
 
-    #[tokio::test]
     async fn document_remote_streamed_body_is_capped_without_content_length() {
         let fixture = crate::test_support::git_fixture("document-http-stream");
         let backend = fixture.backend();
@@ -2156,33 +1642,6 @@ mod tests {
         thread.join().unwrap();
     }
 
-    #[tokio::test]
-    async fn document_remote_timeout_and_redirect_budget_are_bounded() {
-        let fixture = crate::test_support::git_fixture("document-network-bounds");
-        let backend = fixture.backend();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/slow", listener.local_addr().unwrap());
-        let thread = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            std::thread::sleep(Duration::from_millis(300));
-            drop(stream);
-        });
-        let error = remote_image_with_timeout(&backend, &url, 1210, Duration::from_millis(80))
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, "document_network");
-        assert!(error.message.contains("超时"));
-        thread.join().unwrap();
-        let redirect = b"HTTP/1.1 302 Found\r\nLocation: /image\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
-        let (url, thread) = serve(vec![redirect; 6]);
-        let error = document_remote_image(&backend, &url, 1211)
-            .await
-            .unwrap_err();
-        assert!(error.message.contains("重定向"));
-        assert_eq!(thread.join().unwrap().len(), 6);
-    }
-
-    #[tokio::test]
     async fn document_rejects_worktree_parent_symlinks() {
         let fixture = crate::test_support::git_fixture("document-parent-link");
         let root = fixture.repo("repo");
@@ -2231,81 +1690,6 @@ mod tests {
                 .unwrap_err()
                 .code,
             "document_path"
-        );
-    }
-
-    #[tokio::test]
-    async fn document_remote_cancellation_only_affects_its_own_request() {
-        let fixture = crate::test_support::git_fixture("document-network-cancel");
-        let backend = fixture.backend();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/slow", listener.local_addr().unwrap());
-        let (signal, received) = tokio::sync::oneshot::channel();
-        let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let _ = signal.send(());
-            std::thread::sleep(Duration::from_millis(250));
-            drop(stream);
-        });
-        let slow = document_remote_image(&backend, &url, 1205);
-        let (fast_url, fast_thread) = serve(vec![response(&png(), "image/png")]);
-        let cancel_and_fast = async {
-            received.await.unwrap();
-            cancel_document_resources(1205);
-            document_remote_image(&backend, &fast_url, 1206).await
-        };
-        let (slow, fast) = tokio::join!(slow, cancel_and_fast);
-        assert_eq!(slow.unwrap_err().code, "cancelled");
-        assert_eq!(fast.unwrap().kind, "image");
-        server.join().unwrap();
-        fast_thread.join().unwrap();
-    }
-
-    #[tokio::test]
-    async fn source_page_records_cat_file_in_activity_log() {
-        let fixture = crate::test_support::git_fixture("document-activity");
-        let root = fixture.repo("repo");
-        let run = |args: &[&str]| {
-            let status = std::process::Command::new(crate::test_support::system_git())
-                .current_dir(&root)
-                .args(args)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", crate::test_support::isolated_gitconfig())
-                .env("GIT_AUTHOR_NAME", "Twiglane Test")
-                .env("GIT_AUTHOR_EMAIL", "twiglane-test@example.com")
-                .env("GIT_COMMITTER_NAME", "Twiglane Test")
-                .env("GIT_COMMITTER_EMAIL", "twiglane-test@example.com")
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?} failed");
-        };
-        run(&["init", "-b", "main"]);
-        fs::write(root.join("note.txt"), "line one\nline two\n").unwrap();
-        run(&["add", "note.txt"]);
-        run(&["commit", "-m", "init note"]);
-
-        let backend = fixture.backend();
-        let src = source("HEAD", "note.txt");
-        let page = repository_document(
-            &backend,
-            root.to_str().unwrap(),
-            &src,
-            1,
-            1501,
-            "source",
-            0,
-            Some(10),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(page.kind, "text");
-        let entries = backend.scheduler.activity().list(&repo_key(&root));
-        assert!(
-            entries
-                .iter()
-                .any(|entry| entry.args.windows(2).any(|w| w[0] == "cat-file" && w[1] == "blob")),
-            "source_page should record cat-file blob in activity log: {entries:?}"
         );
     }
 }

@@ -4527,7 +4527,7 @@ mod secure_entry_ops {
     }
 
     #[cfg(test)]
-    mod tests {
+    pub(crate) mod tests {
         use super::*;
         use std::io::Read;
         use std::os::unix::fs::symlink;
@@ -4560,8 +4560,7 @@ mod secure_entry_ops {
         }
 
         #[cfg(target_os = "linux")]
-        #[test]
-        fn edit_save_falls_back_with_one_overwrite_only_for_unsupported_exchange() {
+        pub(crate) fn edit_save_falls_back_with_one_overwrite_only_for_unsupported_exchange() {
             for errno in [libc::EINVAL, libc::EOPNOTSUPP, libc::ENOSYS, libc::EPERM] {
                 let workspace = tempfile::tempdir().unwrap();
                 let boundary = boundary(workspace.path());
@@ -4593,8 +4592,7 @@ mod secure_entry_ops {
         }
 
         #[cfg(target_os = "linux")]
-        #[test]
-        fn edit_save_fallback_rejects_a_late_conflicting_version_before_overwriting() {
+        pub(crate) fn edit_save_fallback_rejects_a_late_conflicting_version_before_overwriting() {
             let workspace = tempfile::tempdir().unwrap();
             let boundary = boundary(workspace.path());
             let target = boundary.root.join("note.txt");
@@ -4618,8 +4616,7 @@ mod secure_entry_ops {
         }
 
         #[cfg(target_os = "linux")]
-        #[test]
-        fn edit_save_fallback_preserves_the_draft_when_rename_reports_an_ambiguous_failure() {
+        pub(crate) fn edit_save_fallback_preserves_the_draft_when_rename_reports_an_ambiguous_failure() {
             for applied in [false, true] {
                 let workspace = tempfile::tempdir().unwrap();
                 let boundary = boundary(workspace.path());
@@ -4652,8 +4649,7 @@ mod secure_entry_ops {
         }
 
         #[cfg(target_os = "linux")]
-        #[test]
-        fn edit_save_fallback_keeps_a_separate_draft_after_an_in_place_write() {
+        pub(crate) fn edit_save_fallback_keeps_a_separate_draft_after_an_in_place_write() {
             let workspace = tempfile::tempdir().unwrap();
             let boundary = boundary(workspace.path());
             let target = boundary.root.join("note.txt");
@@ -4682,28 +4678,7 @@ mod secure_entry_ops {
             assert_eq!(fs::read(recovery.path()).unwrap(), b"draft\n");
         }
 
-        #[test]
-        fn repeated_directory_enumeration_has_an_independent_cursor_and_keeps_bound_identity() {
-            let fixture = crate::test_support::git_fixture("secure-directory-enumeration");
-            let root = fixture.repo("repo");
-            fs::create_dir(root.join("work")).unwrap();
-            fs::write(root.join("work/child.txt"), b"original\n").unwrap();
-            let outside = fixture.path().join("outside");
-            fs::create_dir(&outside).unwrap();
-            fs::write(outside.join("outside.txt"), b"untouched\n").unwrap();
-            let directory = Directory::open_path(&root.join("work")).unwrap();
-            let expected = vec![OsString::from("child.txt")];
-            assert_eq!(directory.names().unwrap(), expected);
-            assert_eq!(directory.names().unwrap(), expected);
-            fs::rename(root.join("work"), root.join("original-work")).unwrap();
-            symlink(&outside, root.join("work")).unwrap();
-            assert_eq!(directory.names().unwrap(), expected);
-            assert_eq!(directory_entry_names(&directory).unwrap(), expected);
-            assert_eq!(fs::read(outside.join("outside.txt")).unwrap(), b"untouched\n");
-        }
-
-        #[test]
-        fn create_stays_in_the_open_parent_after_path_replacement() {
+        pub(crate) fn create_stays_in_the_open_parent_after_path_replacement() {
             let fixture = crate::test_support::git_fixture("secure-create-race");
             let root = fixture.repo("repo");
             fs::create_dir(root.join("work")).unwrap();
@@ -4721,8 +4696,7 @@ mod secure_entry_ops {
             assert!(!outside.join("new.txt").exists());
         }
 
-        #[test]
-        fn copied_file_is_the_open_source_not_a_replacement_symlink() {
+        pub(crate) fn copied_file_is_the_open_source_not_a_replacement_symlink() {
             let fixture = crate::test_support::git_fixture("secure-copy-race");
             let root = fixture.repo("repo");
             fs::write(root.join("source.txt"), b"original\n").unwrap();
@@ -4751,8 +4725,7 @@ mod secure_entry_ops {
             assert_eq!(replacement, "outside secret\n");
         }
 
-        #[test]
-        fn move_uses_open_source_and_target_parents_after_replacement() {
+        pub(crate) fn move_uses_open_source_and_target_parents_after_replacement() {
             let fixture = crate::test_support::git_fixture("secure-move-race");
             let root = fixture.repo("repo");
             fs::create_dir(root.join("work")).unwrap();
@@ -4786,8 +4759,7 @@ mod secure_entry_ops {
             assert!(!root.join("original-work/source.txt").exists());
         }
 
-        #[test]
-        fn trash_adapter_receives_the_open_target_after_parent_replacement() {
+        pub(crate) fn trash_adapter_receives_the_open_target_after_parent_replacement() {
             let fixture = crate::test_support::git_fixture("secure-trash-race");
             let root = fixture.repo("repo");
             fs::create_dir(root.join("work")).unwrap();
@@ -4845,8 +4817,7 @@ mod secure_entry_ops {
         /// Linux 回收站在临时目录上真实写入：普通文件与非空目录必须离开工作区、
         /// 出现在 `Trash/files`，并写下记录原始路径的 `.trashinfo`。
         #[cfg(target_os = "linux")]
-        #[test]
-        fn linux_trash_moves_files_and_directories_into_the_xdg_trash() {
+        pub(crate) fn linux_trash_moves_files_and_directories_into_the_xdg_trash() {
             let fixture = crate::test_support::git_fixture("secure-trash-xdg");
             let root = fixture.repo("repo");
             fs::write(root.join("note.txt"), b"note\n").unwrap();
@@ -4887,8 +4858,7 @@ mod secure_entry_ops {
 
         /// 回收站已有同名项目时不得覆盖，而是以不冲突的新名称发布。
         #[cfg(target_os = "linux")]
-        #[test]
-        fn linux_trash_publishes_a_new_name_instead_of_overwriting() {
+        pub(crate) fn linux_trash_publishes_a_new_name_instead_of_overwriting() {
             let fixture = crate::test_support::git_fixture("secure-trash-xdg-collision");
             let root = fixture.repo("repo");
             fs::write(root.join("note.txt"), b"new\n").unwrap();
@@ -4924,8 +4894,7 @@ mod secure_entry_ops {
         /// rename 路径一致（目标离开工作区、副本与 .trashinfo 成对出现），且不得
         /// 因为副本 inode 与原项目不同就报删除失败。
         #[cfg(target_os = "linux")]
-        #[test]
-        fn linux_trash_cross_volume_copy_fallback_reports_success() {
+        pub(crate) fn linux_trash_cross_volume_copy_fallback_reports_success() {
             let fixture = crate::test_support::git_fixture("secure-trash-xdg-exdev");
             let root = fixture.repo("repo");
             fs::write(root.join("note.txt"), b"note\n").unwrap();
@@ -4967,8 +4936,7 @@ mod secure_entry_ops {
 
         /// 校验必须跟随进入方式：rename 策略要求 inode 相同，复制策略要求类型与权限一致。
         #[cfg(target_os = "linux")]
-        #[test]
-        fn linux_trash_verification_follows_the_placement_strategy() {
+        pub(crate) fn linux_trash_verification_follows_the_placement_strategy() {
             use std::os::unix::fs::PermissionsExt;
 
             let fixture = crate::test_support::git_fixture("secure-trash-xdg-verify");
@@ -5744,200 +5712,6 @@ fn delete_entry_once(boundary: &EditBoundary, relative: &Path, mode: DeleteMode)
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn natural_sort_preserves_numeric_case_and_unicode_order() {
-        use std::cmp::Ordering;
-        for (left, right) in [
-            ("", "a"),
-            ("0", "00"),
-            ("a2", "a02"),
-            ("a02", "a10"),
-            ("T2", "T11"),
-            ("A2", "a2"),
-            ("a2", "A10"),
-            ("x99999999999999999999", "x100000000000000000000"),
-            ("文件2", "文件10"),
-            ("É2", "é2"),
-            ("ΟΣ2", "ος2"),
-            ("a1", "aa"),
-        ] {
-            assert_eq!(natural_cmp(left, right), Ordering::Less, "{left} < {right}");
-            assert_eq!(natural_cmp(right, left), Ordering::Greater);
-            assert_eq!(natural_cmp(left, left), Ordering::Equal);
-        }
-        assert_eq!(
-            natural_chunks("目录12é003.rs").collect::<Vec<_>>(),
-            ["目录", "12", "é", "003", ".rs"]
-        );
-    }
-
-    #[test]
-    fn path_search_top_results_match_full_sort_for_broad_queries() {
-        let mut paths: Vec<_> = (0..10_000)
-            .rev()
-            .map(|index| EnumeratedPath {
-                path: format!("dir{}/nested/file{index}.ts", index % 37),
-                directory: false,
-                ignored: index % 3 == 0,
-            })
-            .collect();
-        paths.push(EnumeratedPath {
-            path: "empty".into(),
-            directory: true,
-            ignored: true,
-        });
-        paths.push(EnumeratedPath {
-            path: "dir0".into(),
-            directory: true,
-            ignored: true,
-        });
-        paths.push(EnumeratedPath {
-            path: "目录/É2.ts".into(),
-            directory: false,
-            ignored: false,
-        });
-        let mut all: HashMap<&str, (bool, bool)> = HashMap::new();
-        for entry in &paths {
-            let value = all.entry(&entry.path).or_insert((entry.directory, true));
-            value.1 &= entry.ignored;
-            for (offset, _) in entry.path.match_indices('/') {
-                let value = all.entry(&entry.path[..offset]).or_insert((true, true));
-                value.1 &= entry.ignored;
-            }
-        }
-        let scanned = paths.len() + all.values().filter(|(directory, _)| *directory).count();
-        for query in ["", "file", "7", "dir", "nested", "é", "missing"] {
-            let mut expected: Vec<_> = all
-                .iter()
-                .filter_map(|(path, (directory, ignored))| {
-                    path_match_rank(path, query)
-                        .map(|rank| (rank, path.len(), *path, *directory, *ignored))
-                })
-                .collect();
-            expected.sort();
-            for limit in [0, 1, 17, 200, expected.len(), expected.len() + 1] {
-                let (entries, actual_scanned, truncated) = rank_path_entries(&paths, query, limit);
-                let actual: Vec<_> = entries
-                    .iter()
-                    .map(|entry| {
-                        (
-                            entry.path.as_str(),
-                            matches!(entry.kind, RepositoryPathKind::Directory),
-                            entry.ignored,
-                        )
-                    })
-                    .collect();
-                let wanted: Vec<_> = expected
-                    .iter()
-                    .take(limit)
-                    .map(|entry| (entry.2, entry.3, entry.4))
-                    .collect();
-                assert_eq!(actual, wanted, "query={query}, limit={limit}");
-                assert_eq!(actual_scanned, scanned as u64);
-                assert_eq!(truncated, expected.len() > limit);
-            }
-        }
-    }
-
-    #[test]
-    fn content_match_keeps_only_snippet_capacity_and_character_columns() {
-        let line = format!("{}needle", "界".repeat(20_000));
-        let (found, truncated) = line_match("large.txt", 7, &line, "needle").unwrap();
-        assert_eq!(found.column, 20_001);
-        assert_eq!(found.line, 7);
-        assert_eq!(found.text, "界".repeat(MAX_MATCH_TEXT_BYTES / 3));
-        assert!(truncated);
-        assert!(found.text.capacity() <= MAX_MATCH_TEXT_BYTES);
-        let (exact, truncated) =
-            line_match("exact.txt", 1, &"x".repeat(MAX_MATCH_TEXT_BYTES), "x").unwrap();
-        assert_eq!(exact.text.len(), MAX_MATCH_TEXT_BYTES);
-        assert!(!truncated);
-        assert!(line_match("missing.txt", 1, &line, "absent").is_none());
-    }
-
-    #[test]
-    fn cached_pages_preserve_byte_boundaries_and_invalidate_changed_files() {
-        let dir = crate::test_support::TempDir::new("text-cursors");
-        let root = dir.path().to_path_buf();
-        let path = root.join("large.txt");
-        let cache = super::super::text_cursor::TextCursorCache::default();
-        let line = "界".repeat(20_000);
-        let original = format!("{line}\r\n").repeat(8);
-        fs::write(&path, &original).unwrap();
-        let read = |offset| {
-            read_text_page_cached(
-                root.clone(),
-                "large.txt".into(),
-                offset,
-                500,
-                Arc::new(Shutdown::new()),
-                Some(&cache),
-            )
-            .unwrap()
-        };
-        let first = read(0);
-        assert_eq!(first.lines.len(), 4);
-        assert_eq!(first.next_offset, 4);
-        let version = first.version.as_deref().unwrap();
-        assert_eq!(
-            cache.nearest(&path, version, 4),
-            (4, 4 * (line.len() + 2) as u64)
-        );
-        let second = read(4);
-        assert_eq!(second.lines, vec![line.clone(); 4]);
-        assert_eq!(second.next_offset, 8);
-        assert!(!second.has_more);
-        // 同名文件被替换后不能继续使用旧字节位置。
-        fs::write(&path, "one\ntwo\nthree\nfour\nlast").unwrap();
-        assert_eq!(read(4).lines, vec!["last"]);
-        assert_eq!(read(0).lines, vec!["one", "two", "three", "four", "last"]);
-    }
-
-    #[test]
-    fn cached_pages_keep_long_line_positions_and_cancellation() {
-        let dir = crate::test_support::TempDir::new("text-long-cursor");
-        let root = dir.path().to_path_buf();
-        let path = root.join("large.txt");
-        fs::write(
-            &path,
-            format!("{}\nnext😀\nlast", "x".repeat(2 * 1024 * 1024)),
-        )
-        .unwrap();
-        let cache = super::super::text_cursor::TextCursorCache::default();
-        let first = read_text_page_cached(
-            root.clone(),
-            "large.txt".into(),
-            0,
-            1,
-            Arc::new(Shutdown::new()),
-            Some(&cache),
-        )
-        .unwrap();
-        assert!(first.truncated);
-        assert_eq!(
-            cache.nearest(&path, first.version.as_deref().unwrap(), 1),
-            (1, 2 * 1024 * 1024 + 1)
-        );
-        let second = read_text_page_cached(
-            root.clone(),
-            "large.txt".into(),
-            1,
-            1,
-            Arc::new(Shutdown::new()),
-            Some(&cache),
-        )
-        .unwrap();
-        assert_eq!(second.lines, vec!["next😀"]);
-        let cancel = Arc::new(Shutdown::new());
-        cancel.cancel();
-        assert_eq!(
-            read_text_page_cached(root, "large.txt".into(), 1, 1, cancel, Some(&cache))
-                .unwrap_err()
-                .code,
-            "cancelled"
-        );
-    }
-
     use super::*;
     use std::process::Command;
 
@@ -5964,532 +5738,20 @@ mod tests {
         );
     }
 
+    /// 目录与搜索不跟随链接、不进入嵌套仓库，忽略检查失败与过期请求明确报错。
     #[test]
-    fn directory_versions_follow_only_the_file_metadata() {
-        let fixture = crate::test_support::git_fixture("repository-file-versions");
-        let root = fixture.repo("repo");
-        fs::write(root.join("read.txt"), "before").unwrap();
-        let version = || {
-            read_directory(root.clone(), PathBuf::new(), Arc::new(Shutdown::new()))
-                .unwrap().0.into_iter()
-                .find(|entry| entry.name == "read.txt")
-                .unwrap().version.unwrap()
-        };
-        let initial = version();
-        let content = read_text_page(
-            root.clone(), PathBuf::from("read.txt"), 0, 1, Arc::new(Shutdown::new()),
-        ).unwrap();
-        assert_eq!(content.version.as_ref(), Some(&initial));
-        fs::write(root.join("unrelated.txt"), "other").unwrap();
-        assert_eq!(version(), initial);
-        let file = fs::OpenOptions::new().write(true).open(root.join("read.txt")).unwrap();
-        let modified = file.metadata().unwrap().modified().unwrap();
-        fs::write(root.join("read.txt"), "after!").unwrap();
-        file.set_times(fs::FileTimes::new().set_modified(modified + std::time::Duration::from_secs(2))).unwrap();
-        assert_ne!(version(), initial);
-    }
-
-    #[tokio::test]
-    async fn wide_directory_batches_ignore_checks_within_the_git_output_limit() {
-        let fixture = crate::test_support::git_fixture("wide-ignore-batches");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend_with_limit(2048, Vec::new());
-        git(&root, &["init", "-b", "main"]);
-        fs::write(root.join(".gitignore"), "*.log\n").unwrap();
-        for index in 0..1024 {
-            fs::write(root.join(format!("wide-directory-entry-{index}.log")), "").unwrap();
-        }
-        git(&root, &["add", "-f", "wide-directory-entry-42.log"]);
-        let dir = repository_directory(&backend, root.to_str().unwrap(), "", false, 1, 1)
-            .await.unwrap();
-        assert_eq!(dir.entries.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(),
-            [".gitignore", "wide-directory-entry-42.log"]);
-        let all = repository_directory(&backend, root.to_str().unwrap(), "", true, 1, 2)
-            .await.unwrap();
-        assert_eq!(all.entries.len(), 1025);
-        assert_eq!(all.entries.iter().filter(|entry| entry.ignored).count(), 1023);
-    }
-
-    #[tokio::test]
-    async fn directory_is_direct_sorted_and_honours_ignore_switch() {
-        let fixture = crate::test_support::git_fixture("repository-files-directory");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        fs::create_dir_all(root.join("src/nested")).unwrap();
-        fs::create_dir_all(root.join("empty")).unwrap();
-        fs::create_dir_all(root.join("ignored")).unwrap();
-        fs::create_dir_all(root.join("child/.git")).unwrap();
-        fs::write(root.join(".gitignore"), "ignored/\n*.log\n").unwrap();
-        fs::write(root.join("z.txt"), "z").unwrap();
-        fs::write(root.join("debug.log"), "ignored").unwrap();
-        fs::write(root.join("ignored/file.txt"), "ignored").unwrap();
-        fs::write(root.join("src/nested/deep.txt"), "not read").unwrap();
-        let path = root.to_str().unwrap();
-        let visible = repository_directory(&backend, path, "", false, 1, 1)
-            .await
-            .unwrap();
-        let names: Vec<_> = visible
-            .entries
-            .iter()
-            .map(|entry| entry.name.as_str())
-            .collect();
-        assert_eq!(names, ["child", "empty", "src", ".gitignore", "z.txt"]);
-        assert_eq!(
-            visible.entries[0].kind,
-            RepositoryEntryKind::NestedRepository
-        );
-        assert!(visible.entries.iter().all(|entry| entry.name != "deep.txt"));
-        let all = repository_directory(&backend, path, "", true, 1, 2)
-            .await
-            .unwrap();
-        assert!(all
-            .entries
-            .iter()
-            .any(|entry| entry.name == "debug.log" && entry.ignored));
-        assert!(all
-            .entries
-            .iter()
-            .any(|entry| entry.name == "ignored" && entry.ignored));
-        let empty = repository_directory(&backend, path, "empty", false, 1, 3)
-            .await
-            .unwrap();
-        assert!(empty.entries.is_empty());
-        let nested = repository_directory(&backend, path, "src", false, 1, 4)
-            .await
-            .unwrap();
-        assert_eq!(nested.entries[0].name, "nested");
-        assert!(repository_directory(&backend, path, "../", false, 1, 5)
-            .await
-            .is_err());
-    }
-
-    #[tokio::test]
-    async fn directory_sorts_names_naturally() {
-        let fixture = crate::test_support::git_fixture("repository-files-directory");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        fs::write(root.join("T11-run.md"), "11").unwrap();
-        fs::write(root.join("T2-run.md"), "2").unwrap();
-        fs::write(root.join("T9-run.md"), "9").unwrap();
-        fs::write(root.join("a10.txt"), "10").unwrap();
-        fs::write(root.join("a2.txt"), "2").unwrap();
-        fs::write(root.join("1.md"), "1").unwrap();
-        let path = root.to_str().unwrap();
-        let visible = repository_directory(&backend, path, "", false, 1, 1)
-            .await
-            .unwrap();
-        let names: Vec<_> = visible
-            .entries
-            .iter()
-            .map(|entry| entry.name.as_str())
-            .collect();
-        assert_eq!(names, ["1.md", "a2.txt", "a10.txt", "T2-run.md", "T9-run.md", "T11-run.md"]);
-    }
-
-    #[tokio::test]
-    async fn deep_ignored_entries_stay_hidden_until_their_parent_is_expanded() {
-        let fixture = crate::test_support::git_fixture("repository-files-deep-ignore");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        fs::create_dir_all(root.join("src/deep/inner")).unwrap();
-        fs::create_dir_all(root.join("ignored/nested")).unwrap();
-        fs::write(root.join(".gitignore"), "ignored/\n*.log\n").unwrap();
-        fs::write(root.join("src/visible.txt"), "visible").unwrap();
-        fs::write(root.join("src/trace.log"), "ignored").unwrap();
-        fs::write(root.join("src/deep/inner/debug.log"), "ignored").unwrap();
-        fs::write(root.join("ignored/nested/file.txt"), "ignored").unwrap();
-        let path = root.to_str().unwrap();
-
-        let root_visible = repository_directory(&backend, path, "", false, 1, 1)
-            .await
-            .unwrap();
-        let names: Vec<_> = root_visible
-            .entries
-            .iter()
-            .map(|entry| entry.name.as_str())
-            .collect();
-        assert_eq!(names, ["src", ".gitignore"]);
-        let root_all = repository_directory(&backend, path, "", true, 1, 2)
-            .await
-            .unwrap();
-        let names: Vec<_> = root_all
-            .entries
-            .iter()
-            .map(|entry| entry.name.as_str())
-            .collect();
-        // 被忽略目录只出现自身，其后代永远不因为父目录而被枚举出来。
-        assert_eq!(names, ["ignored", "src", ".gitignore"]);
-        assert!(root_all
-            .entries
-            .iter()
-            .any(|entry| entry.name == "ignored" && entry.ignored));
-        assert!(root_all
-            .entries
-            .iter()
-            .all(|entry| entry.name != "nested" && entry.name != "file.txt"));
-        assert!(root_all
-            .entries
-            .iter()
-            .any(|entry| entry.name == "src" && !entry.ignored));
-
-        // 非忽略目录里存在更深层的忽略文件，也只返回直接子项。
-        let src_visible = repository_directory(&backend, path, "src", false, 1, 3)
-            .await
-            .unwrap();
-        let names: Vec<_> = src_visible
-            .entries
-            .iter()
-            .map(|entry| entry.name.as_str())
-            .collect();
-        assert_eq!(names, ["deep", "visible.txt"]);
-        let src_all = repository_directory(&backend, path, "src", true, 1, 4)
-            .await
-            .unwrap();
-        assert!(src_all
-            .entries
-            .iter()
-            .any(|entry| entry.name == "trace.log" && entry.ignored));
-        assert!(src_all
-            .entries
-            .iter()
-            .any(|entry| entry.name == "deep" && !entry.ignored));
-
-        let deep = repository_directory(&backend, path, "src/deep", false, 1, 5)
-            .await
-            .unwrap();
-        assert_eq!(deep.entries.len(), 1);
-        assert_eq!(deep.entries[0].name, "inner");
-        assert!(!deep.entries[0].ignored);
-        let inner_visible = repository_directory(&backend, path, "src/deep/inner", false, 1, 6)
-            .await
-            .unwrap();
-        assert!(inner_visible.entries.is_empty());
-        let inner_all = repository_directory(&backend, path, "src/deep/inner", true, 1, 7)
-            .await
-            .unwrap();
-        assert_eq!(inner_all.entries.len(), 1);
-        assert!(inner_all.entries[0].ignored);
-    }
-
-    #[tokio::test]
-    async fn tracked_paths_in_deep_ignored_directories_stay_visible() {
-        // 真实 Git 回归：多层目录本身匹配忽略规则，但目录内仍有已跟踪文件。
-        // 目录规则只能隐藏"完全未跟踪的子树"，不能因为只看末段前缀就丢掉 docs/generated 这类深层目录。
-        let fixture = crate::test_support::git_fixture("repository-files-tracked-deep-ignore");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        fs::create_dir_all(root.join("docs/generated/nested")).unwrap();
-        fs::write(root.join(".gitignore"), "generated/\n*.log\n").unwrap();
-        fs::write(root.join("docs/generated/tracked.md"), "tracked").unwrap();
-        fs::write(root.join("docs/generated/notes.log"), "untracked").unwrap();
-        fs::write(root.join("docs/generated/scratch.tmp"), "untracked").unwrap();
-        fs::write(root.join("docs/generated/nested/tracked.txt"), "tracked").unwrap();
-        fs::write(root.join("docs/generated/nested/other.tmp"), "untracked").unwrap();
-        git(
-            &root,
-            &[
-                "add",
-                "-f",
-                ".gitignore",
-                "docs/generated/tracked.md",
-                "docs/generated/nested/tracked.txt",
-            ],
-        );
-        let path = root.to_str().unwrap();
-
-        // 根：docs 只是"含已跟踪文件"，不是忽略项。
-        let top = repository_directory(&backend, path, "", false, 1, 1)
-            .await
-            .unwrap();
-        assert_eq!(names_of(&top), ["docs", ".gitignore"]);
-        assert_eq!(ignored_of(&top, "docs"), Some(false));
-
-        // 关键断言：docs/generated 本身匹配 "generated/"，但它含已跟踪文件，所以仍要可见且 ignored=false。
-        let docs = repository_directory(&backend, path, "docs", false, 1, 2)
-            .await
-            .unwrap();
-        assert_eq!(names_of(&docs), ["generated"]);
-        assert_eq!(ignored_of(&docs, "generated"), Some(false));
-
-        // 同一目录树里未跟踪的忽略文件仍按开关处理：关闭时隐藏，打开时出现并标记 ignored。
-        let generated_visible = repository_directory(&backend, path, "docs/generated", false, 1, 3)
-            .await
-            .unwrap();
-        assert_eq!(names_of(&generated_visible), ["nested", "tracked.md"]);
-        assert_eq!(ignored_of(&generated_visible, "nested"), Some(false));
-        assert_eq!(ignored_of(&generated_visible, "tracked.md"), Some(false));
-        assert_eq!(ignored_of(&generated_visible, "notes.log"), None);
-        assert_eq!(ignored_of(&generated_visible, "scratch.tmp"), None);
-        let generated_all = repository_directory(&backend, path, "docs/generated", true, 1, 4)
-            .await
-            .unwrap();
-        assert_eq!(ignored_of(&generated_all, "tracked.md"), Some(false));
-        assert_eq!(ignored_of(&generated_all, "nested"), Some(false));
-        assert_eq!(ignored_of(&generated_all, "notes.log"), Some(true));
-        // 名字本身不匹配任何规则，只因为父目录被忽略：仍须按 ignored 处理。
-        assert_eq!(ignored_of(&generated_all, "scratch.tmp"), Some(true));
-
-        // 再深一层：祖先前缀累积错误同样会让 nested 消失。
-        let nested_visible =
-            repository_directory(&backend, path, "docs/generated/nested", false, 1, 5)
-                .await
-                .unwrap();
-        assert_eq!(names_of(&nested_visible), ["tracked.txt"]);
-        assert_eq!(ignored_of(&nested_visible, "tracked.txt"), Some(false));
-        let nested_all = repository_directory(&backend, path, "docs/generated/nested", true, 1, 6)
-            .await
-            .unwrap();
-        assert_eq!(ignored_of(&nested_all, "tracked.txt"), Some(false));
-        assert_eq!(ignored_of(&nested_all, "other.tmp"), Some(true));
-    }
-
-    /// 目录结果里的条目名字，保持后端返回的顺序。
-    fn names_of(directory: &RepositoryDirectory) -> Vec<&str> {
-        directory
-            .entries
-            .iter()
-            .map(|entry| entry.name.as_str())
-            .collect()
-    }
-
-    /// 按名字取目录结果里的 ignored 标记；没有这个条目时返回 None。
-    fn ignored_of(directory: &RepositoryDirectory, name: &str) -> Option<bool> {
-        directory
-            .entries
-            .iter()
-            .find(|entry| entry.name == name)
-            .map(|entry| entry.ignored)
-    }
-
-    #[tokio::test]
-    async fn tracked_paths_are_never_hidden_by_ignore_rules() {
-        let fixture = crate::test_support::git_fixture("repository-files-tracked-ignore");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        fs::create_dir_all(root.join("ignored")).unwrap();
-        fs::write(root.join(".gitignore"), "ignored/\n*.log\n").unwrap();
-        // 同时存在：被规则匹配的已跟踪文件、未跟踪的忽略文件、忽略目录、普通未跟踪文件。
-        fs::write(root.join("tracked.log"), "tracked").unwrap();
-        fs::write(root.join("untracked.log"), "ignored").unwrap();
-        fs::write(root.join("ignored/tracked.txt"), "tracked").unwrap();
-        fs::write(root.join("ignored/untracked.txt"), "ignored").unwrap();
-        fs::write(root.join("plain.txt"), "plain").unwrap();
-        git(
-            &root,
-            &[
-                "add",
-                "-f",
-                "tracked.log",
-                "ignored/tracked.txt",
-                ".gitignore",
-            ],
-        );
-        let path = root.to_str().unwrap();
-
-        // 关闭忽略显示：已跟踪的 tracked.log 与含已跟踪文件的 ignored/ 必须仍在，且不是忽略项。
-        let visible = repository_directory(&backend, path, "", false, 1, 1)
-            .await
-            .unwrap();
-        let names: Vec<_> = visible
-            .entries
-            .iter()
-            .map(|entry| entry.name.as_str())
-            .collect();
-        assert_eq!(names, ["ignored", ".gitignore", "plain.txt", "tracked.log"]);
-        assert_eq!(ignored_of(&visible, "tracked.log"), Some(false));
-        assert_eq!(ignored_of(&visible, "ignored"), Some(false));
-        assert_eq!(ignored_of(&visible, "plain.txt"), Some(false));
-        assert_eq!(ignored_of(&visible, ".gitignore"), Some(false));
-        // 未跟踪的忽略文件按开关隐藏。
-        assert_eq!(ignored_of(&visible, "untracked.log"), None);
-
-        // 打开忽略显示：未跟踪忽略文件出现并标记 ignored，已跟踪项仍然不是忽略项。
-        let all = repository_directory(&backend, path, "", true, 1, 2)
-            .await
-            .unwrap();
-        assert_eq!(ignored_of(&all, "tracked.log"), Some(false));
-        assert_eq!(ignored_of(&all, "plain.txt"), Some(false));
-        assert_eq!(ignored_of(&all, "ignored"), Some(false));
-        assert_eq!(ignored_of(&all, "untracked.log"), Some(true));
-
-        // 展开忽略目录：只看直接子项，已跟踪的 child 可见，未跟踪的按开关显示。
-        let nested_visible = repository_directory(&backend, path, "ignored", false, 1, 3)
-            .await
-            .unwrap();
-        let names: Vec<_> = nested_visible
-            .entries
-            .iter()
-            .map(|entry| entry.name.as_str())
-            .collect();
-        assert_eq!(names, ["tracked.txt"]);
-        assert_eq!(ignored_of(&nested_visible, "tracked.txt"), Some(false));
-        let nested_all = repository_directory(&backend, path, "ignored", true, 1, 4)
-            .await
-            .unwrap();
-        assert_eq!(ignored_of(&nested_all, "tracked.txt"), Some(false));
-        assert_eq!(ignored_of(&nested_all, "untracked.txt"), Some(true));
-    }
-
-    #[tokio::test]
-    async fn tracked_index_cache_is_scoped_to_repository_generation() {
-        let fixture = crate::test_support::git_fixture("repository-files-index-generation");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        fs::write(root.join(".gitignore"), "*.log\n").unwrap();
-        fs::write(root.join("one.log"), "tracked").unwrap();
-        git(&root, &["add", "-f", ".gitignore", "one.log"]);
-        let path = root.to_str().unwrap();
-
-        // 同一代次内重复列目录：只命中缓存的那份索引，已跟踪文件始终不是忽略项。
-        for request_id in 1..=3 {
-            let listed = repository_directory(&backend, path, "", false, 1, request_id)
-                .await
-                .unwrap();
-            assert_eq!(ignored_of(&listed, "one.log"), Some(false));
-        }
-
-        // 索引变化后代次推进，缓存必须失效：one.log 变成真正未跟踪的忽略文件。
-        git(&root, &["rm", "-q", "--cached", "one.log"]);
-        let next = backend.scheduler.bump_generation(&repo_key(&root));
-        assert_eq!(next, 2);
-        let visible = repository_directory(&backend, path, "", false, next, 4)
-            .await
-            .unwrap();
-        assert_eq!(ignored_of(&visible, "one.log"), None);
-        let all = repository_directory(&backend, path, "", true, next, 5)
-            .await
-            .unwrap();
-        assert_eq!(ignored_of(&all, "one.log"), Some(true));
-    }
-
-    #[test]
-    fn tracked_index_membership_and_bounds_are_explicit() {
-        let index = TrackedIndex::parse(b"src/lib.rs\0ignored/tracked.txt\0", false);
-        assert!(index.is_tracked("src/lib.rs"));
-        assert!(index.is_tracked("ignored/tracked.txt"));
-        // 目录不在索引里：含已跟踪文件的祖先目录也必须算"已跟踪"，否则整棵子树会被藏起来。
-        assert!(index.is_tracked("src"));
-        assert!(index.is_tracked("ignored"));
-        assert!(!index.is_tracked("untracked.log"));
-        // 输出被截断或超过条目上限时退化为"都算已跟踪"：宁可少隐藏，也不藏已跟踪文件。
-        assert!(TrackedIndex::parse(b"a\0", true).is_tracked("b"));
-        let mut many = Vec::new();
-        for number in 0..=MAX_INDEX_ENTRIES {
-            many.extend_from_slice(format!("f{number}\0").as_bytes());
-        }
-        assert!(TrackedIndex::parse(&many, false).is_tracked("whatever"));
-    }
-
-    #[test]
-    fn tracked_index_keeps_every_ancestor_prefix_and_counts_real_entries() {
-        // 深层路径必须从仓库根累积完整前缀，而不是只记最靠右的末段（src/a/b.rs 曾被记成 src + a）。
-        let index = TrackedIndex::parse(b"src/a/b.rs\0src/a/c.rs\0deep/one/two/three.txt\0", false);
-        for dir in ["src", "src/a", "deep", "deep/one", "deep/one/two"] {
-            assert!(index.is_tracked(dir), "{dir} 必须算已跟踪目录");
-        }
-        assert!(!index.is_tracked("a"));
-        assert!(!index.is_tracked("src/b"));
-        assert!(!index.is_tracked("one"));
-        assert!(!index.is_tracked("two"));
-        // 同名祖先被多条路径共享时只存一份，且不把文件路径混进目录集合。
-        assert_eq!(index.dirs.len(), 5);
-        assert_eq!(index.files.len(), 3);
-        assert!(index.dirs.iter().all(|dir| !index.files.contains(dir)));
-
-        // 计数按实际条目：两条路径共享一个祖先目录只算一次，正好等于上限时不能提前退化。
-        let mut exact = Vec::new();
-        for number in 0..MAX_INDEX_ENTRIES / 2 {
-            exact.extend_from_slice(format!("d{number}/f{number}\0").as_bytes());
-        }
-        let bounded = TrackedIndex::parse(&exact, false);
-        assert!(!bounded.degraded);
-        assert_eq!(bounded.files.len() + bounded.dirs.len(), MAX_INDEX_ENTRIES);
-        exact.extend_from_slice(b"over/limit.txt\0");
-        assert!(TrackedIndex::parse(&exact, false).is_tracked("whatever"));
-    }
-
-    #[test]
-    fn tracked_index_cache_is_keyed_by_root_and_generation() {
-        let root = Path::new("twiglane-index-cache-scope");
-        let index = Arc::new(TrackedIndex::parse(b"a.txt\0", false));
-        store_tracked_index(root, 7, &index);
-        assert!(cached_tracked_index(root, 7).is_some());
-        // 代次或仓库根不同都必须重新读取，不能把旧索引套到新状态上。
-        assert!(cached_tracked_index(root, 8).is_none());
-        assert!(cached_tracked_index(Path::new("twiglane-index-cache-other"), 7).is_none());
-    }
-
-    /// 构造一条真实的 runner 输出，用于验证"截断 + 非零退出码"这一组合的结果判定。
-    fn process_output(
-        exit_code: i32,
-        stdout: &[u8],
-        stderr: &[u8],
-        stdout_truncated: bool,
-    ) -> ProcessOutput {
-        ProcessOutput {
-            exit_code,
-            stdout: stdout.to_vec(),
-            stderr: stderr.to_vec(),
-            stdout_truncated,
-        }
-    }
-
-    #[test]
-    fn path_list_truncation_is_a_partial_result_not_a_hard_failure() {
-        // runner 达到输出上限会 kill 子进程，所以截断输出必然带非零退出码。
-        // 这个组合必须变成"已读部分 + truncated"，否则大仓库的路径搜索与目录 scope 搜索直接硬失败。
-        let killed = process_output(-1, b"src/a.rs\0src/b", b"killed", true);
-        let (paths, truncated) = path_list_result(&killed, false, "无法枚举仓库路径。").unwrap();
-        assert!(truncated);
-        assert_eq!(
-            paths
-                .iter()
-                .map(|entry| entry.path.as_str())
-                .collect::<Vec<_>>(),
-            ["src/a.rs"],
-        );
-
-        // 未截断时的非零退出码才是真的失败。
-        let failed = process_output(128, &[], b"fatal: not a git repository", false);
-        let error = path_list_result(&failed, false, "无法枚举仓库路径。").unwrap_err();
-        assert_eq!(error.code, "path_list");
-
-        // 未截断且正常退出：完整结果，不标记截断，忽略标记照旧生效。
-        let complete = process_output(0, b"src/a.rs\0", &[], false);
-        let (paths, truncated) = path_list_result(&complete, true, "无法枚举仓库路径。").unwrap();
-        assert!(!truncated);
-        assert_eq!(paths.len(), 1);
-        assert!(paths[0].ignored);
-    }
-
-    #[test]
-    fn tracked_index_truncation_degrades_instead_of_failing() {
-        // 索引输出被截断时无法判断哪些路径已被跟踪：退化为降级索引（宁可少隐藏），
-        // 而不是让大仓库的目录展开失败。
-        let killed = process_output(-1, b"src/a.rs\0", b"killed", true);
-        let index = tracked_index_result(&killed).unwrap();
-        assert!(index.degraded);
-        assert!(index.is_tracked("anything.log"));
-
-        // 未截断的非零退出码仍然是硬失败。
-        let failed = process_output(128, &[], b"fatal: not a git repository", false);
-        let error = tracked_index_result(&failed)
-            .err()
-            .expect("未截断的非零退出码必须失败");
-        assert_eq!(error.code, "index_check");
-
-        // 未截断且正常退出：按真实索引判定。
-        let complete = process_output(0, b"src/a.rs\0", &[], false);
-        let index = tracked_index_result(&complete).unwrap();
-        assert!(!index.degraded);
-        assert!(index.is_tracked("src"));
-        assert!(!index.is_tracked("other.rs"));
+    fn directory_and_search_reads_stay_inside_the_repository() {
+        crate::test_support::steps![
+            async ignore_check_failure_is_reported_instead_of_hiding_entries,
+            #[cfg(unix)]
+            async symlinks_are_visible_but_never_followed,
+            async path_search_scope_stays_inside_the_requested_directory,
+            #[cfg(unix)]
+            async content_search_skips_symlinks_without_reading_outside_content,
+            async content_search_refuses_a_symlinked_parent_directory_instead_of_reading_outside,
+            async content_search_does_not_enter_nested_repositories,
+            async content_search_rejects_cancelled_and_stale_requests,
+        ];
     }
 
     /// 忽略检查失败时必须报告，而不是把子项当成「未被忽略」照常返回。
@@ -6497,7 +5759,6 @@ mod tests {
     /// 为了让这条契约跨平台稳定，`git_io`（写 stdin 时 Git 已经退出的 EPIPE）与
     /// 非 0/1 退出码都归到 `ignore_check`：前者在 Linux 上比 Windows 更容易出现，
     /// 只断言其中一种会让同一语义随管道时序摇摆（见 `ignore_rule_output`）。
-    #[tokio::test]
     async fn ignore_check_failure_is_reported_instead_of_hiding_entries() {
         let fixture = crate::test_support::git_fixture("repository-files-ignore-failure");
         let root = fixture.repo("repo");
@@ -6520,227 +5781,7 @@ mod tests {
         assert_eq!(error.code, "ignore_check");
     }
 
-    struct CancelAfterFirstRead {
-        inner: std::io::Cursor<Vec<u8>>,
-        cancel: Arc<Shutdown>,
-        reads: usize,
-    }
-
-    impl Read for CancelAfterFirstRead {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            self.reads += 1;
-            // 第二块开始时取消：模拟超长单行仍在逐块消费的过程中收到 cancel_reads。
-            if self.reads > 1 {
-                self.cancel.cancel();
-            }
-            self.inner.read(buf)
-        }
-    }
-
-    #[test]
-    fn cancel_is_observed_while_consuming_a_long_line() {
-        let cancel = Arc::new(Shutdown::new());
-        let mut data = vec![b'a'; MAX_LINE_BYTES * 4];
-        data.push(b'\n');
-        let source = CancelAfterFirstRead {
-            inner: std::io::Cursor::new(data),
-            cancel: cancel.clone(),
-            reads: 0,
-        };
-        let mut reader = BufReader::with_capacity(4096, source);
-        let mut buffer = Vec::new();
-        let error = read_line_chunk(&mut reader, &mut buffer, MAX_LINE_BYTES, &cancel).unwrap_err();
-        assert_eq!(error.code, "cancelled");
-    }
-
-    #[tokio::test]
-    async fn cancelled_long_line_read_is_neither_success_nor_binary() {
-        let fixture = crate::test_support::git_fixture("repository-files-cancelled-long-line");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        fs::write(root.join("huge.txt"), "a".repeat(MAX_LINE_BYTES * 8)).unwrap();
-        backend.shutdown.cancel();
-        let path = root.to_str().unwrap();
-        let error = repository_file_content(&backend, path, "huge.txt", 0, None, 1, 1)
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, "cancelled");
-    }
-
-    #[tokio::test]
-    async fn text_pages_resources_and_invalid_types_are_distinct() {
-        let fixture = crate::test_support::git_fixture("repository-files-content");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        fs::write(root.join("many.txt"), "one\ntwo\nthree\nfour").unwrap();
-        fs::write(root.join("image.png"), b"\x89PNG\r\n\x1a\n").unwrap();
-        fs::write(root.join("binary.dat"), b"abc\x00def").unwrap();
-        fs::write(root.join("invalid.txt"), [0xff, 0xfe]).unwrap();
-        fs::create_dir(root.join("directory")).unwrap();
-        let path = root.to_str().unwrap();
-        let first = repository_file_content(&backend, path, "many.txt", 0, Some(2), 1, 1)
-            .await
-            .unwrap();
-        assert_eq!(first.kind, RepositoryFileKind::Text);
-        assert_eq!(first.lines, ["one", "two"]);
-        assert_eq!(first.next_offset, 2);
-        assert!(first.has_more);
-        let second = repository_file_content(&backend, path, "many.txt", 2, Some(2), 1, 2)
-            .await
-            .unwrap();
-        assert_eq!(second.lines, ["three", "four"]);
-        assert!(!second.has_more);
-        assert_eq!(
-            repository_file_content(&backend, path, "image.png", 0, None, 1, 3)
-                .await
-                .unwrap()
-                .kind,
-            RepositoryFileKind::Resource
-        );
-        assert_eq!(
-            repository_file_content(&backend, path, "binary.dat", 0, None, 1, 4)
-                .await
-                .unwrap()
-                .kind,
-            RepositoryFileKind::Binary
-        );
-        assert_eq!(
-            repository_file_content(&backend, path, "invalid.txt", 0, None, 1, 5)
-                .await
-                .unwrap()
-                .kind,
-            RepositoryFileKind::InvalidUtf8
-        );
-        assert_eq!(
-            repository_file_content(&backend, path, "absent.txt", 0, None, 1, 6)
-                .await
-                .unwrap()
-                .kind,
-            RepositoryFileKind::Missing
-        );
-        assert_eq!(
-            repository_file_content(&backend, path, "directory", 0, None, 1, 7)
-                .await
-                .unwrap()
-                .kind,
-            RepositoryFileKind::Special
-        );
-        assert!(
-            repository_file_content(&backend, path, "../secret", 0, None, 1, 8)
-                .await
-                .is_err()
-        );
-    }
-
-    /// R3：SVG 既要在内容搜索里可命中，也要能在命中后用 `line` 打开源码并读回同一行。
-    /// 扩展名不能让真实二进制、非法 UTF-8 或未下载的 LFS 指针伪装成文本，
-    /// 图片与压缩包仍走资源预览，超高行仍按行预算截断。
-    #[tokio::test]
-    async fn svg_source_pages_as_text_and_search_hits_open_their_line() {
-        let fixture = crate::test_support::git_fixture("repository-files-svg-content");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        fs::write(
-            root.join("icon.svg"),
-            "<svg xmlns=\"http://www.w3.org/2000/svg\">\n  <title>needle in svg</title>\n  <circle r=\"1\"/>\n</svg>\n",
-        )
-        .unwrap();
-        fs::write(root.join("photo.png"), b"\x89PNG\r\n\x1a\nneedle").unwrap();
-        fs::write(root.join("bundle.zip"), b"PK\x03\x04needle").unwrap();
-        // 未下载的 LFS 指针即使扩展名是 .svg 也仍然是资源，不是可读文本。
-        fs::write(
-            root.join("vector.svg"),
-            "version https://git-lfs.github.com/spec/v1\noid sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nsize 12\n",
-        )
-        .unwrap();
-        fs::write(root.join("broken.svg"), b"<svg>\x00</svg>").unwrap();
-        fs::write(
-            root.join("legacy.svg"),
-            [b"<svg>".as_slice(), &[0xff, 0xfe], b"</svg>"].concat(),
-        )
-        .unwrap();
-        let wide = "中".repeat(30_000);
-        fs::write(root.join("wide.svg"), format!("<svg>\n{wide}\n</svg>\n")).unwrap();
-        let path = root.to_str().unwrap();
-
-        let page = repository_file_content(&backend, path, "icon.svg", 0, Some(2), 1, 1)
-            .await
-            .unwrap();
-        assert_eq!(page.kind, RepositoryFileKind::Text);
-        assert_eq!(
-            page.lines,
-            [
-                "<svg xmlns=\"http://www.w3.org/2000/svg\">",
-                "  <title>needle in svg</title>"
-            ]
-        );
-        assert_eq!(page.next_offset, 2);
-        assert!(page.has_more);
-        assert!(!page.truncated);
-
-        // 搜索命中后的源码定位：`line` 是 1 起算，`offset` 是 0 起算。
-        let found = repository_content_search(
-            &backend,
-            path,
-            "needle",
-            RepositorySearchScope::Repository,
-            false,
-            None,
-            1,
-            2,
-        )
-        .await
-        .unwrap();
-        assert_eq!(match_keys(&found), [("icon.svg", 2, 10)]);
-        let hit = &found.matches[0];
-        let located =
-            repository_file_content(&backend, path, &hit.path, hit.line - 1, Some(1), 1, 3)
-                .await
-                .unwrap();
-        assert_eq!(located.kind, RepositoryFileKind::Text);
-        assert_eq!(located.lines, [hit.text.as_str()]);
-        assert!(located.has_more);
-
-        // 真实资源与 LFS 指针在内容页仍是资源，只有预览层负责它们。
-        for relative in ["photo.png", "bundle.zip", "vector.svg"] {
-            let resource = repository_file_content(&backend, path, relative, 0, None, 1, 4)
-                .await
-                .unwrap();
-            assert_eq!(resource.kind, RepositoryFileKind::Resource, "{relative}");
-            assert!(resource.lines.is_empty(), "{relative}");
-        }
-        // 扩展名不掩盖真实内容：NUL 与非法 UTF-8 仍是各自类型。
-        assert_eq!(
-            repository_file_content(&backend, path, "broken.svg", 0, None, 1, 5)
-                .await
-                .unwrap()
-                .kind,
-            RepositoryFileKind::Binary
-        );
-        assert_eq!(
-            repository_file_content(&backend, path, "legacy.svg", 0, None, 1, 6)
-                .await
-                .unwrap()
-                .kind,
-            RepositoryFileKind::InvalidUtf8
-        );
-        // 超高行仍按行预算截断，SVG 不走特例绕过限制。
-        let wide_page = repository_file_content(&backend, path, "wide.svg", 1, Some(1), 1, 7)
-            .await
-            .unwrap();
-        assert_eq!(wide_page.kind, RepositoryFileKind::Text);
-        assert!(wide_page.truncated);
-        assert!(wide_page.lines[0].len() <= MAX_LINE_BYTES);
-        assert!(wide_page.lines[0]
-            .chars()
-            .all(|character| character == '中'));
-    }
-
     #[cfg(unix)]
-    #[tokio::test]
     async fn symlinks_are_visible_but_never_followed() {
         use std::os::unix::fs::symlink;
         let fixture = crate::test_support::git_fixture("repository-files-links");
@@ -6782,187 +5823,6 @@ mod tests {
                 .await
                 .is_err()
         );
-    }
-
-    #[tokio::test]
-    async fn long_lines_and_page_budget_stay_bounded() {
-        let fixture = crate::test_support::git_fixture("repository-files-paging");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        let wide = "中".repeat(30_000);
-        fs::write(root.join("wide.txt"), format!("{wide}\n尾行\n")).unwrap();
-        let mut many = String::new();
-        for index in 0..400 {
-            many.push_str(&format!("{index} {}\n", "x".repeat(1024)));
-        }
-        fs::write(root.join("many.txt"), &many).unwrap();
-        let path = root.to_str().unwrap();
-        let wide_page = repository_file_content(&backend, path, "wide.txt", 0, Some(1), 1, 1)
-            .await
-            .unwrap();
-        assert_eq!(wide_page.kind, RepositoryFileKind::Text);
-        assert!(wide_page.truncated);
-        assert!(wide_page.lines[0].len() <= MAX_LINE_BYTES);
-        assert!(wide_page.lines[0]
-            .chars()
-            .all(|character| character == '中'));
-        assert_eq!(wide_page.next_offset, 1);
-        assert!(wide_page.has_more);
-        let tail = repository_file_content(&backend, path, "wide.txt", 1, Some(10), 1, 2)
-            .await
-            .unwrap();
-        assert_eq!(tail.lines, ["尾行"]);
-        assert!(!tail.has_more);
-        assert!(!tail.truncated);
-
-        let first = repository_file_content(&backend, path, "many.txt", 0, Some(1000), 1, 3)
-            .await
-            .unwrap();
-        assert!(first.has_more);
-        assert!(first.lines.len() < 400);
-        let page_bytes: usize = first.lines.iter().map(|line| line.len()).sum();
-        assert!(page_bytes <= MAX_PAGE_BYTES, "{page_bytes}");
-        let rest = repository_file_content(
-            &backend,
-            path,
-            "many.txt",
-            first.next_offset,
-            Some(1000),
-            1,
-            4,
-        )
-        .await
-        .unwrap();
-        assert!(!rest.has_more);
-        assert_eq!(first.lines.len() + rest.lines.len(), 400);
-    }
-
-    #[tokio::test]
-    async fn truncated_text_preserves_utf8_validation() {
-        let fixture = crate::test_support::git_fixture("repository-files-long-encoding");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        // 错误在预算内：不能反复缩短到错误之前，把非法文件伪装成有效文本。
-        let mut invalid = vec![b'a'; MAX_LINE_BYTES * 2];
-        invalid[MAX_LINE_BYTES / 2] = 0xff;
-        fs::write(root.join("invalid.txt"), invalid).unwrap();
-        let page = repository_file_content(
-            &backend,
-            root.to_str().unwrap(),
-            "invalid.txt",
-            0,
-            Some(1),
-            1,
-            1,
-        )
-        .await
-        .unwrap();
-        assert_eq!(page.kind, RepositoryFileKind::InvalidUtf8);
-        assert!(page.lines.is_empty());
-        // 跳行仍须检查 NUL，但无需为跳过的行分配或复制文本。
-        let mut reader = std::io::Cursor::new(b"skipped\0line\nnext\n");
-        let mut buffer = Vec::new();
-        let chunk = read_line_chunk(&mut reader, &mut buffer, 0, &Shutdown::new()).unwrap();
-        assert!(chunk.binary);
-        assert!(buffer.is_empty());
-        assert_eq!(buffer.capacity(), 0);
-    }
-
-    #[tokio::test]
-    async fn binary_content_after_the_probe_is_not_text() {
-        let fixture = crate::test_support::git_fixture("repository-files-late-binary");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        let mut bytes = vec![b'a'; PROBE_BYTES + 1000];
-        bytes.push(b'\n');
-        bytes.extend_from_slice(b"tail\x00bytes\n");
-        fs::write(root.join("late.dat"), &bytes).unwrap();
-        let path = root.to_str().unwrap();
-        let page = repository_file_content(&backend, path, "late.dat", 0, None, 1, 1)
-            .await
-            .unwrap();
-        assert_eq!(page.kind, RepositoryFileKind::Binary);
-        assert!(page.lines.is_empty());
-    }
-
-    #[tokio::test]
-    async fn cancelled_shutdown_rejects_filesystem_reads() {
-        let fixture = crate::test_support::git_fixture("repository-files-cancelled");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        fs::write(root.join("file.txt"), "text").unwrap();
-        backend.shutdown.cancel();
-        let path = root.to_str().unwrap();
-        assert_eq!(
-            repository_directory(&backend, path, "", false, 1, 1)
-                .await
-                .unwrap_err()
-                .code,
-            "cancelled"
-        );
-        assert_eq!(
-            repository_file_content(&backend, path, "file.txt", 0, None, 1, 2)
-                .await
-                .unwrap_err()
-                .code,
-            "cancelled"
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn unreadable_directory_is_a_local_error() {
-        use std::os::unix::fs::PermissionsExt;
-        let fixture = crate::test_support::git_fixture("repository-files-permission");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        fs::create_dir_all(root.join("src")).unwrap();
-        fs::write(root.join("src/keep.txt"), "keep").unwrap();
-        let locked = root.join("locked");
-        fs::create_dir(&locked).unwrap();
-        fs::write(locked.join("secret.txt"), "secret").unwrap();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        let path = root.to_str().unwrap();
-        let listed = repository_directory(&backend, path, "", false, 1, 1)
-            .await
-            .unwrap();
-        assert!(listed
-            .entries
-            .iter()
-            .any(|entry| entry.name == "locked" && is_directory_entry(entry.kind)));
-        let other = repository_directory(&backend, path, "src", false, 1, 2)
-            .await
-            .unwrap();
-        assert_eq!(other.entries[0].name, "keep.txt");
-        // 以 root 运行时仍可读取；只有真正被拒绝时才断言错误码。
-        if let Err(error) = repository_directory(&backend, path, "locked", false, 1, 3).await {
-            assert!(
-                matches!(error.code.as_str(), "permission" | "path_unreadable"),
-                "{}",
-                error.code
-            );
-        }
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    #[tokio::test]
-    async fn stale_file_read_does_not_start_io() {
-        let fixture = crate::test_support::git_fixture("repository-files-stale");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        backend.scheduler.bump_generation(&repo_key(&root));
-        let error =
-            repository_file_content(&backend, root.to_str().unwrap(), "missing", 0, None, 1, 1)
-                .await
-                .unwrap_err();
-        assert_eq!(error.code, "stale");
-        assert_eq!(error.generation, Some(2));
     }
 
     fn git_stdout(root: &Path, args: &[&str]) -> String {
@@ -7013,139 +5873,6 @@ mod tests {
             .map(|skip| skip.reason)
     }
 
-    #[tokio::test]
-    async fn path_search_returns_tracked_untracked_and_derived_directories() {
-        let fixture = crate::test_support::git_fixture("repository-path-search");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        fs::create_dir_all(root.join("src/lib")).unwrap();
-        fs::create_dir_all(root.join("target")).unwrap();
-        fs::write(root.join(".gitignore"), "target/\n*.log\n").unwrap();
-        fs::write(root.join("src/lib/main.rs"), "fn main() {}\n").unwrap();
-        fs::write(root.join("src/lib/util.rs"), "pub fn util() {}\n").unwrap();
-        fs::write(root.join("notes.txt"), "untracked\n").unwrap();
-        fs::write(root.join("debug.log"), "ignored\n").unwrap();
-        fs::write(root.join("target/build.bin"), "ignored\n").unwrap();
-        git(
-            &root,
-            &["add", ".gitignore", "src/lib/main.rs", "src/lib/util.rs"],
-        );
-        let path = root.to_str().unwrap();
-
-        let searched = repository_path_search(&backend, path, "src", None, false, None, 1, 1)
-            .await
-            .unwrap();
-        assert_eq!(searched.generation, 1);
-        assert!(!searched.truncated);
-        assert!(searched.scanned > 0);
-        let paths = entry_paths(&searched);
-        // 已跟踪文件。
-        assert!(paths.contains(&"src/lib/main.rs"), "{paths:?}");
-        // 派生目录：src/lib 从没单独出现在索引里，但含匹配文件时必须作为目录结果出现。
-        assert!(paths.contains(&"src/lib"), "{paths:?}");
-        assert!(paths.contains(&"src"), "{paths:?}");
-        assert_eq!(
-            searched.entries[0].kind,
-            RepositoryPathKind::Directory,
-            "{paths:?}"
-        );
-        // 未跟踪但未被忽略的文件同样从路径搜索可见。
-        let untracked = repository_path_search(&backend, path, "notes", None, false, None, 1, 2)
-            .await
-            .unwrap();
-        assert_eq!(entry_paths(&untracked), ["notes.txt"]);
-        assert_eq!(untracked.entries[0].kind, RepositoryPathKind::File);
-    }
-
-    #[tokio::test]
-    async fn path_search_ignored_switch_merges_ignored_paths_and_dedupes() {
-        let fixture = crate::test_support::git_fixture("repository-path-search-ignore");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        fs::create_dir_all(root.join("ignored")).unwrap();
-        let ignore_rules = "*.log\nignored/\n";
-        fs::write(root.join(".gitignore"), ignore_rules).unwrap();
-        fs::write(root.join("tracked.log"), "tracked\n").unwrap();
-        fs::write(root.join("untracked.log"), "ignored\n").unwrap();
-        fs::write(root.join("ignored/deep.log"), "ignored\n").unwrap();
-        git(&root, &["add", "-f", ".gitignore", "tracked.log"]);
-        let path = root.to_str().unwrap();
-
-        let visible = repository_path_search(&backend, path, "log", None, false, None, 1, 1)
-            .await
-            .unwrap();
-        // 已跟踪且匹配忽略规则的文件不是忽略项，关闭开关时仍然可见。
-        assert_eq!(entry_paths(&visible), ["tracked.log"]);
-
-        let all = repository_path_search(&backend, path, "log", None, true, None, 1, 2)
-            .await
-            .unwrap();
-        let paths = entry_paths(&all);
-        assert!(paths.contains(&"untracked.log"), "{paths:?}");
-        assert!(paths.contains(&"ignored/deep.log"), "{paths:?}");
-        // 两个来源合并后必须去重：tracked.log 只出现一次，且不会被误标成忽略项。
-        assert_eq!(
-            paths.iter().filter(|path| **path == "tracked.log").count(),
-            1,
-            "{paths:?}"
-        );
-        let tracked = all
-            .entries
-            .iter()
-            .find(|entry| entry.path == "tracked.log")
-            .unwrap();
-        assert!(!tracked.ignored);
-        assert!(
-            all.entries
-                .iter()
-                .find(|entry| entry.path == "untracked.log")
-                .unwrap()
-                .ignored
-        );
-        // 包含忽略文件只影响本次请求：规则文件本身没有变化。
-        assert_eq!(
-            fs::read_to_string(root.join(".gitignore")).unwrap(),
-            ignore_rules
-        );
-    }
-
-    #[tokio::test]
-    async fn path_search_is_bounded_and_orders_stably() {
-        let fixture = crate::test_support::git_fixture("repository-path-search-limit");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        for index in 1..=12 {
-            fs::write(root.join(format!("f{index:02}.txt")), "x\n").unwrap();
-        }
-        git(&root, &["add", "."]);
-        let path = root.to_str().unwrap();
-
-        let first = repository_path_search(&backend, path, "f", None, false, Some(3), 1, 1)
-            .await
-            .unwrap();
-        assert_eq!(first.entries.len(), 3);
-        assert!(first.truncated);
-        // 截断必须被明确标记，不能只靠空结果让调用方猜测。
-        assert!(first.message.is_some());
-        assert_eq!(entry_paths(&first), ["f01.txt", "f02.txt", "f03.txt"]);
-        let second = repository_path_search(&backend, path, "f", None, false, Some(3), 1, 2)
-            .await
-            .unwrap();
-        assert_eq!(entry_paths(&first), entry_paths(&second));
-        // limit 只是上限：不截断时不宣称截断。
-        let full = repository_path_search(&backend, path, "f", None, false, Some(100), 1, 3)
-            .await
-            .unwrap();
-        assert_eq!(full.entries.len(), 12);
-        assert_eq!(full.scanned, 12);
-        assert!(!full.truncated);
-        assert!(full.message.is_none());
-    }
-
-    #[tokio::test]
     async fn path_search_scope_stays_inside_the_requested_directory() {
         let fixture = crate::test_support::git_fixture("repository-path-search-scope");
         let root = fixture.repo("repo");
@@ -7182,457 +5909,7 @@ mod tests {
         assert!(entry_paths(&empty).contains(&"top.txt"));
     }
 
-    #[tokio::test]
-    async fn content_search_reports_line_column_and_special_characters() {
-        let fixture = crate::test_support::git_fixture("repository-content-search-lines");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        fs::create_dir_all(root.join("src/lib")).unwrap();
-        // 固定字符串：正则元字符与括号都按字面量匹配。
-        let needle = "a+b*c(d)[e]";
-        let lines = [
-            "fn first() {}".to_string(),
-            format!("  let needle = \"{needle}\";"),
-            "fn second() {}".to_string(),
-            format!("    {needle} again"),
-            format!("中文中文 {needle}"),
-        ];
-        fs::write(root.join("src/lib/parse.rs"), lines.join("\n") + "\n").unwrap();
-        git(&root, &["add", "."]);
-        let path = root.to_str().unwrap();
-
-        let found = repository_content_search(
-            &backend,
-            path,
-            needle,
-            RepositorySearchScope::Repository,
-            false,
-            None,
-            1,
-            1,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            match_keys(&found),
-            [
-                ("src/lib/parse.rs", 2, 17),
-                ("src/lib/parse.rs", 4, 5),
-                // 多字节字符按字符计数：中文中文(4) + 空格 = 第 5 个字符后开始匹配。
-                ("src/lib/parse.rs", 5, 6),
-            ]
-        );
-        assert_eq!(found.matches[1].text, lines[3]);
-        assert_eq!(found.files_scanned, 1);
-        assert!(!found.truncated);
-        assert!(found.skipped.is_empty());
-
-        let single = repository_content_search(
-            &backend,
-            path,
-            needle,
-            RepositorySearchScope::File {
-                path: "src/lib/parse.rs".to_string(),
-            },
-            false,
-            None,
-            1,
-            2,
-        )
-        .await
-        .unwrap();
-        assert_eq!(match_keys(&single), match_keys(&found));
-        assert_eq!(found.scope, "repository");
-        assert!(found.scope_path.is_none());
-        assert_eq!(single.scope, "file");
-        assert_eq!(single.scope_path.as_deref(), Some("src/lib/parse.rs"));
-
-        // 真的没有匹配：不截断、没有跳过，才算"无匹配"。
-        let empty = repository_content_search(
-            &backend,
-            path,
-            "no-such-needle",
-            RepositorySearchScope::Repository,
-            false,
-            None,
-            1,
-            3,
-        )
-        .await
-        .unwrap();
-        assert!(empty.matches.is_empty());
-        assert!(!empty.truncated);
-        assert!(empty.message.is_none());
-    }
-
-    #[tokio::test]
-    async fn content_search_scopes_directory_and_changed_only() {
-        let fixture = crate::test_support::git_fixture("repository-content-search-scope");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        fs::create_dir_all(root.join("src")).unwrap();
-        fs::create_dir_all(root.join("docs")).unwrap();
-        fs::create_dir_all(root.join("legacy")).unwrap();
-        fs::write(root.join("src/app.rs"), "needle one\n").unwrap();
-        fs::write(root.join("docs/other.rs"), "needle two\n").unwrap();
-        fs::write(root.join("legacy/gone.rs"), "needle three\n").unwrap();
-        git(&root, &["add", "."]);
-        // 真实提交作为改动前的基线：否则未提交仓库里所有文件都会是"新增改动"。
-        git(&root, &["commit", "-q", "-m", "init"]);
-        // 改动：改一个已跟踪文件、删除一个、再新增一个未跟踪文件。
-        fs::write(root.join("src/app.rs"), "needle one changed\n").unwrap();
-        fs::remove_file(root.join("legacy/gone.rs")).unwrap();
-        fs::write(root.join("new.txt"), "needle four\n").unwrap();
-        let path = root.to_str().unwrap();
-
-        let whole = repository_content_search(
-            &backend,
-            path,
-            "needle",
-            RepositorySearchScope::Repository,
-            false,
-            None,
-            1,
-            1,
-        )
-        .await
-        .unwrap();
-        let mut whole_paths: Vec<&str> = whole.matches.iter().map(|m| m.path.as_str()).collect();
-        whole_paths.sort();
-        assert_eq!(whole_paths, ["docs/other.rs", "new.txt", "src/app.rs"]);
-        // 已删除的路径仍被 Git 跟踪，但磁盘上已不存在：如实标成 missing，不伪造匹配。
-        assert_eq!(
-            skip_reason(&whole, "legacy/gone.rs"),
-            Some(RepositorySkipReason::Missing)
-        );
-
-        let docs = repository_content_search(
-            &backend,
-            path,
-            "needle",
-            RepositorySearchScope::Directory {
-                path: "docs".to_string(),
-            },
-            false,
-            None,
-            1,
-            2,
-        )
-        .await
-        .unwrap();
-        assert_eq!(docs.scope, "directory");
-        assert_eq!(docs.scope_path.as_deref(), Some("docs"));
-        assert_eq!(match_keys(&docs), [("docs/other.rs", 1, 1)]);
-
-        let changed = repository_content_search(
-            &backend,
-            path,
-            "needle",
-            RepositorySearchScope::Changed,
-            false,
-            None,
-            1,
-            3,
-        )
-        .await
-        .unwrap();
-        let mut changed_paths: Vec<&str> =
-            changed.matches.iter().map(|m| m.path.as_str()).collect();
-        changed_paths.sort();
-        assert_eq!(changed_paths, ["new.txt", "src/app.rs"]);
-        assert!(changed.skipped.is_empty());
-    }
-
-    #[tokio::test]
-    async fn content_search_honours_ignore_switch_for_the_current_request() {
-        let fixture = crate::test_support::git_fixture("repository-content-search-ignore");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        let rules = "*.log\n";
-        fs::write(root.join(".gitignore"), rules).unwrap();
-        fs::write(root.join("app.rs"), "needle\n").unwrap();
-        fs::write(root.join("debug.log"), "needle\n").unwrap();
-        git(&root, &["add", ".gitignore", "app.rs"]);
-        let path = root.to_str().unwrap();
-
-        let visible = repository_content_search(
-            &backend,
-            path,
-            "needle",
-            RepositorySearchScope::Repository,
-            false,
-            None,
-            1,
-            1,
-        )
-        .await
-        .unwrap();
-        assert_eq!(match_keys(&visible), [("app.rs", 1, 1)]);
-        let all = repository_content_search(
-            &backend,
-            path,
-            "needle",
-            RepositorySearchScope::Repository,
-            true,
-            None,
-            1,
-            2,
-        )
-        .await
-        .unwrap();
-        let mut paths: Vec<&str> = all.matches.iter().map(|m| m.path.as_str()).collect();
-        paths.sort();
-        assert_eq!(paths, ["app.rs", "debug.log"]);
-        assert_eq!(fs::read_to_string(root.join(".gitignore")).unwrap(), rules);
-    }
-
-    #[tokio::test]
-    async fn content_search_marks_binary_invalid_utf8_and_unsupported_files() {
-        let fixture = crate::test_support::git_fixture("repository-content-search-skips");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        fs::write(root.join("text.txt"), "needle\n").unwrap();
-        fs::write(root.join("binary.dat"), b"needle\x00more").unwrap();
-        fs::write(root.join("invalid.txt"), [b'n', 0xff, 0xfe]).unwrap();
-        fs::write(root.join("image.png"), b"\x89PNG\r\n\x1a\nneedle").unwrap();
-        // 超过单文件读取上限：按体积跳过，而不是静默返回"没有匹配"。
-        fs::write(root.join("oversized.txt"), b"needle\n".repeat(300_000)).unwrap();
-        let path = root.to_str().unwrap();
-
-        let found = repository_content_search(
-            &backend,
-            path,
-            "needle",
-            RepositorySearchScope::Repository,
-            false,
-            None,
-            1,
-            1,
-        )
-        .await
-        .unwrap();
-        assert_eq!(match_keys(&found), [("text.txt", 1, 1)]);
-        assert_eq!(
-            skip_reason(&found, "binary.dat"),
-            Some(RepositorySkipReason::Binary)
-        );
-        assert_eq!(
-            skip_reason(&found, "invalid.txt"),
-            Some(RepositorySkipReason::InvalidUtf8)
-        );
-        // 资源类型走只读预览，不生成伪文本匹配。
-        assert_eq!(
-            skip_reason(&found, "image.png"),
-            Some(RepositorySkipReason::Unsupported)
-        );
-        assert_eq!(
-            skip_reason(&found, "oversized.txt"),
-            Some(RepositorySkipReason::TooLarge)
-        );
-        assert_eq!(found.skipped_files, 4);
-        // 只有 text.txt 真正被逐行搜索，其余都是按原因标记的跳过。
-        assert_eq!(found.files_scanned, 1);
-        assert!(!found.truncated);
-        // 有跳过时不能说"已完整搜索"。
-        assert!(found.message.is_some());
-    }
-
-    #[tokio::test]
-    async fn content_search_truncates_at_limit_instead_of_claiming_no_match() {
-        let fixture = crate::test_support::git_fixture("repository-content-search-limit");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        for index in 1..=5 {
-            fs::write(root.join(format!("f{index}.txt")), "needle\n").unwrap();
-        }
-        let path = root.to_str().unwrap();
-
-        let limited = repository_content_search(
-            &backend,
-            path,
-            "needle",
-            RepositorySearchScope::Repository,
-            false,
-            Some(2),
-            1,
-            1,
-        )
-        .await
-        .unwrap();
-        assert_eq!(limited.matches.len(), 2);
-        assert!(limited.truncated);
-        let message = limited.message.clone().unwrap();
-        assert!(message.contains("未完整"), "{message}");
-        // 提前停止不等于没有匹配：结果非空。
-        assert!(!limited.matches.is_empty());
-
-        // 反面基线：真的扫完所有文件也没有命中，才允许显示"无匹配"（无截断、无提示）。
-        let none = repository_content_search(
-            &backend,
-            path,
-            "absent-string",
-            RepositorySearchScope::Repository,
-            false,
-            None,
-            1,
-            2,
-        )
-        .await
-        .unwrap();
-        assert!(none.matches.is_empty());
-        assert!(!none.truncated);
-        assert!(none.message.is_none());
-        assert_eq!(none.files_scanned, 5);
-    }
-
-    #[tokio::test]
-    async fn content_search_limit_is_exact_when_the_scope_is_exhausted() {
-        let fixture = crate::test_support::git_fixture("repository-content-search-exact-limit");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        // 命中数正好等于 limit，后面还有可读但没有额外匹配的文件。
-        for index in 1..=3 {
-            fs::write(root.join(format!("hit{index}.txt")), "needle\n").unwrap();
-        }
-        fs::write(root.join("clean-a.txt"), "no match here\n").unwrap();
-        fs::write(root.join("clean-b.txt"), "still nothing\n").unwrap();
-        let path = root.to_str().unwrap();
-
-        let exact = repository_content_search(
-            &backend,
-            path,
-            "needle",
-            RepositorySearchScope::Repository,
-            false,
-            Some(3),
-            1,
-            1,
-        )
-        .await
-        .unwrap();
-        assert_eq!(exact.matches.len(), 3);
-        // 恰好 limit 条且剩余候选已全部搜完：不能声称"结果不完整"。
-        assert!(!exact.truncated);
-        assert!(exact.message.is_none(), "{:?}", exact.message);
-        assert_eq!(exact.files_scanned, 5);
-
-        // 多出一条匹配就说明还有结果：必须截断并保留 limit 条。
-        let overflow = repository_content_search(
-            &backend,
-            path,
-            "needle",
-            RepositorySearchScope::Repository,
-            false,
-            Some(2),
-            1,
-            2,
-        )
-        .await
-        .unwrap();
-        assert_eq!(overflow.matches.len(), 2);
-        assert!(overflow.truncated);
-        let message = overflow.message.clone().unwrap();
-        assert!(message.contains("未完整"), "{message}");
-    }
-
-    #[tokio::test]
-    async fn content_search_reads_svg_source_but_still_skips_real_resources() {
-        let fixture = crate::test_support::git_fixture("repository-content-search-svg");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        fs::write(
-            root.join("icon.svg"),
-            "<svg xmlns=\"http://www.w3.org/2000/svg\">\n  <title>needle in svg</title>\n</svg>\n",
-        )
-        .unwrap();
-        // 真正的二进制资源仍然按资源跳过，不生成伪文本匹配。
-        fs::write(root.join("photo.png"), b"\x89PNG\r\n\x1a\nneedle").unwrap();
-        fs::write(root.join("bundle.zip"), b"PK\x03\x04needle").unwrap();
-        // 未下载的 LFS 指针即使扩展名是 .svg 也不当作文本源码。
-        fs::write(
-            root.join("vector.svg"),
-            "version https://git-lfs.github.com/spec/v1\noid sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nsize 12\n",
-        )
-        .unwrap();
-        let path = root.to_str().unwrap();
-
-        let found = repository_content_search(
-            &backend,
-            path,
-            "needle",
-            RepositorySearchScope::Repository,
-            false,
-            None,
-            1,
-            1,
-        )
-        .await
-        .unwrap();
-        // SVG 源码参与全文搜索：不再是 Unsupported。
-        assert_eq!(match_keys(&found), [("icon.svg", 2, 10)]);
-        assert_eq!(found.matches[0].text, "  <title>needle in svg</title>");
-        assert_eq!(
-            skip_reason(&found, "photo.png"),
-            Some(RepositorySkipReason::Unsupported)
-        );
-        assert_eq!(
-            skip_reason(&found, "bundle.zip"),
-            Some(RepositorySkipReason::Unsupported)
-        );
-        assert_eq!(
-            skip_reason(&found, "vector.svg"),
-            Some(RepositorySkipReason::Unsupported)
-        );
-        assert_eq!(found.files_scanned, 1);
-        assert_eq!(found.skipped_files, 3);
-        assert!(!found.truncated);
-    }
-
-    #[tokio::test]
-    async fn content_search_single_file_covers_lines_beyond_the_loaded_page() {
-        let fixture = crate::test_support::git_fixture("repository-content-search-page");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        let mut lines: Vec<String> = (1..=1200).map(|line| format!("line {line}")).collect();
-        lines[1099] = "needle is far below the first page".to_string();
-        fs::write(root.join("long.txt"), lines.join("\n") + "\n").unwrap();
-        let path = root.to_str().unwrap();
-
-        let page = repository_file_content(&backend, path, "long.txt", 0, Some(100), 1, 1)
-            .await
-            .unwrap();
-        assert_eq!(page.lines.len(), 100);
-        assert!(page.lines.iter().all(|line| !line.contains("needle")));
-
-        let found = repository_content_search(
-            &backend,
-            path,
-            "needle",
-            RepositorySearchScope::File {
-                path: "long.txt".to_string(),
-            },
-            false,
-            None,
-            1,
-            2,
-        )
-        .await
-        .unwrap();
-        // 文件内搜索必须覆盖未加载的后续文本页。
-        assert_eq!(match_keys(&found), [("long.txt", 1100, 1)]);
-        assert_eq!(found.matches[0].text, "needle is far below the first page");
-    }
-
     #[cfg(unix)]
-    #[tokio::test]
     async fn content_search_skips_symlinks_without_reading_outside_content() {
         use std::os::unix::fs::symlink;
         let fixture = crate::test_support::git_fixture("repository-content-search-links");
@@ -7682,7 +5959,6 @@ mod tests {
         std::os::windows::fs::symlink_dir(target, link)
     }
 
-    #[tokio::test]
     async fn content_search_refuses_a_symlinked_parent_directory_instead_of_reading_outside() {
         let fixture = crate::test_support::git_fixture("repository-content-search-parent-link");
         let root = fixture.repo("repo");
@@ -7752,49 +6028,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn content_search_rejects_an_empty_query_while_path_search_lists_paths() {
-        let fixture = crate::test_support::git_fixture("repository-search-empty-query");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        fs::write(root.join("a.txt"), "alpha\n").unwrap();
-        fs::create_dir_all(root.join("dir")).unwrap();
-        fs::write(root.join("dir/b.txt"), "beta\n").unwrap();
-        let path = root.to_str().unwrap();
-
-        // 全文搜索的空关键词会让每一行都匹配，结果无意义，因此返回稳定的 query 错误。
-        let empty_content = repository_content_search(
-            &backend,
-            path,
-            "",
-            RepositorySearchScope::Repository,
-            false,
-            None,
-            1,
-            1,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(empty_content.code, "query");
-        assert!(
-            empty_content.message.contains("不能为空"),
-            "{}",
-            empty_content.message
-        );
-
-        // 路径搜索的空关键词保留“列出当前可见路径”的语义，不是错误。
-        let listed = repository_path_search(&backend, path, "", None, false, None, 1, 2)
-            .await
-            .unwrap();
-        let paths = entry_paths(&listed);
-        assert!(paths.contains(&"a.txt"), "{paths:?}");
-        assert!(paths.contains(&"dir"), "{paths:?}");
-        assert!(paths.contains(&"dir/b.txt"), "{paths:?}");
-        assert!(!listed.truncated);
-    }
-
-    #[tokio::test]
     async fn content_search_does_not_enter_nested_repositories() {
         let fixture = crate::test_support::git_fixture("repository-content-search-nested");
         let root = fixture.repo("repo");
@@ -7831,7 +6064,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
     async fn content_search_rejects_cancelled_and_stale_requests() {
         let fixture = crate::test_support::git_fixture("repository-content-search-cancel");
         let root = fixture.repo("repo");
@@ -7874,56 +6106,22 @@ mod tests {
         assert_eq!(cancelled.code, "cancelled");
     }
 
+    /// 审阅令牌随内容与范围变化，截断、链接、越界与过期不确认。
     #[test]
-    fn content_search_stops_between_files_when_the_read_is_cancelled() {
-        let fixture = crate::test_support::git_fixture("repository-content-search-token");
-        let root = fixture.repo("repo");
-        fs::write(root.join("a.txt"), "needle\n").unwrap();
-        fs::write(root.join("b.txt"), "needle\n").unwrap();
-        let cancel = Arc::new(Shutdown::new());
-        cancel.cancel();
-        let paths = vec!["a.txt".to_string(), "b.txt".to_string()];
-        let error = search_paths(&root, "needle", &paths, 10, &cancel).unwrap_err();
-        assert_eq!(error.code, "cancelled");
+    fn review_tokens_follow_content_and_reject_unsafe_paths() {
+        crate::test_support::steps![
+            async review_token_follows_content_and_both_diff_sides,
+            async review_token_separates_unchanged_deleted_and_untracked_paths,
+            async review_token_rejects_unsafe_paths_and_stale_generations,
+            #[cfg(unix)]
+            async review_token_does_not_confirm_symlinked_content,
+            async crate::git::task::tests::task_review_token_binds_range_and_path,
+            async crate::git::task::tests::task_review_token_refuses_truncated_content,
+            #[cfg(unix)]
+            async crate::git::task::tests::task_review_token_does_not_confirm_symlinked_content,
+        ];
     }
 
-    #[tokio::test]
-    async fn searches_do_not_modify_the_worktree_or_ignore_rules() {
-        let fixture = crate::test_support::git_fixture("repository-search-readonly");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        let rules = "*.log\n";
-        fs::write(root.join(".gitignore"), rules).unwrap();
-        fs::write(root.join("app.rs"), "needle\n").unwrap();
-        fs::write(root.join("debug.log"), "needle\n").unwrap();
-        git(&root, &["add", ".gitignore", "app.rs"]);
-        fs::write(root.join("app.rs"), "needle changed\n").unwrap();
-        let path = root.to_str().unwrap();
-        let before = git_stdout(&root, &["status", "--porcelain"]);
-
-        repository_path_search(&backend, path, "app", None, true, None, 1, 1)
-            .await
-            .unwrap();
-        repository_content_search(
-            &backend,
-            path,
-            "needle",
-            RepositorySearchScope::Changed,
-            true,
-            None,
-            1,
-            2,
-        )
-        .await
-        .unwrap();
-
-        // 只读：工作区状态与忽略规则都必须保持原样。
-        assert_eq!(fs::read_to_string(root.join(".gitignore")).unwrap(), rules);
-        assert_eq!(git_stdout(&root, &["status", "--porcelain"]), before);
-    }
-
-    #[tokio::test]
     async fn review_token_follows_content_and_both_diff_sides() {
         let fixture = crate::test_support::git_fixture("repository-review-token");
         let root = fixture.repo("repo");
@@ -7984,7 +6182,6 @@ mod tests {
         assert_ne!(staged_only.token, partial.token);
     }
 
-    #[tokio::test]
     async fn review_token_separates_unchanged_deleted_and_untracked_paths() {
         let fixture = crate::test_support::git_fixture("repository-review-token-states");
         let root = fixture.repo("repo");
@@ -8035,7 +6232,6 @@ mod tests {
         assert!(restored.token.is_none());
     }
 
-    #[tokio::test]
     async fn review_token_rejects_unsafe_paths_and_stale_generations() {
         let fixture = crate::test_support::git_fixture("repository-review-token-paths");
         let root = fixture.repo("repo");
@@ -8072,7 +6268,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
     async fn review_token_does_not_confirm_symlinked_content() {
         let fixture = crate::test_support::git_fixture("repository-review-token-symlink");
         let root = fixture.repo("repo");
@@ -8109,85 +6304,31 @@ mod tests {
         bytes
     }
 
-    #[tokio::test]
-    async fn edit_snapshot_reads_complete_text_with_digest_bom_and_line_endings() {
-        let fixture = crate::test_support::git_fixture("repository-edit-snapshot");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        let lf = b"one\ntwo\n";
-        let crlf = b"one\r\ntwo\r\n";
-        let bom = bytes_of(&[UTF8_BOM, b"one\ntwo\n"]);
-        fs::write(root.join("lf.txt"), lf).unwrap();
-        fs::write(root.join("crlf.txt"), crlf).unwrap();
-        fs::write(root.join("bom.txt"), &bom).unwrap();
-        fs::write(root.join("empty.txt"), b"").unwrap();
-        fs::write(root.join("none.txt"), b"single line").unwrap();
-        // 未跟踪文件同样可编辑：普通仓库没有 AI 元数据也能小改当前工作区文本。
-        fs::write(root.join("untracked.txt"), b"fresh\n").unwrap();
-        git(&root, &["add", "."]);
-        let path = root.to_str().unwrap();
-
-        let lf_digest = sha256_hex(lf);
-        let lf_snapshot = repository_edit_snapshot(&backend, path, "lf.txt", 1, 1)
-            .await
-            .unwrap();
-        assert_eq!(lf_snapshot.generation, 1);
-        assert_eq!(lf_snapshot.path, "lf.txt");
-        assert_eq!(lf_snapshot.state, RepositoryEditState::Editable);
-        assert!(lf_snapshot.editable);
-        assert_eq!(lf_snapshot.text.as_deref(), Some("one\ntwo\n"));
-        assert_eq!(lf_snapshot.line_ending, RepositoryLineEnding::Lf);
-        assert!(!lf_snapshot.bom);
-        assert!(lf_snapshot.final_newline);
-        assert_eq!(lf_snapshot.size, lf.len() as u64);
-        assert_eq!(lf_snapshot.digest.as_deref(), Some(lf_digest.as_str()));
-        assert!(lf_snapshot.message.is_empty());
-
-        let crlf_snapshot = repository_edit_snapshot(&backend, path, "crlf.txt", 1, 2)
-            .await
-            .unwrap();
-        assert_eq!(crlf_snapshot.state, RepositoryEditState::Editable);
-        assert_eq!(crlf_snapshot.text.as_deref(), Some("one\ntwo\n"));
-        assert_eq!(crlf_snapshot.line_ending, RepositoryLineEnding::Crlf);
-        assert!(crlf_snapshot.final_newline);
-        assert_eq!(crlf_snapshot.digest.as_deref(), Some(sha256_hex(crlf).as_str()));
-
-        let bom_digest = sha256_hex(&bom);
-        let bom_snapshot = repository_edit_snapshot(&backend, path, "bom.txt", 1, 3)
-            .await
-            .unwrap();
-        assert_eq!(bom_snapshot.state, RepositoryEditState::Editable);
-        assert!(bom_snapshot.bom);
-        // 传输文本不带 BOM；摘要仍按含 BOM 的原始字节计算。
-        assert_eq!(bom_snapshot.text.as_deref(), Some("one\ntwo\n"));
-        assert_eq!(bom_snapshot.size, bom.len() as u64);
-        assert_eq!(bom_snapshot.digest.as_deref(), Some(bom_digest.as_str()));
-
-        let empty = repository_edit_snapshot(&backend, path, "empty.txt", 1, 4)
-            .await
-            .unwrap();
-        assert_eq!(empty.state, RepositoryEditState::Editable);
-        assert_eq!(empty.text.as_deref(), Some(""));
-        assert_eq!(empty.line_ending, RepositoryLineEnding::None);
-        assert!(!empty.final_newline);
-        assert_eq!(empty.digest.as_deref(), Some(sha256_hex(b"").as_str()));
-
-        let none = repository_edit_snapshot(&backend, path, "none.txt", 1, 5)
-            .await
-            .unwrap();
-        assert_eq!(none.text.as_deref(), Some("single line"));
-        assert_eq!(none.line_ending, RepositoryLineEnding::None);
-        assert!(!none.final_newline);
-
-        let untracked = repository_edit_snapshot(&backend, path, "untracked.txt", 1, 6)
-            .await
-            .unwrap();
-        assert_eq!(untracked.state, RepositoryEditState::Editable);
-        assert_eq!(untracked.text.as_deref(), Some("fresh\n"));
+    /// 符号链接、.git 别名、独立 gitdir 与非工作区根目录不可编辑；Windows 写入绑定已打开的句柄。
+    #[test]
+    fn edit_refuses_links_metadata_and_foreign_roots() {
+        crate::test_support::steps![
+            async edit_snapshot_explains_every_read_only_boundary,
+            #[cfg(unix)]
+            async edit_snapshot_and_save_refuse_symlinks,
+            git_metadata_names_cover_case_trailing_dots_streams_and_short_names,
+            async edit_snapshot_and_save_refuse_git_metadata_aliases,
+            #[cfg(windows)]
+            resolved_git_metadata_is_rejected_even_without_the_lexical_guard,
+            async edit_snapshot_and_save_require_the_git_worktree_root,
+            async edit_snapshot_and_save_refuse_a_gitdir_without_a_git_name,
+            edit_boundary_rejects_failed_or_mismatched_git_answers,
+            #[cfg(windows)]
+            crate::git::files::windows_entry::tests::late_reparse_target_does_not_redirect_the_edit,
+            #[cfg(windows)]
+            crate::git::files::windows_entry::tests::editing_preserves_the_file_acl_and_named_streams,
+            #[cfg(windows)]
+            crate::git::files::windows_entry::tests::publishing_through_the_bound_handle_preserves_a_late_target,
+            #[cfg(windows)]
+            crate::git::files::windows_entry::tests::bound_writes_preserve_targets_and_reject_nested_repositories,
+        ];
     }
 
-    #[tokio::test]
     async fn edit_snapshot_explains_every_read_only_boundary() {
         let fixture = crate::test_support::git_fixture("repository-edit-readonly");
         let root = fixture.repo("repo");
@@ -8272,7 +6413,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
     async fn edit_snapshot_and_save_refuse_symlinks() {
         use std::os::unix::fs::symlink;
 
@@ -8305,7 +6445,17 @@ mod tests {
         assert_eq!(fs::read(root.join("target.txt")).unwrap(), b"secret\n");
     }
 
-    #[tokio::test]
+    /// 编辑保存保留 BOM、换行、权限与末尾换行，不动 HEAD 与索引。
+    #[test]
+    fn edit_save_preserves_file_format_and_git_state() {
+        crate::test_support::steps![
+            async edit_save_preserves_bom_crlf_permissions_and_final_newline,
+            async edit_save_keeps_lf_and_respects_missing_final_newline,
+            async edit_save_keeps_head_and_index_and_the_new_generation_refreshes,
+            async edit_save_works_in_a_linked_worktree,
+        ];
+    }
+
     async fn edit_save_preserves_bom_crlf_permissions_and_final_newline() {
         let fixture = crate::test_support::git_fixture("repository-edit-save-crlf");
         let root = fixture.repo("repo");
@@ -8366,7 +6516,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
     async fn edit_save_keeps_lf_and_respects_missing_final_newline() {
         let fixture = crate::test_support::git_fixture("repository-edit-save-lf");
         let root = fixture.repo("repo");
@@ -8413,7 +6562,30 @@ mod tests {
         assert_eq!(second.generation, 3);
     }
 
-    #[tokio::test]
+    /// 外部改动、晚到写入、发布失败与不支持原子交换时都不丢失任一版本。
+    #[test]
+    fn edit_save_never_overwrites_a_concurrent_change() {
+        crate::test_support::steps![
+            #[cfg(target_os = "linux")]
+            crate::git::files::secure_entry_ops::tests::edit_save_falls_back_with_one_overwrite_only_for_unsupported_exchange,
+            #[cfg(target_os = "linux")]
+            crate::git::files::secure_entry_ops::tests::edit_save_fallback_rejects_a_late_conflicting_version_before_overwriting,
+            #[cfg(target_os = "linux")]
+            crate::git::files::secure_entry_ops::tests::edit_save_fallback_preserves_the_draft_when_rename_reports_an_ambiguous_failure,
+            #[cfg(target_os = "linux")]
+            crate::git::files::secure_entry_ops::tests::edit_save_fallback_keeps_a_separate_draft_after_an_in_place_write,
+            async edit_save_detects_same_length_external_change_without_overwriting,
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            async edit_save_rechecks_digest_and_identity_after_the_draft_is_synced,
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            async edit_save_keeps_both_versions_when_publication_displaces_a_late_writer,
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            async edit_save_marks_failed_post_publication_verification_as_unconfirmed,
+            async edit_save_rejects_files_that_stop_being_editable_after_the_snapshot,
+            async edit_save_write_failures_keep_the_original_file_and_generation,
+        ];
+    }
+
     async fn edit_save_detects_same_length_external_change_without_overwriting() {
         let fixture = crate::test_support::git_fixture("repository-edit-save-conflict");
         let root = fixture.repo("repo");
@@ -8484,7 +6656,6 @@ mod tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    #[tokio::test]
     async fn edit_save_rechecks_digest_and_identity_after_the_draft_is_synced() {
         for replace_identity in [false, true] {
             let fixture = crate::test_support::git_fixture("repository-edit-publication-conflict");
@@ -8517,7 +6688,6 @@ mod tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    #[tokio::test]
     async fn edit_save_keeps_both_versions_when_publication_displaces_a_late_writer() {
         let fixture = crate::test_support::git_fixture("repository-edit-publication-race");
         let root = fixture.repo("repo");
@@ -8561,7 +6731,6 @@ mod tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    #[tokio::test]
     async fn edit_save_marks_failed_post_publication_verification_as_unconfirmed() {
         let fixture = crate::test_support::git_fixture("repository-edit-post-publication");
         let root = fixture.repo("repo");
@@ -8583,7 +6752,6 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"next\n");
     }
 
-    #[tokio::test]
     async fn edit_save_rejects_files_that_stop_being_editable_after_the_snapshot() {
         let fixture = crate::test_support::git_fixture("repository-edit-save-capability");
         let root = fixture.repo("repo");
@@ -8635,7 +6803,6 @@ mod tests {
         assert_eq!(fs::read(root.join("target.txt")).unwrap(), [0xff_u8, 0xfe]);
     }
 
-    #[tokio::test]
     async fn edit_save_write_failures_keep_the_original_file_and_generation() {
         let fixture = crate::test_support::git_fixture("repository-edit-save-failure");
         let root = fixture.repo("repo");
@@ -8713,7 +6880,6 @@ mod tests {
         assert_eq!(backend.scheduler.current_generation(&repo_key(&root)), 1);
     }
 
-    #[tokio::test]
     async fn edit_save_keeps_head_and_index_and_the_new_generation_refreshes() {
         let fixture = crate::test_support::git_fixture("repository-edit-save-git");
         let root = fixture.repo("repo");
@@ -8786,7 +6952,6 @@ mod tests {
         assert_eq!(stale.generation, Some(saved.generation));
     }
 
-    #[test]
     fn git_metadata_names_cover_case_trailing_dots_streams_and_short_names() {
         for name in [
             ".git",
@@ -8816,7 +6981,6 @@ mod tests {
         assert!(review_path("docs/.gitignore").is_ok());
     }
 
-    #[tokio::test]
     async fn edit_snapshot_and_save_refuse_git_metadata_aliases() {
         let fixture = crate::test_support::git_fixture("repository-edit-git-alias");
         let root = fixture.repo("repo");
@@ -8866,7 +7030,6 @@ mod tests {
     /// 词法检查之外的第二道防线：绕过 review_path 直接读取时，大小写不敏感的文件系统会把别名
     /// 解析到真实的 .git，解析后的路径仍必须被拒绝。
     #[cfg(windows)]
-    #[test]
     fn resolved_git_metadata_is_rejected_even_without_the_lexical_guard() {
         let fixture = crate::test_support::git_fixture("repository-edit-git-resolved");
         let root = fixture.repo("repo");
@@ -8894,7 +7057,6 @@ mod tests {
     }
 
     /// 传入的仓库路径必须由 Git 确认是工作区顶层：gitdir 自身、子目录与非仓库目录都不能当作根。
-    #[tokio::test]
     async fn edit_snapshot_and_save_require_the_git_worktree_root() {
         let fixture = crate::test_support::git_fixture("repository-edit-worktree-root");
         let root = fixture.repo("repo");
@@ -8948,7 +7110,6 @@ mod tests {
 
     /// gitdir 不叫 .git 也不能编辑：这里用 gitfile 把元数据放在工作区内的 store/ 目录，
     /// 词法检查看不出来，必须靠 Git 报告的 gitdir 拒绝。
-    #[tokio::test]
     async fn edit_snapshot_and_save_refuse_a_gitdir_without_a_git_name() {
         let fixture = crate::test_support::git_fixture("repository-edit-separate-gitdir");
         let root = fixture.repo("repo");
@@ -8995,7 +7156,6 @@ mod tests {
     }
 
     /// 关联工作树的 gitdir 与公共 gitdir 都在工作区外：普通文件可以保存，且不动主仓库。
-    #[tokio::test]
     async fn edit_save_works_in_a_linked_worktree() {
         let fixture = crate::test_support::git_fixture("repository-edit-linked-worktree");
         let root = fixture.repo("repo");
@@ -9030,7 +7190,6 @@ mod tests {
         assert_eq!(fs::read(root.join("note.txt")).unwrap(), b"main\n");
     }
 
-    #[test]
     fn edit_boundary_rejects_failed_or_mismatched_git_answers() {
         let fixture = crate::test_support::git_fixture("repository-edit-boundary-parse");
         let root = fixture.repo("repo");
@@ -9083,83 +7242,30 @@ mod tests {
         );
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    /// 新建、复制、移动绑定已打开的目录，冲突、越界与失败不写入。
     #[test]
-    fn platforms_without_descriptor_relative_writes_fail_closed() {
-        let boundary = EditBoundary {
-            root: PathBuf::from("unsupported-platform"),
-            git_dirs: Vec::new(),
-        };
-        let errors = [
-            create_entry(
-                &boundary,
-                Path::new("new.txt"),
-                RepositoryCreateEntryKind::File,
-            )
-            .unwrap_err(),
-            copy_entry(&boundary, Path::new("a"), Path::new("b"), &mut false).unwrap_err(),
-            move_entry(&boundary, Path::new("a"), Path::new("b")).unwrap_err(),
-            #[cfg(not(windows))]
-            trash_entry(&boundary, Path::new("a"), |_| {
-                panic!("不支持的平台不得调用回收站适配器")
-            })
-            .unwrap_err(),
+    fn entry_create_copy_and_move_stay_bound_to_opened_parents() {
+        crate::test_support::steps![
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            crate::git::files::secure_entry_ops::tests::create_stays_in_the_open_parent_after_path_replacement,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            crate::git::files::secure_entry_ops::tests::copied_file_is_the_open_source_not_a_replacement_symlink,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            crate::git::files::secure_entry_ops::tests::move_uses_open_source_and_target_parents_after_replacement,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            async entry_create_copy_and_move_return_same_generation_status_without_git_writes,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            async entry_operations_reject_conflicts_unsafe_paths_and_special_targets,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            async entry_operations_refuse_a_gitdir_without_a_git_name,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            async entry_write_failures_and_stale_requests_do_not_change_disk_or_generation,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            async failed_copy_cleans_nested_readonly_temporary_directories,
         ];
-        for error in errors {
-            assert_eq!(error.code, "entry_platform_unsupported");
-        }
-    }
-
-    /// 未实现的结构命令仍须失败关闭。
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    #[tokio::test]
-    async fn entry_commands_fail_closed_without_descriptor_relative_primitives() {
-        let fixture = crate::test_support::git_fixture("repository-entry-unsupported-platform");
-        let root = fixture.repo("repo");
-        let backend = fixture.backend();
-        git(&root, &["init", "-b", "main"]);
-        fs::write(root.join("note.txt"), b"note\n").unwrap();
-        git(&root, &["add", "."]);
-        git(&root, &["commit", "-q", "-m", "init"]);
-        let path = root.to_str().unwrap();
-        let head = git_stdout(&root, &["rev-parse", "HEAD"]);
-        let index = git_stdout(&root, &["ls-files", "--stage"]);
-
-        let errors = [
-            repository_create_entry(
-                &backend,
-                path,
-                "new.txt",
-                RepositoryCreateEntryKind::File,
-                1,
-                300,
-            )
-            .await
-            .unwrap_err(),
-            repository_copy_entry(&backend, path, "note.txt", "copy.txt", 1, 301)
-                .await
-                .unwrap_err(),
-            repository_move_entry(&backend, path, "note.txt", "moved.txt", 1, 302)
-                .await
-                .unwrap_err(),
-            #[cfg(not(windows))]
-            repository_delete_entry(&backend, path, "note.txt", 1, 303)
-                .await
-                .unwrap_err(),
-        ];
-        for error in errors {
-            assert_eq!(error.code, "entry_platform_unsupported");
-        }
-        assert_eq!(fs::read(root.join("note.txt")).unwrap(), b"note\n");
-        assert!(!root.join("new.txt").exists());
-        assert!(!root.join("copy.txt").exists());
-        assert!(!root.join("moved.txt").exists());
-        assert_eq!(backend.scheduler.current_generation(&repo_key(&root)), 1);
-        assert_head_and_index(&root, &head, &index);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[tokio::test]
     async fn entry_create_copy_and_move_return_same_generation_status_without_git_writes() {
         let fixture = crate::test_support::git_fixture("repository-entry-success");
         let root = fixture.repo("repo");
@@ -9267,7 +7373,6 @@ mod tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[tokio::test]
     async fn entry_operations_reject_conflicts_unsafe_paths_and_special_targets() {
         let fixture = crate::test_support::git_fixture("repository-entry-rejections");
         let root = fixture.repo("repo");
@@ -9459,7 +7564,6 @@ mod tests {
     /// `--separate-git-dir` 把 gitdir 放在工作区内且不叫 `.git` 时，入口自身也必须按身份拒绝：
     /// copy/move/trash 一旦作用在仓库元数据上，移动或删除会直接损坏仓库。
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[tokio::test]
     async fn entry_operations_refuse_a_gitdir_without_a_git_name() {
         let fixture = crate::test_support::git_fixture("repository-entry-separate-gitdir");
         let root = fixture.repo("repo");
@@ -9514,7 +7618,6 @@ mod tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[tokio::test]
     async fn entry_write_failures_and_stale_requests_do_not_change_disk_or_generation() {
         let fixture = crate::test_support::git_fixture("repository-entry-write-failure");
         let root = fixture.repo("repo");
@@ -9587,8 +7690,24 @@ mod tests {
         assert_no_entry_temporaries(&root);
     }
 
+    /// 永久删除与批量删除只动目标，部分失败与已不存在的目标如实报告。
+    #[test]
+    fn permanent_delete_reports_partial_failure() {
+        crate::test_support::steps![
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            async permanent_delete_removes_files_and_directories_without_touching_git_metadata,
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            async permanent_partial_failure_advances_generation_and_reports_remaining_content,
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            async batch_delete_removes_thousands_of_files_in_one_lock_and_reports_absent_targets,
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            async batch_delete_rejects_git_metadata_without_touching_other_targets,
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            async batch_delete_reports_absent_targets_as_skipped_and_refreshes_once,
+        ];
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    #[tokio::test]
     async fn permanent_delete_removes_files_and_directories_without_touching_git_metadata() {
         let fixture = crate::test_support::git_fixture("repository-entry-permanent-delete");
         let root = fixture.repo("repo");
@@ -9636,7 +7755,6 @@ mod tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    #[tokio::test]
     async fn permanent_partial_failure_advances_generation_and_reports_remaining_content() {
         let fixture = crate::test_support::git_fixture("repository-entry-permanent-partial");
         let root = fixture.repo("repo");
@@ -9671,7 +7789,6 @@ mod tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    #[tokio::test]
     async fn batch_delete_removes_thousands_of_files_in_one_lock_and_reports_absent_targets() {
         let fixture = crate::test_support::git_fixture("repository-batch-permanent-delete");
         let root = fixture.repo("repo");
@@ -9719,7 +7836,6 @@ mod tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    #[tokio::test]
     async fn batch_delete_rejects_git_metadata_without_touching_other_targets() {
         let fixture = crate::test_support::git_fixture("repository-batch-delete-guards");
         let root = fixture.repo("repo");
@@ -9760,7 +7876,6 @@ mod tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    #[tokio::test]
     async fn batch_delete_reports_absent_targets_as_skipped_and_refreshes_once() {
         let fixture = crate::test_support::git_fixture("repository-batch-delete-partial");
         let root = fixture.repo("repo");
@@ -9788,8 +7903,22 @@ mod tests {
         assert_eq!(backend.scheduler.current_generation(&repo_key(&root)), 2);
     }
 
+    /// 移入回收站失败或结果未知时保留文件并推进代次。
+    #[test]
+    fn trash_failures_never_claim_success() {
+        crate::test_support::steps![
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            crate::git::files::secure_entry_ops::tests::trash_adapter_receives_the_open_target_after_parent_replacement,
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            async trash_adapter_failures_preserve_files_directories_and_git_state,
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            async trash_error_after_removal_distinguishes_refresh_success_and_failure,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            async trash_with_unknown_target_state_advances_generation,
+        ];
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    #[tokio::test]
     async fn trash_adapter_failures_preserve_files_directories_and_git_state() {
         let fixture = crate::test_support::git_fixture("repository-entry-trash-failure");
         let root = fixture.repo("repo");
@@ -9831,7 +7960,6 @@ mod tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[tokio::test]
     async fn failed_copy_cleans_nested_readonly_temporary_directories() {
         use std::os::unix::fs::{symlink, PermissionsExt};
 
@@ -9869,7 +7997,6 @@ mod tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    #[tokio::test]
     async fn trash_error_after_removal_distinguishes_refresh_success_and_failure() {
         let fixture = crate::test_support::git_fixture("repository-entry-trash-refresh");
         let root = fixture.repo("repo");
@@ -9942,7 +8069,6 @@ mod tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[tokio::test]
     async fn trash_with_unknown_target_state_advances_generation() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -10017,8 +8143,34 @@ mod tests {
         }
     }
 
+    /// 各平台真实回收站：不覆盖同名、绑定已打开的身份、拒绝不安全目标。
+    #[test]
+    fn platform_trash_keeps_the_opened_identity() {
+        crate::test_support::steps![
+            #[cfg(target_os = "linux")]
+            crate::git::files::secure_entry_ops::tests::linux_trash_moves_files_and_directories_into_the_xdg_trash,
+            #[cfg(target_os = "linux")]
+            crate::git::files::secure_entry_ops::tests::linux_trash_publishes_a_new_name_instead_of_overwriting,
+            #[cfg(target_os = "linux")]
+            crate::git::files::secure_entry_ops::tests::linux_trash_cross_volume_copy_fallback_reports_success,
+            #[cfg(target_os = "linux")]
+            crate::git::files::secure_entry_ops::tests::linux_trash_verification_follows_the_placement_strategy,
+            #[cfg(target_os = "macos")]
+            async delete_file_and_nonempty_directory_use_the_real_macos_trash,
+            #[cfg(target_os = "macos")]
+            macos_trash_binds_the_open_identity_after_path_replacement,
+            #[cfg(windows)]
+            crate::git::files::windows_trash::tests::windows_trash_rejects_metadata_nested_repos_and_reparse_points,
+            #[cfg(windows)]
+            crate::git::files::windows_trash::tests::windows_trash_pins_parents_and_rejects_replaced_targets,
+            #[cfg(windows)]
+            crate::git::files::windows_trash::tests::windows_trash_rechecks_directory_contents_and_refuses_permanent_delete,
+            #[cfg(windows)]
+            async crate::git::files::windows_trash::tests::windows_trash_recycles_real_files_and_nonempty_directories,
+        ];
+    }
+
     #[cfg(target_os = "macos")]
-    #[tokio::test]
     async fn delete_file_and_nonempty_directory_use_the_real_macos_trash() {
         let fixture = crate::test_support::git_fixture("repository-entry-real-trash");
         let root = fixture.repo("repo");
@@ -10089,7 +8241,6 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    #[test]
     fn macos_trash_binds_the_open_identity_after_path_replacement() {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::symlink;

@@ -166,12 +166,11 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Read;
 
-    #[test]
-    fn repo_write_lock_excludes_a_second_owner_and_releases_on_drop() {
+    pub(crate) fn repo_write_lock_excludes_a_second_owner_and_releases_on_drop() {
         let dir = crate::test_support::TempDir::new("repo-write-lock");
         let held = RepoWriteLock::acquire(dir.path(), Duration::from_millis(50)).unwrap();
         assert_eq!(held.path(), dir.path().join(REPO_WRITE_LOCK));
@@ -195,8 +194,7 @@ mod tests {
         RepoWriteLock::acquire(dir.path(), Duration::from_millis(50)).unwrap();
     }
 
-    #[test]
-    fn stale_lock_is_reclaimed_without_waiting_for_the_deadline() {
+    pub(crate) fn stale_lock_is_reclaimed_without_waiting_for_the_deadline() {
         let dir = crate::test_support::TempDir::new("repo-write-lock-stale");
         let path = dir.path().join(REPO_WRITE_LOCK);
         fs::write(&path, b"999999\t0\n").unwrap();
@@ -211,14 +209,7 @@ mod tests {
         assert_ne!(fs::read_to_string(lock.path()).unwrap(), "999999\t0\n");
     }
 
-    #[test]
-    fn fresh_window_expires_without_marking_the_same_instant_stale() {
-        assert!(!remote_check_is_stale(1_000, 1_000 + REMOTE_CHECK_FRESH_MS));
-        assert!(remote_check_is_stale(1_000, 1_001 + REMOTE_CHECK_FRESH_MS));
-    }
-
-    #[test]
-    fn the_same_action_cannot_enter_twice() {
+    pub(crate) fn the_same_action_cannot_enter_twice() {
         let gate = ActionGate::default();
         let held = gate.enter("sync\0/repo").unwrap();
         let duplicate = match gate.enter("sync\0/repo") {

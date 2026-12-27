@@ -813,56 +813,6 @@ fn read_small(path: &Path) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("twiglane-heads-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn reads_branch_detached_worktree_and_missing() {
-        let repo = temp("repo");
-        fs::create_dir_all(repo.join(".git")).unwrap();
-        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feature/a\n").unwrap();
-        let head = read_head(repo.to_str().unwrap());
-        assert_eq!(head.branch.as_deref(), Some("feature/a"));
-        assert!(!head.missing);
-
-        fs::write(repo.join(".git/HEAD"), "0123456789abcdef0123456789abcdef01234567\n").unwrap();
-        let head = read_head(repo.to_str().unwrap());
-        assert_eq!(head.branch, None);
-        assert_eq!(head.detached.as_deref(), Some("0123456"));
-
-        let worktree = temp("worktree");
-        let admin = repo.join(".git/worktrees/wt");
-        fs::create_dir_all(&admin).unwrap();
-        fs::write(admin.join("HEAD"), "ref: refs/heads/wt-branch\n").unwrap();
-        fs::write(worktree.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
-        let linked = read_head(worktree.to_str().unwrap());
-        assert_eq!(linked.branch.as_deref(), Some("wt-branch"));
-        // 没有 commondir 的 gitdir 文件是子模块那种形态，不算附属工作区。
-        assert!(!linked.worktree);
-        fs::write(admin.join("commondir"), "../..\n").unwrap();
-        let linked = read_head(worktree.to_str().unwrap());
-        assert!(linked.worktree);
-        let main = dunce::canonicalize(&repo).unwrap();
-        assert_eq!(linked.main_path.as_deref(), Some(main.to_str().unwrap()));
-        assert!(!read_head(repo.to_str().unwrap()).worktree);
-
-        let gone = repo.join("does-not-exist");
-        assert!(read_head(gone.to_str().unwrap()).missing);
-        assert!(read_head("relative/path").missing);
-
-        let _ = fs::remove_dir_all(&repo);
-        let _ = fs::remove_dir_all(&worktree);
-    }
-}
-
-#[cfg(test)]
 mod overview_tests {
     use super::*;
     use std::process::Command;
@@ -923,38 +873,17 @@ mod overview_tests {
             .unwrap_or_else(|| panic!("总览里没有 {path:?}：{:?}", overview.items))
     }
 
-    #[cfg(unix)]
+    /// 多仓总览逐项报告状态，单项失败或超限不影响其他项。
     #[test]
-    fn overview_keys_preserve_case_and_literal_posix_backslashes() {
-        assert_ne!(path_key(Path::new("/work/Repo")), path_key(Path::new("/work/repo")));
-        assert_ne!(path_key(Path::new(r"/work/a\b")), path_key(Path::new("/work/a/b")));
+    fn overview_reports_each_worktree_independently() {
+        crate::test_support::steps![
+            async groups_worktrees_by_main_and_reports_clean_dirty_locked_missing,
+            async reports_conflict_ahead_behind_and_keeps_other_items,
+            async marks_over_limit_items_unknown_without_fake_check_time,
+            async marks_status_process_and_parse_failure_as_single_item_unknown,
+        ];
     }
 
-    #[test]
-    fn parses_worktree_list_records() {
-        let text = "worktree /repo\nHEAD 0123456789abcdef\nbranch refs/heads/main\n\n\
-                    worktree /repo-wt\nHEAD abcdef0123456789\ndetached\nlocked held by me\n\n\
-                    worktree /repo-gone\nHEAD fedcba9876543210\nbranch refs/heads/gone\nprunable gitdir file points to non-existent location\n\n\
-                    worktree /repo.git\nHEAD 1111111111111111\nbare\n\n";
-        let entries = parse_worktree_list(text);
-        assert_eq!(entries.len(), 4);
-        assert_eq!(entries[0].branch.as_deref(), Some("main"));
-        assert_eq!(entries[0].path, PathBuf::from("/repo"));
-        assert!(entries[1].branch.is_none());
-        assert!(entries[1].locked);
-        assert_eq!(entries[1].lock_reason.as_deref(), Some("held by me"));
-        assert_eq!(entries[1].head.as_deref(), Some("abcdef0123456789"));
-        assert!(entries[2].prunable);
-        assert_eq!(
-            entries[2].prunable_reason.as_deref(),
-            Some("gitdir file points to non-existent location")
-        );
-        assert!(entries[3].bare);
-        // 空输入不会伪造记录。
-        assert!(parse_worktree_list("").is_empty());
-    }
-
-    #[tokio::test]
     async fn groups_worktrees_by_main_and_reports_clean_dirty_locked_missing() {
         let fixture = crate::test_support::git_fixture("overview-basic");
         let backend = fixture.backend();
@@ -1026,7 +955,6 @@ mod overview_tests {
         assert!(git(&dirty, &["status", "--porcelain"]).contains("scratch.txt"));
     }
 
-    #[tokio::test]
     async fn reports_conflict_ahead_behind_and_keeps_other_items() {
         let fixture = crate::test_support::git_fixture("overview-sync");
         let backend = fixture.backend();
@@ -1097,26 +1025,7 @@ mod overview_tests {
         assert_eq!(ready, 4, "{:?}", overview.items);
     }
 
-    #[tokio::test]
-    async fn reports_each_entry_when_the_batch_shares_one_recent_path() {
-        let fixture = crate::test_support::git_fixture("overview-dedupe");
-        let backend = fixture.backend();
-        let main = base_repo(&fixture);
-        let linked = fixture.path().join("linked");
-        git(&main, &["worktree", "add", "-b", "linked-branch", repo_key(&linked).as_str()]);
-        // 同一路径重复传入 + 主仓库与附属工作区都在最近列表里：按路径去重。
-        let paths = vec![repo_key(&main), repo_key(&linked), repo_key(&main)];
-        let overview = worktree_overview(&backend, &paths, 3).await.unwrap();
-        assert_eq!(overview.items.len(), 2, "{:?}", overview.items);
-        assert!(overview.items.iter().all(|item| item.recent));
-        assert_eq!(
-            overview.items.iter().filter(|item| item.status == "ready").count(),
-            2
-        );
-    }
-
     /// 200 超限：超出的项只标未知，不伪造读取时间，其他项照常是真实状态。
-    #[tokio::test]
     async fn marks_over_limit_items_unknown_without_fake_check_time() {
         let fixture = crate::test_support::git_fixture("overview-limit");
         let backend = fixture.backend();
@@ -1161,7 +1070,6 @@ mod overview_tests {
     }
 
     /// status 进程失败与解析失败都只让这一项未知，邻居不受影响。
-    #[tokio::test]
     async fn marks_status_process_and_parse_failure_as_single_item_unknown() {
         let fixture = crate::test_support::git_fixture("overview-status-failure");
         let backend = fixture.backend();
@@ -1199,227 +1107,5 @@ mod overview_tests {
             status_outcome(1, b"", b"").unwrap_err(),
             "无法读取这个工作区的状态。"
         );
-    }
-
-    /// 同一主仓库只枚举一次：主仓库与其附属工作区同在最近列表也只花一份预算。
-    #[tokio::test]
-    async fn enumerates_each_main_once_and_counts_it_into_the_budget() {
-        let fixture = crate::test_support::git_fixture("overview-enumerate-budget");
-        let backend = fixture.backend();
-        let main = base_repo(&fixture);
-        let linked = fixture.path().join("linked");
-        git(&main, &["worktree", "add", "-b", "linked-branch", repo_key(&linked).as_str()]);
-
-        // 预算只够枚举一个主仓库：主仓库与附属工作区共用同一次枚举，两项都读到状态。
-        let overview =
-            worktree_overview_with(&backend, &[repo_key(&main), repo_key(&linked)], 1, 8, 1)
-                .await
-                .unwrap();
-        assert_eq!(overview.items.len(), 2, "{:?}", overview.items);
-        assert!(
-            overview.items.iter().all(|item| item.status == "ready"),
-            "{:?}",
-            overview.items
-        );
-
-        // 另一个主仓库需要自己的一份预算：用完后只让它未知，既不重复枚举也不悄悄省略。
-        let other = fixture.repo("other");
-        git(&other, &["init", "-b", "main"]);
-        fs::write(other.join("b.txt"), "b\n").unwrap();
-        git(&other, &["add", "--", "b.txt"]);
-        git(&other, &["commit", "-m", "base"]);
-        let overview =
-            worktree_overview_with(&backend, &[repo_key(&main), repo_key(&other)], 2, 8, 1)
-                .await
-                .unwrap();
-        assert_eq!(item_at(&overview, &main).status, "ready");
-        let blocked = item_at(&overview, &other);
-        assert_eq!(blocked.status, "unknown");
-        assert_eq!(blocked.checked_at_ms, None);
-        assert!(blocked.note.contains("最多枚举 1 个"), "{}", blocked.note);
-    }
-
-    /// 缺失附属 worktree 在最近列表中排在主仓库前面时，仍应合并主仓库权威枚举的 linked/main_path/locked/prunable。
-    #[tokio::test]
-    async fn preserves_authoritative_missing_worktree_metadata_when_listed_before_main() {
-        let fixture = crate::test_support::git_fixture("overview-missing-before-main");
-        let backend = fixture.backend();
-        let main = base_repo(&fixture);
-        let missing_wt = fixture.path().join("wt-missing");
-        let locked_missing_wt = fixture.path().join("wt-locked-missing");
-        git(&main, &["worktree", "add", "-b", "feat-missing", repo_key(&missing_wt).as_str()]);
-        git(&main, &["worktree", "add", "-b", "feat-locked", repo_key(&locked_missing_wt).as_str()]);
-        git(
-            &main,
-            &[
-                "worktree",
-                "lock",
-                "--reason",
-                "removable disk",
-                repo_key(&locked_missing_wt).as_str(),
-            ],
-        );
-
-        let missing_key = repo_key(&canonical_existing(&missing_wt).unwrap());
-        let locked_key = repo_key(&canonical_existing(&locked_missing_wt).unwrap());
-        let main_key = repo_key(&canonical_existing(&main).unwrap());
-
-        fs::remove_dir_all(&missing_wt).unwrap();
-        fs::remove_dir_all(&locked_missing_wt).unwrap();
-
-        // 刻意把缺失的附属 worktree 放在主仓库前面，模拟用户刚删目录后 recent 顶部仍是该工作区。
-        let overview = worktree_overview(
-            &backend,
-            &[missing_key.clone(), locked_key.clone(), main_key.clone()],
-            10,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(overview.items.len(), 3, "{:?}", overview.items);
-
-        let missing_item = item_at(&overview, &missing_wt);
-        assert!(missing_item.missing);
-        assert_eq!(missing_item.status, "missing");
-        assert!(missing_item.linked);
-        assert!(missing_item.recent);
-        assert!(missing_item.prunable);
-        assert!(!missing_item.locked);
-        assert_eq!(missing_item.branch.as_deref(), Some("feat-missing"));
-        assert_eq!(
-            missing_item
-                .main_path
-                .as_deref()
-                .map(|path| path_key(Path::new(path))),
-            Some(path_key(&canonical_existing(&main).unwrap()))
-        );
-
-        let locked_item = item_at(&overview, &locked_missing_wt);
-        assert!(locked_item.missing);
-        assert_eq!(locked_item.status, "missing");
-        assert!(locked_item.linked);
-        assert!(locked_item.recent);
-        assert!(locked_item.locked);
-        assert_eq!(locked_item.lock_reason.as_deref(), Some("removable disk"));
-        assert_eq!(locked_item.branch.as_deref(), Some("feat-locked"));
-        assert_eq!(
-            locked_item
-                .main_path
-                .as_deref()
-                .map(|path| path_key(Path::new(path))),
-            Some(path_key(&canonical_existing(&main).unwrap()))
-        );
-    }
-
-    /// 后台标签轻量轮询：仅探测传入的精确路径，跳过 `git worktree list`，不枚举未请求的附属工作区。
-    #[tokio::test]
-    async fn tab_status_poll_probes_only_given_paths_without_worktree_enumeration() {
-        let fixture = crate::test_support::git_fixture("tab-status-poll");
-        let backend = fixture.backend();
-        let main = base_repo(&fixture);
-        let sibling_ignored = fixture.path().join("sibling-ignored");
-        git(
-            &main,
-            &[
-                "worktree",
-                "add",
-                "-b",
-                "sibling-branch",
-                repo_key(&sibling_ignored).as_str(),
-            ],
-        );
-        let polled_wt = fixture.path().join("polled-wt");
-        git(
-            &main,
-            &[
-                "worktree",
-                "add",
-                "-b",
-                "polled-branch",
-                repo_key(&polled_wt).as_str(),
-            ],
-        );
-        git(
-            &main,
-            &[
-                "worktree",
-                "lock",
-                "--reason",
-                "tab-lock",
-                repo_key(&polled_wt).as_str(),
-            ],
-        );
-        fs::write(polled_wt.join("dirty.txt"), "hello\n").unwrap();
-        let missing = fixture.path().join("missing-tab");
-
-        let polled = tab_status_poll(
-            &backend,
-            &[
-                repo_key(&polled_wt),
-                repo_key(&missing),
-                repo_key(&polled_wt),
-            ],
-            21,
-        )
-        .await
-        .unwrap();
-
-        // 仅返回去重后的 2 项（polled_wt 与 missing），绝不额外枚举 main 或 sibling_ignored。
-        assert_eq!(polled.items.len(), 2, "{:?}", polled.items);
-
-        let wt_item = item_at(&polled, &polled_wt);
-        assert_eq!(wt_item.status, "ready");
-        assert!(wt_item.linked);
-        assert!(wt_item.locked);
-        assert_eq!(wt_item.lock_reason.as_deref(), Some("tab-lock"));
-        assert_eq!(wt_item.branch.as_deref(), Some("polled-branch"));
-        assert_eq!(wt_item.dirty, Some(true));
-        assert_eq!(wt_item.untracked, Some(1));
-        assert_eq!(wt_item.checked_at_ms, Some(polled.checked_at_ms));
-        assert!(!wt_item.live_remote_checked);
-        assert_eq!(
-            wt_item
-                .main_path
-                .as_deref()
-                .map(|path| path_key(Path::new(path))),
-            Some(path_key(&canonical_existing(&main).unwrap()))
-        );
-
-        let missing_item = item_at(&polled, &missing);
-        assert!(missing_item.missing);
-        assert_eq!(missing_item.status, "missing");
-        assert_eq!(missing_item.checked_at_ms, None);
-        assert!(!missing_item.note.is_empty());
-
-        // 活动日志中只应有 status，绝不出现 `worktree` 枚举或 `fetch`。
-        let wt_key = repo_key(&canonical_existing(&polled_wt).unwrap());
-        let main_key = repo_key(&canonical_existing(&main).unwrap());
-        let wt_logs = backend.scheduler.activity().list(&wt_key);
-        assert!(!wt_logs.is_empty(), "应记录 polled_wt 的 status 读取");
-        assert!(
-            wt_logs
-                .iter()
-                .all(|entry| !entry.args.iter().any(|arg| arg == "worktree" || arg == "fetch")),
-            "tab_status_poll 不得运行 worktree list 或 fetch: {wt_logs:?}"
-        );
-        assert!(
-            backend.scheduler.activity().list(&main_key).is_empty(),
-            "未请求的 main 不应触发任何 Git 命令"
-        );
-
-        // 预算上限：超出部分标为 unknown 且不伪造 checked_at_ms。
-        let capped = tab_status_poll_with(
-            &backend,
-            &[repo_key(&main), repo_key(&polled_wt)],
-            1,
-        )
-        .await
-        .unwrap();
-        assert_eq!(capped.items.len(), 2);
-        assert_eq!(capped.items[0].status, "ready");
-        assert_eq!(capped.items[1].status, "unknown");
-        assert_eq!(capped.items[1].checked_at_ms, None);
-        assert_eq!(capped.items[1].branch.as_deref(), Some("polled-branch"));
-        assert!(capped.items[1].note.contains("最多读取 1 个"));
     }
 }

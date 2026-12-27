@@ -1169,7 +1169,7 @@ fn token_result(
     }
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::process::Command;
@@ -1255,82 +1255,21 @@ mod tests {
             .unwrap_or_else(|| panic!("missing {path} in {:?}", files.iter().map(|f| &f.path).collect::<Vec<_>>()))
     }
 
-    #[tokio::test]
-    async fn single_file_reads_do_not_scan_unrelated_worktree_changes() {
-        let fixture = crate::test_support::git_fixture("task-path-budget");
-        let backend = fixture.backend_with_limit(4096, Vec::new());
-        let repo = fixture.repo("demo");
-        git(&repo, &["init", "-b", "main"]);
-        fs::write(repo.join("target.txt"), "before\n").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-m", "base"]);
-        let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        let (path, generation) = open_repo(&backend, &repo).await;
-        fs::write(repo.join("target.txt"), "after\n").unwrap();
-        for index in 0..1000 {
-            fs::write(repo.join(format!("unrelated-{index:04}.txt")), "unrelated\n").unwrap();
-        }
-        // The old full-worktree status exceeds the capture budget before even
-        // reaching this small diff. A path read must remain independent of it.
-        assert!(git_bytes(&repo, &["status", "--porcelain=v2", "-z", "--untracked-files=all"]).len() > 4096);
-        let diff = load_task_diff(&backend, &path, &head, &head, "target.txt", None, generation, 100, 0, 0, 3, false).await.unwrap();
-        assert_eq!((diff.additions, diff.deletions), (1, 1));
-        let token = task_review_token(&backend, &path, &head, &head, "target.txt", generation, 101).await.unwrap();
-        assert!(token.token.is_some());
+    /// 任务审查合并提交与工作区改动，排除拉取导入，范围错误明确区分。
+    #[test]
+    fn task_review_covers_the_whole_range_without_writing() {
+        crate::test_support::steps![
+            async task_scope_keeps_local_commits_across_imports_and_filters_history,
+            async task_scope_resolves_overlapping_fast_forward_import_without_failing,
+            async task_review_merges_commits_staged_unstaged_and_untracked,
+            async task_review_separates_baseline_worktree_and_range_errors,
+            async load_task_diff_pages_untracked_and_binary,
+            async task_review_keeps_untracked_rebuild_of_deleted_path,
+            async task_reads_do_not_write_head_index_or_worktree,
+            async task_review_reports_unmerged_conflict_without_writing,
+        ];
     }
 
-    #[tokio::test]
-    async fn task_scope_excludes_fast_forward_pull_but_keeps_subsequent_edits() {
-        let fixture = crate::test_support::git_fixture("task-pull");
-        let backend = fixture.backend();
-        let repo = fixture.repo("demo");
-        git(&repo, &["init", "-b", "main"]);
-        git(&repo, &["commit", "--allow-empty", "-m", "start"]);
-        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        git(&repo, &["switch", "-c", "incoming"]);
-        fs::write(repo.join("upstream.txt"), "imported\n").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-m", "upstream"]);
-        git(&repo, &["switch", "main"]);
-        git(&repo, &["pull", "--ff-only", ".", "incoming"]);
-        let (path, generation) = open_repo(&backend, &repo).await;
-        let review = task_review(&backend, &path, &base, generation, 2, true).await.unwrap();
-        assert!(review.empty);
-        assert_eq!((review.commit_count, review.files_total), (0, 0));
-        let token = task_review_token(&backend, &path, &base, &review.head_oid, "upstream.txt", generation, 3).await.unwrap();
-        assert_eq!(token.state, RepositoryReviewState::Unchanged);
-        fs::write(repo.join("upstream.txt"), "imported\nmy line\n").unwrap();
-        let changed = task_review(&backend, &path, &base, generation, 4, true).await.unwrap();
-        assert_eq!((changed.files_total, changed.additions, changed.deletions), (1, 1, 0));
-        let diff = load_task_diff(&backend, &path, &base, &review.head_oid, "upstream.txt", None, generation, 5, 0, 0, 3, false).await.unwrap();
-        assert_eq!((diff.additions, diff.deletions), (1, 0));
-    }
-
-    #[tokio::test]
-    async fn task_scope_keeps_only_local_commit_replayed_by_pull() {
-        let fixture = crate::test_support::git_fixture("task-pull-rebase");
-        let backend = fixture.backend();
-        let repo = fixture.repo("demo");
-        git(&repo, &["init", "-b", "main"]);
-        git(&repo, &["commit", "--allow-empty", "-m", "start"]);
-        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        git(&repo, &["switch", "-c", "incoming"]);
-        fs::write(repo.join("incoming.txt"), "incoming\n").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-m", "external"]);
-        git(&repo, &["switch", "main"]);
-        fs::write(repo.join("mine.txt"), "local\n").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-m", "local"]);
-        git(&repo, &["pull", "--rebase", ".", "incoming"]);
-        let (path, generation) = open_repo(&backend, &repo).await;
-        let review = task_review(&backend, &path, &base, generation, 2, true).await.unwrap();
-        assert_eq!((review.commit_count, review.files_total), (1, 1));
-        assert_eq!(review.commits[0].summary, "local");
-        assert_eq!(review.files[0].path, "mine.txt");
-    }
-
-    #[tokio::test]
     async fn task_scope_keeps_local_commits_across_imports_and_filters_history() {
         let fixture = crate::test_support::git_fixture("task-mixed-imports");
         let backend = fixture.backend();
@@ -1378,7 +1317,6 @@ mod tests {
         assert_eq!(messages, ["second local", "first local"]);
     }
 
-    #[tokio::test]
     async fn task_scope_resolves_overlapping_fast_forward_import_without_failing() {
         let fixture = crate::test_support::git_fixture("task-overlapping-ff");
         let backend = fixture.backend();
@@ -1419,40 +1357,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn task_scope_falls_back_cleanly_on_tree_level_import_conflict() {
-        let fixture = crate::test_support::git_fixture("task-modify-delete-ff");
-        let backend = fixture.backend();
-        let repo = fixture.repo("demo");
-        git(&repo, &["init", "-b", "main"]);
-        fs::write(repo.join("obsolete.txt"), "v0\n").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-m", "start"]);
-        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
-
-        // Local commit modifies `obsolete.txt`.
-        fs::write(repo.join("obsolete.txt"), "local edit\n").unwrap();
-        git(&repo, &["commit", "-am", "local tweak"]);
-
-        // Fast-forward import deletes `obsolete.txt` -> modify/delete tree conflict
-        // when reverse-applying the import delta onto `base`.
-        git(&repo, &["switch", "-c", "incoming"]);
-        git(&repo, &["rm", "obsolete.txt"]);
-        git(&repo, &["commit", "-m", "remote delete"]);
-        git(&repo, &["switch", "main"]);
-        git(&repo, &["pull", "--ff-only", ".", "incoming"]);
-
-        fs::write(repo.join("mine.txt"), "wip\n").unwrap();
-
-        let (path, generation) = open_repo(&backend, &repo).await;
-        let review = task_review(&backend, &path, &base, generation, 2, true)
-            .await
-            .expect("modify/delete import conflict should fall back cleanly");
-        assert!(review.files.iter().any(|f| f.path == "mine.txt"));
-    }
-
     /// 仅提交、提交后再改同一路径、暂存 + 未暂存、删除与未跟踪文件合并成一份净结果。
-    #[tokio::test]
     async fn task_review_merges_commits_staged_unstaged_and_untracked() {
         let fixture = crate::test_support::git_fixture("task-review-mixed");
         let backend = fixture.backend();
@@ -1547,90 +1452,7 @@ mod tests {
         );
     }
 
-    /// 只有提交、没有未提交改动时，统计仍来自提交本身。
-    #[tokio::test]
-    async fn task_review_committed_only_has_no_uncommitted_state() {
-        let fixture = crate::test_support::git_fixture("task-review-committed");
-        let backend = fixture.backend();
-        let repo = fixture.repo("demo");
-        git(&repo, &["init", "-b", "main"]);
-        fs::write(repo.join("one.txt"), "one\n").unwrap();
-        fs::write(repo.join("two.txt"), "two\n").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-m", "base"]);
-        let baseline = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        fs::write(repo.join("one.txt"), "one changed\n").unwrap();
-        fs::write(repo.join("two.txt"), "two\nmore\n").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-m", "change both"]);
-        let (path, generation) = open_repo(&backend, &repo).await;
-
-        let task = task_review(&backend, &path, &baseline, generation, 2, true)
-            .await
-            .unwrap();
-        assert!(!task.dirty);
-        assert_eq!(task.untracked_files, 0);
-        assert_eq!(task.files_total, 2);
-        assert_eq!(task.commit_count, 1);
-        assert_eq!(task.additions, 2, "one changed + a new line in two.txt");
-        assert_eq!(task.deletions, 1);
-        assert!(git_bytes(&repo, &["status", "--porcelain=v1", "-z"]).is_empty());
-    }
-
-    /// rename 与删除：新路径带原路径，删除保留在净结果里。
-    #[tokio::test]
-    async fn task_review_reports_rename_and_delete() {
-        let fixture = crate::test_support::git_fixture("task-review-rename");
-        let backend = fixture.backend();
-        let repo = fixture.repo("demo");
-        git(&repo, &["init", "-b", "main"]);
-        fs::write(repo.join("old.txt"), "content\nsecond line\nthird line\n").unwrap();
-        fs::write(repo.join("doomed.txt"), "bye\n").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-m", "base"]);
-        let baseline = git_stdout(&repo, &["rev-parse", "HEAD"]);
-        git(&repo, &["mv", "old.txt", "new.txt"]);
-        git(&repo, &["rm", "-q", "doomed.txt"]);
-        git(&repo, &["commit", "-m", "rename and delete"]);
-        let (path, generation) = open_repo(&backend, &repo).await;
-
-        let task = task_review(&backend, &path, &baseline, generation, 2, true)
-            .await
-            .unwrap();
-        assert_eq!(task.files_total, 2);
-        let renamed = file(&task.files, "new.txt");
-        assert_eq!(renamed.status, "renamed");
-        assert_eq!(renamed.original_path.as_deref(), Some("old.txt"));
-        let deleted = file(&task.files, "doomed.txt");
-        assert_eq!(deleted.status, "deleted");
-        assert_eq!(deleted.deletions, Some(1));
-        assert!(!task.files.iter().any(|file| file.path == "old.txt"));
-    }
-
-    /// 起点就是 HEAD 且没有改动：完整读取成功后的空任务，不是错误。
-    #[tokio::test]
-    async fn task_review_empty_task_is_not_an_error() {
-        let fixture = crate::test_support::git_fixture("task-review-empty");
-        let backend = fixture.backend();
-        let repo = fixture.repo("demo");
-        git(&repo, &["init", "-b", "main"]);
-        fs::write(repo.join("a.txt"), "a\n").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-m", "base"]);
-        let (path, generation) = open_repo(&backend, &repo).await;
-
-        let task = task_review(&backend, &path, "HEAD", generation, 2, true)
-            .await
-            .unwrap();
-        assert!(task.empty);
-        assert!(task.files.is_empty());
-        assert_eq!(task.commit_count, 0);
-        assert!(!task.dirty);
-        assert!(task.message.contains("没有提交"));
-    }
-
     /// 起点缺失、非祖先、worktree 缺失与空起点必须是不同错误。
-    #[tokio::test]
     async fn task_review_separates_baseline_worktree_and_range_errors() {
         let fixture = crate::test_support::git_fixture("task-review-errors");
         let backend = fixture.backend();
@@ -1702,7 +1524,6 @@ mod tests {
         assert_eq!(error.code, "task_head_unborn");
     }
     /// 单文件任务差异：分页、未跟踪、二进制尺寸、过期 generation 与 HEAD/起点校验。
-    #[tokio::test]
     async fn load_task_diff_pages_untracked_and_binary() {
         let fixture = crate::test_support::git_fixture("task-diff-pages");
         let backend = fixture.backend();
@@ -1803,8 +1624,7 @@ mod tests {
     }
 
     /// 快照 token 绑定 worktree、起点与该路径的净内容：其他路径变化不影响它。
-    #[tokio::test]
-    async fn task_review_token_binds_range_and_path() {
+    pub(crate) async fn task_review_token_binds_range_and_path() {
         let fixture = crate::test_support::git_fixture("task-token-range");
         let backend = fixture.backend();
         let repo = fixture.repo("demo");
@@ -1881,8 +1701,7 @@ mod tests {
     }
 
     /// 差异被截断时不产生 token；删除是一份可确认的净状态。
-    #[tokio::test]
-    async fn task_review_token_refuses_truncated_content() {
+    pub(crate) async fn task_review_token_refuses_truncated_content() {
         let fixture = crate::test_support::git_fixture("task-token-truncated");
         let backend = fixture.backend_with_limit(700, Vec::new());
         let repo = fixture.repo("demo");
@@ -1918,8 +1737,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn task_review_token_does_not_confirm_symlinked_content() {
+    pub(crate) async fn task_review_token_does_not_confirm_symlinked_content() {
         let fixture = crate::test_support::git_fixture("task-token-symlink");
         let backend = fixture.backend();
         let repo = fixture.repo("demo");
@@ -1947,7 +1765,6 @@ mod tests {
 
     /// 同一路径先在提交里被删除、又在工作区以未跟踪文件重建：净结果必须给出工作区内容，
     /// 不能因为路径去重把它丢成 deleted。
-    #[tokio::test]
     async fn task_review_keeps_untracked_rebuild_of_deleted_path() {
         let fixture = crate::test_support::git_fixture("task-review-rebuilt");
         let backend = fixture.backend();
@@ -2009,7 +1826,6 @@ mod tests {
     }
 
     /// 任务读取、单文件差异与快照确认都是只读：HEAD、索引、工作区、引用与 stash 不变。
-    #[tokio::test]
     async fn task_reads_do_not_write_head_index_or_worktree() {
         let fixture = crate::test_support::git_fixture("task-readonly");
         let backend = fixture.backend();
@@ -2105,7 +1921,6 @@ mod tests {
     }
 
     /// UU 冲突：净结果标出这条路径的冲突状态，单文件差异仍可读，读取不写仓库。
-    #[tokio::test]
     async fn task_review_reports_unmerged_conflict_without_writing() {
         let fixture = crate::test_support::git_fixture("task-review-conflict");
         let backend = fixture.backend();

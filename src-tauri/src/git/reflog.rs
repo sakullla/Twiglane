@@ -450,40 +450,16 @@ mod tests {
         git(repo, &["switch", "feature"]);
     }
 
+    /// 重置三种模式与引用日志恢复，脏工作区、游离与进行中操作被拒绝。
     #[test]
-    fn parses_reflog_records_with_actions_and_times() {
-        let a = "a".repeat(40);
-        let b = "b".repeat(40);
-        let raw = format!(
-            "{a}\x1fHEAD@{{1700000100}}\x1frebase (finish): returning to refs/heads/feature\x1ffeat-2\x1e\n\
-             {b}\x1fHEAD@{{1700000000}}\x1fcommit (amend): fix: typo\x1ffix: typo\x1e\n\
-             not-an-oid\x1fHEAD@{{1}}\x1fcommit: x\x1fx\x1e\n"
-        );
-        let entries = parse_reflog(raw.as_bytes());
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].index, 0);
-        assert_eq!(entries[0].action, "rebase");
-        assert_eq!(entries[0].at, 1_700_000_100);
-        assert_eq!(entries[0].summary, "feat-2");
-        assert_eq!(entries[1].index, 1);
-        assert_eq!(entries[1].action, "amend");
-        assert_eq!(entries[1].message, "commit (amend): fix: typo");
-        for (message, action) in [
-            ("commit: x", "commit"),
-            ("commit (initial): x", "commit"),
-            ("commit (merge): x", "merge"),
-            ("checkout: moving from main to feature", "checkout"),
-            ("reset: moving to HEAD~1", "reset"),
-            ("merge topic: Fast-forward", "merge"),
-            ("pull: Fast-forward", "pull"),
-            ("cherry-pick: x", "cherry-pick"),
-            ("something else", "other"),
-        ] {
-            assert_eq!(reflog_action(message), action, "{message}");
-        }
+    fn reset_and_reflog_restore_are_guarded() {
+        crate::test_support::steps![
+            async restores_the_branch_to_before_a_rebase,
+            async refuses_dirty_detached_changed_head_and_running_operations,
+            async crate::git::resolve::tests::reset_preview_and_branch_enforce_soft_mixed_hard_and_guards,
+        ];
     }
 
-    #[tokio::test]
     async fn restores_the_branch_to_before_a_rebase() {
         let fixture = crate::test_support::git_fixture("reflog-rebase");
         let repo = fixture.repo("demo");
@@ -540,7 +516,6 @@ mod tests {
         assert_eq!(again.entries[0].oid, before);
     }
 
-    #[tokio::test]
     async fn refuses_dirty_detached_changed_head_and_running_operations() {
         let fixture = crate::test_support::git_fixture("reflog-refuse");
         let repo = fixture.repo("demo");

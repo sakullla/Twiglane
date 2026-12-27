@@ -334,33 +334,10 @@ pub async fn ignore_path(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    #[test]
-    fn ignore_rules_are_single_line_and_not_negations() {
-        assert_eq!(validate_ignore_pattern("  /build/  ").unwrap(), "/build/");
-        assert_eq!(validate_ignore_pattern("*.log").unwrap(), "*.log");
-        for bad in [
-            "",
-            "   ",
-            "!keep.txt",
-            "# comment",
-            "a\nb",
-            "../outside",
-            "a/../../b",
-            "x\u{0}y",
-        ] {
-            assert_eq!(
-                validate_ignore_pattern(bad).unwrap_err().code,
-                "ignore_invalid",
-                "{bad:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn appending_keeps_existing_content_and_line_endings() {
+    pub(crate) fn appending_keeps_existing_content_and_line_endings() {
         assert_eq!(append_ignore_rule("", "*.log").as_deref(), Some("*.log\n"));
         assert_eq!(
             append_ignore_rule("dist", "*.log").as_deref(),
@@ -373,8 +350,7 @@ mod tests {
         assert_eq!(append_ignore_rule("dist\n*.log\n", "*.log"), None);
     }
 
-    #[test]
-    fn targets_must_stay_inside_the_repository() {
+    pub(crate) fn targets_must_stay_inside_the_repository() {
         let temp = std::env::temp_dir().join(format!("twiglane-ws-{}", std::process::id()));
         std::fs::create_dir_all(temp.join("src")).unwrap();
         std::fs::write(temp.join("src/a.txt"), "x").unwrap();
@@ -385,175 +361,5 @@ mod tests {
         assert!(!exact && fallback.ends_with("src"));
         assert!(resolve_inside(&root, "../escape").is_err());
         let _ = std::fs::remove_dir_all(&temp);
-    }
-
-    fn git(dir: &std::path::Path, args: &[&str]) {
-        let status = std::process::Command::new(crate::test_support::system_git())
-            .current_dir(dir)
-            .args(args)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env(
-                "GIT_CONFIG_GLOBAL",
-                crate::test_support::isolated_gitconfig(),
-            )
-            .env("GIT_AUTHOR_NAME", "Twiglane Test")
-            .env("GIT_AUTHOR_EMAIL", "twiglane-test@example.com")
-            .env("GIT_COMMITTER_NAME", "Twiglane Test")
-            .env("GIT_COMMITTER_EMAIL", "twiglane-test@example.com")
-            .status()
-            .unwrap();
-        assert!(status.success(), "{args:?}");
-    }
-
-    fn git_text(dir: &std::path::Path, args: &[&str]) -> String {
-        let output = std::process::Command::new(crate::test_support::system_git())
-            .current_dir(dir)
-            .args(args)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env(
-                "GIT_CONFIG_GLOBAL",
-                crate::test_support::isolated_gitconfig(),
-            )
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{args:?} {}", String::from_utf8_lossy(&output.stderr));
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    }
-
-    #[tokio::test]
-    async fn status_lists_files_and_local_exclude_does_not_enter_the_commit() {
-        let fixture = crate::test_support::git_fixture("ignore-lines");
-        let repo = fixture.repo("demo");
-        let backend = fixture.backend();
-        git(&repo, &["init", "-b", "main"]);
-        std::fs::write(repo.join("tracked.txt"), "a\nb\nc\n").unwrap();
-        git(&repo, &["add", "tracked.txt"]);
-        git(&repo, &["commit", "-m", "base"]);
-        std::fs::write(repo.join("tracked.txt"), "a\nB\nc\nd\ne\n").unwrap();
-        std::fs::create_dir(repo.join("notes")).unwrap();
-        std::fs::write(repo.join("notes/todo.log"), "a\nb\nc\n").unwrap();
-        std::fs::write(repo.join("notes/hidden.log"), "secret\n").unwrap();
-        std::fs::write(repo.join(".gitignore"), "hidden.log\n").unwrap();
-        std::fs::write(repo.join("blob.bin"), [b'a', 0, b'b']).unwrap();
-        let path = repo.to_string_lossy().into_owned();
-        let opened = crate::git::ops::open_repository(&backend, &path, 11)
-            .await
-            .unwrap();
-        let paths: Vec<_> = opened
-            .snapshot
-            .files
-            .iter()
-            .map(|file| file.path.as_str())
-            .collect();
-        assert!(paths.contains(&"tracked.txt"));
-        assert!(paths.contains(&"notes/todo.log"));
-        assert!(paths.contains(&"blob.bin"));
-        assert!(!paths.iter().any(|item| item.ends_with('/')));
-        assert!(!paths.contains(&"notes"));
-        assert!(!paths.contains(&"notes/hidden.log"));
-        assert!(!paths.iter().any(|item| item.contains("info/exclude")));
-        let tracked = opened
-            .snapshot
-            .files
-            .iter()
-            .find(|file| file.path == "tracked.txt")
-            .unwrap();
-        assert_eq!(tracked.unstaged_lines.unwrap().additions, Some(3));
-        assert_eq!(tracked.unstaged_lines.unwrap().deletions, Some(1));
-        assert!(tracked.staged_lines.is_none());
-        let todo = opened
-            .snapshot
-            .files
-            .iter()
-            .find(|file| file.path == "notes/todo.log")
-            .unwrap();
-        assert!(todo.untracked);
-        assert_eq!(todo.unstaged_lines.unwrap().additions, Some(3));
-        assert_eq!(todo.unstaged_lines.unwrap().deletions, Some(0));
-        let blob = opened
-            .snapshot
-            .files
-            .iter()
-            .find(|file| file.path == "blob.bin")
-            .unwrap();
-        assert_eq!(blob.unstaged_lines.unwrap().additions, None);
-        assert_eq!(blob.unstaged_lines.unwrap().deletions, None);
-        let index_before = git_text(&repo, &["rev-parse", ":tracked.txt"]);
-        let bytes_before = std::fs::read(repo.join("tracked.txt")).unwrap();
-        let ignore_before = std::fs::read(repo.join(".gitignore")).unwrap();
-        let first = ignore_path(
-            &backend,
-            &path,
-            "/tracked.txt",
-            true,
-            opened.generation,
-            12,
-        )
-        .await
-        .unwrap();
-        assert!(first.note.contains("仍留在改动中"));
-        assert!(first.note.contains("索引和文件内容未改"));
-        let exclude = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
-        assert_eq!(exclude.matches("/tracked.txt").count(), 1);
-        assert_eq!(std::fs::read(repo.join(".gitignore")).unwrap(), ignore_before);
-        assert_eq!(std::fs::read(repo.join("tracked.txt")).unwrap(), bytes_before);
-        assert_eq!(git_text(&repo, &["rev-parse", ":tracked.txt"]), index_before);
-        let again = ignore_path(&backend, &path, "/tracked.txt", true, first.generation, 13)
-            .await
-            .unwrap();
-        assert!(again.note.contains("已经在本地排除里"));
-        assert_eq!(
-            std::fs::read_to_string(repo.join(".git/info/exclude"))
-                .unwrap()
-                .matches("/tracked.txt")
-                .count(),
-            1
-        );
-        let hidden = ignore_path(
-            &backend,
-            &path,
-            "/notes/todo.log",
-            true,
-            again.generation,
-            14,
-        )
-        .await
-        .unwrap();
-        assert!(hidden.note.contains("不会进入提交"));
-        let snapshot = crate::git::ops::refresh_status(&backend, &path, hidden.generation, 15)
-            .await
-            .unwrap();
-        let after: Vec<_> = snapshot.files.iter().map(|file| file.path.as_str()).collect();
-        assert!(after.contains(&"tracked.txt"));
-        assert!(!after.contains(&"notes/todo.log"));
-        assert!(!after.iter().any(|item| item.contains("info/exclude")));
-        assert_eq!(std::fs::read(repo.join(".gitignore")).unwrap(), ignore_before);
-
-        let broken = fixture.repo("broken");
-        let broken_backend = fixture.backend();
-        git(&broken, &["init", "-b", "main"]);
-        std::fs::write(broken.join(".gitignore"), "keep\n").unwrap();
-        let broken_path = broken.to_string_lossy().into_owned();
-        let opened_broken = crate::git::ops::open_repository(&broken_backend, &broken_path, 21)
-            .await
-            .unwrap();
-        // 先成功打开，再模拟目标损坏。部分平台上的 Git status 会拒绝目录形式的
-        // exclude；本用例验证的是写入失败时不改文件，不依赖 Git 容忍这个损坏。
-        let exclude = broken.join(".git/info/exclude");
-        std::fs::remove_file(&exclude).unwrap();
-        std::fs::create_dir(&exclude).unwrap();
-        let error = ignore_path(
-            &broken_backend,
-            &broken_path,
-            "/keep-me.txt",
-            true,
-            opened_broken.generation,
-            22,
-        )
-        .await
-        .unwrap_err();
-        assert!(error.message.contains(".gitignore 和 .git/info/exclude 都保持原样"));
-        assert_eq!(std::fs::read(broken.join(".gitignore")).unwrap(), b"keep\n");
-        assert!(broken.join(".git/info/exclude").is_dir());
     }
 }

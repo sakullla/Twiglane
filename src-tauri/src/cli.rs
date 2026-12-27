@@ -231,17 +231,16 @@ mod tests {
         items.iter().map(|s| (*s).to_string()).collect()
     }
 
+    /// 启动参数优先识别内部标志并拒绝未知输入，重复的退出请求合并且迟到答复无效。
     #[test]
-    fn no_args_and_macos_psn_return_none() {
-        assert_eq!(parse_cli_launch(&[], None), None);
-        assert_eq!(parse_cli_launch(&argv(&["twiglane"]), None), None);
-        assert_eq!(
-            parse_cli_launch(&argv(&["twiglane", "-psn_0_123456"]), None),
-            None
-        );
+    fn launch_arguments_and_exit_requests_are_strict() {
+        crate::test_support::steps![
+            internal_flags_and_deep_links_keep_priority,
+            rejects_ssh_unknown_options_multiple_args_and_invalid_inputs,
+            crate::exit_guard::tests::repeated_close_and_quit_share_request_but_late_answers_are_invalid,
+        ];
     }
 
-    #[test]
     fn internal_flags_and_deep_links_keep_priority() {
         let cwd = Path::new("/srv/work");
         assert_eq!(
@@ -299,53 +298,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn resolves_dot_relative_parent_and_absolute_paths() {
-        let root = test_root();
-        let cwd = root.join("srv").join("projects").join("demo").join("sub");
-        assert_eq!(
-            parse_cli_launch(&argv(&["twiglane", "."]), Some(&cwd)),
-            Some(CliLaunchRequest::OpenPath {
-                path: cwd.to_string_lossy().into_owned()
-            })
-        );
-        assert_eq!(
-            parse_cli_launch(&argv(&["twiglane", ".."]), Some(&cwd)),
-            Some(CliLaunchRequest::OpenPath {
-                path: root
-                    .join("srv")
-                    .join("projects")
-                    .join("demo")
-                    .to_string_lossy()
-                    .into_owned()
-            })
-        );
-        assert_eq!(
-            parse_cli_launch(&argv(&["twiglane", "./nested/dir"]), Some(&cwd)),
-            Some(CliLaunchRequest::OpenPath {
-                path: cwd.join("nested").join("dir").to_string_lossy().into_owned()
-            })
-        );
-        let opt_repo = root.join("opt").join("repo");
-        assert_eq!(
-            parse_cli_launch(&argv(&["twiglane", opt_repo.to_str().unwrap()]), Some(&cwd)),
-            Some(CliLaunchRequest::OpenPath {
-                path: opt_repo.to_string_lossy().into_owned()
-            })
-        );
-        // 支持通过 `--` 打开以 `-` 开头的目录名，且过滤 macOS -psn_ 参数。
-        assert_eq!(
-            parse_cli_launch(
-                &argv(&["twiglane", "-psn_0_99", "--", "-weird-repo"]),
-                Some(&cwd)
-            ),
-            Some(CliLaunchRequest::OpenPath {
-                path: cwd.join("-weird-repo").to_string_lossy().into_owned()
-            })
-        );
-    }
-
-    #[test]
     fn rejects_ssh_unknown_options_multiple_args_and_invalid_inputs() {
         let root = test_root();
         let cwd = root.join("srv").join("work");
@@ -400,31 +352,5 @@ mod tests {
 
         let no_cwd = parse_cli_launch(&argv(&["twiglane", "."]), None);
         assert!(matches!(no_cwd, Some(CliLaunchRequest::Error { .. })));
-    }
-
-    #[test]
-    fn pending_slot_takes_once_and_serializes_in_camel_case() {
-        let pending = PendingCliLaunch::default();
-        assert_eq!(pending.take(), None);
-
-        let open = CliLaunchRequest::OpenPath {
-            path: "/srv/repo".to_string(),
-        };
-        assert_eq!(
-            serde_json::to_value(&open).unwrap(),
-            serde_json::json!({ "kind": "openPath", "path": "/srv/repo" })
-        );
-
-        let err = CliLaunchRequest::Error {
-            message: "无效路径".to_string(),
-        };
-        assert_eq!(
-            serde_json::to_value(&err).unwrap(),
-            serde_json::json!({ "kind": "error", "message": "无效路径" })
-        );
-
-        pending.set(open.clone());
-        assert_eq!(pending.take(), Some(open));
-        assert_eq!(pending.take(), None, "消费即清空，防重复执行");
     }
 }

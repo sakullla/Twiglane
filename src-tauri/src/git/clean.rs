@@ -472,7 +472,15 @@ mod tests {
         git(&nested, &["commit", "-m", "inner commit"]);
     }
 
-    #[tokio::test]
+    /// 清理未跟踪：预览区分类型，只删选中，嵌套仓库、已跟踪与过期请求被拒绝。
+    #[test]
+    fn clean_removes_only_selected_untracked_paths() {
+        crate::test_support::steps![
+            async clean_preview_distinguishes_dirs_and_ignored_and_skips_nested_repo,
+            async clean_untracked_removes_only_selected_paths_and_protects_nested_tracked_and_stale,
+        ];
+    }
+
     async fn clean_preview_distinguishes_dirs_and_ignored_and_skips_nested_repo() {
         let fixture = git_fixture("clean-preview");
         let repo = fixture.repo("repo");
@@ -540,7 +548,6 @@ mod tests {
         assert!(repo.join("nested-repo/inner.txt").exists());
     }
 
-    #[tokio::test]
     async fn clean_untracked_removes_only_selected_paths_and_protects_nested_tracked_and_stale() {
         let fixture = git_fixture("clean-exec");
         let repo = fixture.repo("repo");

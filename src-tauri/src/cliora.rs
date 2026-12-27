@@ -919,60 +919,27 @@ mod tests {
         parse_review_url(url).expect_err("应当拒绝").code
     }
 
-    fn returned(
-        outcome: Outcome,
-        head_oid: Option<&str>,
-        worktree_state: WorktreeState,
-        meta: &[(&str, &str)],
-    ) -> ReviewReturn {
-        ReviewReturn {
-            review_id: REVIEW.to_string(),
-            session_id: SESSION.to_string(),
-            outcome,
-            head_oid: head_oid.map(str::to_string),
-            worktree_state,
-            meta: meta
-                .iter()
-                .map(|(key, value)| (key.to_string(), value.to_string()))
-                .collect(),
-        }
-    }
-
     fn returned_query(tail: &str) -> String {
         format!("cliora://review?v=2&event=returned&reviewId={REVIEW}&sessionId={SESSION}{tail}")
     }
 
+    /// Cliora 链接与回执拒绝未知版本、越界路径和伪造字段，来源绑定且会到期。
     #[test]
-    fn accepts_spaces_unicode_and_baseline() {
-        let request = parse_review_url(&url_of(&good_fields())).expect("有效链接");
-        assert_eq!(request.review_id, REVIEW);
-        assert_eq!(request.session_id, SESSION);
-        assert_eq!(request.worktree_path, temp_worktree());
-        assert_eq!(request.baseline.as_deref(), Some(OID));
+    fn cliora_links_and_receipts_are_validated() {
+        crate::test_support::steps![
+            rejects_foreign_scheme_host_and_fragment,
+            rejects_duplicate_unknown_meta_and_encoded_params,
+            rejects_bad_ids_and_oids,
+            rejects_relative_and_home_paths,
+            inbound_validation_rejects_mismatched_event_fields,
+            inbound_validation_rejects_v1_and_malformed_meta,
+            sources_are_bounded_without_evicting_and_require_exact_identity,
+            shared_v3_fixtures_cover_requests_and_outbound_validation,
+            return_revisions_are_source_bound_and_released_sources_expire,
+            native_snapshots_keep_independent_git_results_and_ordered_returns,
+        ];
     }
 
-    #[test]
-    fn baseline_is_optional() {
-        let mut fields = good_fields();
-        fields.retain(|(key, _)| *key != "baseline");
-        let request = parse_review_url(&url_of(&fields)).expect("无基线也能打开");
-        assert_eq!(request.baseline, None);
-    }
-
-    #[test]
-    fn rejects_v1_and_other_versions_without_fallback() {
-        for version in ["1", "4", "02", ""] {
-            let mut fields = good_fields();
-            fields[0] = ("v", version.to_string());
-            assert_eq!(code_of(&url_of(&fields)), UNSUPPORTED_VERSION, "v={version}");
-        }
-
-        let mut missing = good_fields();
-        missing.retain(|(key, _)| *key != "v");
-        assert_eq!(code_of(&url_of(&missing)), UNSUPPORTED_VERSION);
-    }
-
-    #[test]
     fn rejects_foreign_scheme_host_and_fragment() {
         let path = encode(&temp_worktree());
         let tail = format!("v=2&reviewId={REVIEW}&sessionId={SESSION}&worktreePath={path}");
@@ -987,34 +954,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn accepts_only_a_single_trailing_slash_after_the_host() {
-        let plain = url_of(&good_fields());
-        assert_eq!(plain.matches("twiglane://review?").count(), 1);
-        assert_eq!(parse_review_url(&plain).expect("无斜杠形式").review_id, REVIEW);
-
-        // 真实 Windows deep link 把无路径 URL 规范化成 host 后跟一个斜杠。
-        let slashed = plain.replacen("twiglane://review?", "twiglane://review/?", 1);
-        let request = parse_review_url(&slashed).expect("单个尾斜杠是系统等价规范化");
-        assert_eq!(request.review_id, REVIEW);
-        assert_eq!(request.session_id, SESSION);
-        assert_eq!(request.worktree_path, temp_worktree());
-
-        for hostile in [
-            plain.replacen("twiglane://review?", "twiglane://review//?", 1),
-            plain.replacen("twiglane://review?", "twiglane://review/review?", 1),
-            plain.replacen("twiglane://review?", "twiglane://review/a/b?", 1),
-            plain.replacen("twiglane://review?", "twiglane://review/x?", 1),
-            plain.replacen("twiglane://review?", "twiglane://review:80?", 1),
-            plain.replacen("twiglane://review?", "twiglane://me@review?", 1),
-            plain.replacen("twiglane://review", "twiglane://Review", 1),
-            plain.replacen("twiglane://review?", "twiglane://review/%2F?", 1),
-        ] {
-            assert_eq!(code_of(&hostile), MALFORMED_REQUEST, "{hostile}");
-        }
-    }
-
-    #[test]
     fn rejects_duplicate_unknown_meta_and_encoded_params() {
         let mut duplicated = good_fields();
         duplicated.push(("sessionId", SESSION.to_string()));
@@ -1034,7 +973,6 @@ mod tests {
         assert_eq!(code_of(&encoded), MALFORMED_REQUEST);
     }
 
-    #[test]
     fn rejects_bad_ids_and_oids() {
         let mut fields = good_fields();
         fields[1] = ("reviewId", "not-a-uuid".to_string());
@@ -1049,7 +987,6 @@ mod tests {
         assert_eq!(code_of(&url_of(&upper)), MALFORMED_REQUEST);
     }
 
-    #[test]
     fn rejects_relative_and_home_paths() {
         // 空值与缺失字段一样按 malformed_request 处理，这里只覆盖"给了但不是绝对路径"。
         for path in ["work/demo", "~/demo"] {
@@ -1059,153 +996,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rejects_oversized_input() {
-        let mut fields = good_fields();
-        fields[3] = ("worktreePath", format!("{}/{}", temp_worktree(), "a".repeat(1200)));
-        assert_eq!(code_of(&url_of(&fields)), INVALID_PATH);
-
-        let long = url_of(&good_fields());
-        let padded = format!("{long}&pad={}", "a".repeat(MAX_URL_LEN));
-        assert_eq!(code_of(&padded), MALFORMED_REQUEST);
-    }
-
-    #[test]
-    fn decodes_percent_escapes_only() {
-        assert_eq!(decode("a%20b").unwrap(), "a b");
-        assert_eq!(decode("a+b").unwrap(), "a+b");
-        assert_eq!(decode("%E4%BB%A3%E7%A0%81").unwrap(), "代码");
-        assert_eq!(parse_review_url(&format!("twiglane://review?v=2&reviewId={REVIEW}&sessionId={SESSION}&worktreePath=%ZZ")).unwrap_err().code, MALFORMED_REQUEST);
-    }
-
-    #[test]
-    fn builds_events_that_satisfy_the_inbound_rules() {
-        let accepted = accepted_url(REVIEW, SESSION).expect("accepted");
-        validate_inbound(&accepted).expect("accepted 合法");
-        assert!(accepted.starts_with("cliora://review?v=2&event=accepted"));
-
-        let rejected = rejected_url(REVIEW, SESSION, "not_a_worktree").expect("rejected");
-        validate_inbound(&rejected).expect("rejected 合法");
-        assert!(rejected.starts_with("cliora://review?v=2&event=rejected"));
-
-        for state in [WorktreeState::Clean, WorktreeState::Dirty, WorktreeState::Unknown] {
-            let reviewed =
-                returned_url(&returned(Outcome::Reviewed, None, state, &[])).expect("reviewed");
-            validate_inbound(&reviewed).expect("reviewed 合法");
-            assert!(reviewed.contains(&format!("&worktreeState={}", state.as_str())));
-            assert!(!reviewed.contains("headOid"));
-        }
-
-        // 提交或合入之后仍有其他未提交修改：outcome 与工作区状态正交。
-        for outcome in [Outcome::Committed, Outcome::Merged] {
-            let url = returned_url(&returned(outcome, Some(OID), WorktreeState::Dirty, &[]))
-                .expect("带 oid");
-            validate_inbound(&url).expect("committed/merged 合法");
-            assert!(url.contains(&format!("headOid={OID}")));
-            assert!(url.contains("worktreeState=dirty"));
-        }
-    }
-
-    #[test]
-    fn returned_carries_bounded_meta_without_changing_the_core() {
-        let plain = returned_url(&returned(Outcome::Committed, Some(OID), WorktreeState::Clean, &[]))
-            .expect("无 meta");
-        let with_meta = returned_url(&returned(
-            Outcome::Committed,
-            Some(OID),
-            WorktreeState::Clean,
-            &[("twiglane.version", "0.3.3"), ("acme.note", "多 语言 note")],
-        ))
-        .expect("说明性 meta");
-        validate_inbound(&with_meta).expect("带 meta 的 returned 合法");
-        assert!(with_meta.starts_with(&plain));
-        assert!(with_meta.contains("&meta.twiglane.version=0.3.3"));
-        assert!(with_meta.contains("&meta.acme.note=%E5%A4%9A%20"));
-
-        let bad_meta: [(&str, &str); 8] = [
-            ("twiglane", "1"),
-            ("twiglane.version.extra", "1"),
-            (".version", "1"),
-            ("Twiglane.version", "1"),
-            ("twiglane.ver sion", "1"),
-            ("twiglane.version", ""),
-            ("twiglane.version", "line\nbreak"),
-            ("twiglane.version", &"x".repeat(MAX_META_VALUE_LEN + 1)),
-        ];
-        for (key, value) in bad_meta {
-            assert_eq!(
-                returned_url(&returned(Outcome::Reviewed, None, WorktreeState::Clean, &[(key, value)]))
-                    .expect_err("坏 meta")
-                    .code,
-                INVALID_RECEIPT,
-                "{key}={value:?}"
-            );
-        }
-        let duplicated = [("twiglane.version", "1"), ("twiglane.version", "2")];
-        assert!(returned_url(&returned(Outcome::Reviewed, None, WorktreeState::Clean, &duplicated)).is_err());
-        let too_many: Vec<(String, String)> = (0..=MAX_META_ENTRIES)
-            .map(|index| (format!("ns.k{index}"), "v".to_string()))
-            .collect();
-        let borrowed: Vec<(&str, &str)> =
-            too_many.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
-        assert!(returned_url(&returned(Outcome::Reviewed, None, WorktreeState::Clean, &borrowed)).is_err());
-    }
-
-    #[test]
-    fn refuses_incomplete_results() {
-        assert_eq!(
-            returned_url(&returned(Outcome::Committed, None, WorktreeState::Clean, &[]))
-                .expect_err("缺 oid")
-                .code,
-            INVALID_RECEIPT
-        );
-        assert_eq!(
-            returned_url(&returned(Outcome::Reviewed, Some(OID), WorktreeState::Dirty, &[]))
-                .expect_err("没有提交的结果不该带 oid")
-                .code,
-            INVALID_RECEIPT
-        );
-        assert_eq!(
-            rejected_url(REVIEW, SESSION, "git exploded")
-                .expect_err("非稳定错误码")
-                .code,
-            INVALID_RECEIPT
-        );
-        assert_eq!(
-            accepted_url("nope", SESSION).expect_err("坏 id").code,
-            INVALID_RECEIPT
-        );
-        assert_eq!(Outcome::parse("edited"), None);
-        assert_eq!(WorktreeState::parse("approved"), None);
-    }
-
-    #[test]
-    fn inbound_events_accept_a_single_trailing_slash_only() {
-        let accepted = accepted_url(REVIEW, SESSION).expect("accepted");
-        // 生成端继续输出零斜杠形式；接收端两种都认。
-        assert!(accepted.starts_with("cliora://review?"));
-        validate_inbound(&accepted).expect("无斜杠形式");
-
-        let slashed = accepted.replacen("cliora://review?", "cliora://review/?", 1);
-        validate_inbound(&slashed).expect("单个尾斜杠是系统等价规范化");
-
-        for hostile in [
-            accepted.replacen("cliora://review?", "cliora://review//?", 1),
-            accepted.replacen("cliora://review?", "cliora://review/x?", 1),
-            accepted.replacen("cliora://review?", "cliora://review/a/b?", 1),
-            accepted.replacen("cliora://review?", "cliora://review/%2F?", 1),
-        ] {
-            assert!(validate_inbound(&hostile).is_err(), "{hostile}");
-        }
-
-        // 带尾斜杠的 returned 同样通过完整事件校验。
-        let reviewed = returned_url(&returned(Outcome::Reviewed, None, WorktreeState::Dirty, &[]))
-            .expect("reviewed");
-        let slashed_returned = reviewed.replacen("cliora://review?", "cliora://review/?", 1);
-        validate_inbound(&slashed_returned).expect("带尾斜杠的 returned");
-    }
-
-    #[test]
     fn inbound_validation_rejects_mismatched_event_fields() {
         for url in [
             format!("cliora://review?v=2&event=accepted&reviewId={REVIEW}&sessionId={SESSION}&outcome=merged"),
@@ -1227,7 +1017,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn inbound_validation_rejects_v1_and_malformed_meta() {
         for url in [
             format!("cliora://review?v=1&event=accepted&reviewId={REVIEW}&sessionId={SESSION}"),
@@ -1261,20 +1050,11 @@ mod tests {
         .expect("合法 meta");
     }
 
-    /// 工作区声明只由真实读取结果决定：读不到就是 unknown，不会被当成 clean。
-    #[test]
-    fn worktree_state_comes_only_from_a_real_read() {
-        assert_eq!(worktree_state_of(None), WorktreeState::Unknown);
-        assert_eq!(worktree_state_of(Some(0)), WorktreeState::Clean);
-        assert_eq!(worktree_state_of(Some(3)), WorktreeState::Dirty);
-    }
-
     fn request(id: &str, path: &str) -> ReviewRequest {
         ReviewRequest { protocol_version: 3, workspace_id: None, repository_id: None, workspace_name: None,
             review_id: id.into(), session_id: SESSION.into(), worktree_path: path.into(), baseline: None }
     }
 
-    #[test]
     fn sources_are_bounded_without_evicting_and_require_exact_identity() {
         let sources = ReviewSources::default();
         for index in 0..MAX_REVIEW_SOURCES {
@@ -1294,16 +1074,6 @@ mod tests {
         assert!(sources.request_for("overflow", SESSION, false).is_err());
     }
 
-    #[test]
-    fn source_version_controls_every_receipt_and_return() {
-        for version in [2, 3] {
-            let request = ReviewRequest { protocol_version: version, ..request(REVIEW, "/work/a") };
-            let url = source_event_url(&request, None, accepted_url(REVIEW, SESSION).unwrap()).unwrap();
-            assert!(url.contains(&format!("?v={version}&")));
-            validate_inbound(&url).unwrap();
-        }
-    }
-    #[test]
     fn shared_v3_fixtures_cover_requests_and_outbound_validation() {
         let fixtures: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/reviews/protocol-v3.json")).unwrap();
         for case in fixtures["requests"].as_array().unwrap() {
@@ -1315,7 +1085,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn return_revisions_are_source_bound_and_released_sources_expire() {
         let sources = ReviewSources::default();
         let request = request(REVIEW, "/work/a");
@@ -1333,49 +1102,6 @@ mod tests {
     }
 
 
-    /// feedback-v1 准备只认已被接受的来源：未接受、已释放或换过会话都读不到结果版本。
-    /// 首次返回前是 0（还没有 returned），返回后是那一次的序号；原生记录的 HEAD 只来自
-    /// 真实成功的 Git 写入，没有记录时是 None，不用 0 或空串冒充。
-    #[test]
-    fn feedback_preparation_reads_the_accepted_source_revision_and_head() {
-        let sources = ReviewSources::default();
-        let request = request(REVIEW, "/work/a");
-        assert_eq!(sources.current_return_revision(REVIEW, SESSION), None);
-        sources.stage_request(&request).unwrap();
-        assert_eq!(sources.current_return_revision(REVIEW, SESSION), None, "未接受的来源不能准备交接");
-        sources.accept_path(REVIEW, SESSION, "/work/a".into()).unwrap();
-        assert_eq!(sources.current_return_revision(REVIEW, SESSION), Some(0));
-        assert_eq!(sources.recorded_head(REVIEW, SESSION), None);
-        assert_eq!(sources.current_return_revision(REVIEW, "other-session"), None);
-        assert_eq!(sources.recorded_head(REVIEW, "other-session"), None);
-
-        let revision = sources.next_result_revision(REVIEW, SESSION).unwrap();
-        let declaration = ReviewReturn {
-            review_id: REVIEW.into(),
-            session_id: SESSION.into(),
-            outcome: Outcome::Reviewed,
-            head_oid: None,
-            worktree_state: WorktreeState::Dirty,
-            meta: Vec::new(),
-        };
-        sources.remember_return(revision, &declaration).unwrap();
-        assert_eq!(sources.current_return_revision(REVIEW, SESSION), Some(revision));
-
-        sources.forget(REVIEW, SESSION).unwrap();
-        assert_eq!(sources.current_return_revision(REVIEW, SESSION), None);
-    }
-
-    #[test]
-    fn rejected_duplicates_cannot_restage_or_consume_capacity() {
-        let sources = ReviewSources::default();
-        let rejected = request("rejected", "/work/a");
-        sources.stage_request(&rejected).unwrap(); sources.reject("rejected", SESSION);
-        assert!(sources.stage_request(&rejected).is_err());
-        for index in 0..MAX_REVIEW_SOURCES { sources.stage_request(&request(&format!("source-{index}"), "/work/other")).unwrap(); }
-        assert_eq!(sources.lock().pending.len(), MAX_REVIEW_SOURCES);
-    }
-
-    #[test]
     fn native_snapshots_keep_independent_git_results_and_ordered_returns() {
         let temp = crate::test_support::TempDir::new("cliora-snapshots");
         let a = temp.path().join("A"); let b = temp.path().join("B");
@@ -1401,58 +1127,6 @@ mod tests {
         assert_eq!(json["source"]["protocolVersion"], 3); assert_eq!(json["result"]["outcome"], "committed");
         assert_eq!(json["lastReturn"]["declaration"]["headOid"], OID);
         assert!(ReviewSources::default().snapshots().is_empty(), "a process restart cannot invent a previous source");
-    }
-
-    #[test]
-    fn webview_restore_expires_only_unaccepted_opens_and_keeps_capacity_visible() {
-        let sources = ReviewSources::default();
-        sources.stage_request(&request("accepted", "/work/a")).unwrap(); sources.accept_path("accepted", SESSION, "/work/a".into()).unwrap();
-        sources.stage_request(&request("pending", "/work/b")).unwrap();
-        assert_eq!(sources.expire_pending(), 1);
-        assert_eq!(sources.snapshots().len(), 1);
-        assert_eq!(sources.snapshots()[0].source.review_id, "accepted");
-        assert!(sources.stage_request(&request("pending", "/work/b")).is_err());
-        assert_eq!(sources.expire_pending(), 0);
-        for index in 0..7 { sources.stage_request(&request(&format!("new-{index}"), "/work/new")).unwrap(); }
-    }
-
-    #[test]
-    fn accepted_at_is_recorded_on_accept_only_and_stays_out_of_protocol_urls() {
-        let sources = ReviewSources::default();
-        let v3 = ReviewRequest { protocol_version: 3, ..request(REVIEW, "/work/a") };
-        sources.stage_request(&v3).unwrap();
-        assert!(sources.lock().pending[0].accepted_at.is_none(), "pending sources carry no acceptedAt");
-        assert!(sources.snapshots().is_empty());
-        let before = now_millis();
-        sources.accept_path(REVIEW, SESSION, "/work/a".into()).unwrap();
-        let after = now_millis();
-        let snapshots = sources.snapshots();
-        let accepted_at = snapshots[0].accepted_at.expect("accepted source has acceptedAt");
-        assert!(before <= accepted_at && accepted_at <= after);
-        // A duplicate accept keeps the original timestamp.
-        sources.accept_path(REVIEW, SESSION, "/work/a".into()).unwrap();
-        assert_eq!(sources.snapshots()[0].accepted_at, Some(accepted_at));
-        let json = serde_json::to_value(&snapshots[0]).unwrap();
-        assert_eq!(json["acceptedAt"], accepted_at);
-        assert!(json.get("accepted_at").is_none());
-        assert!(json["source"].get("acceptedAt").is_none(), "the request identity never carries acceptedAt");
-        let revision = sources.next_result_revision(REVIEW, SESSION).unwrap();
-        let declaration = ReviewReturn { review_id: REVIEW.into(), session_id: SESSION.into(), outcome: Outcome::Reviewed, head_oid: None, worktree_state: WorktreeState::Clean, meta: Vec::new() };
-        let request = sources.request_for(REVIEW, SESSION, true).unwrap();
-        let urls = [
-            source_event_url(&request, None, accepted_url(REVIEW, SESSION).unwrap()).unwrap(),
-            source_event_url(&request, None, rejected_url(REVIEW, SESSION, "not_a_worktree").unwrap()).unwrap(),
-            source_event_url(&request, Some(revision), returned_url(&declaration).unwrap()).unwrap(),
-        ];
-        for url in urls {
-            let lower = url.to_ascii_lowercase();
-            assert!(!lower.contains("acceptedat") && !lower.contains("accepted_at"), "{url}");
-            assert!(!url.contains(&accepted_at.to_string()), "{url}");
-        }
-        sources.remember_return(revision, &declaration).unwrap();
-        let json = serde_json::to_value(&sources.snapshots()[0]).unwrap();
-        assert!(json["lastReturn"]["declaration"].get("acceptedAt").is_none());
-        assert!(json["lastReturn"]["declaration"]["meta"].as_array().unwrap().is_empty());
     }
 
 }

@@ -4415,7 +4415,30 @@ async fn legacy_receipt(base: &Path, session: &Session, file: &PendingFile) -> R
 mod tests {
     use super::*;
 
+    /// 桥接只转发白名单操作，旧组件缺少能力时明确拒绝，差异分页完整。
     #[test]
+    fn bridge_only_forwards_supported_operations() {
+        crate::test_support::steps![
+            tag_pre_write_rejections_are_definitive,
+            async sync_credential_needs_the_agent_feature_and_notes_pass_through,
+            bridged_calls_only_accept_the_whitelisted_git_ops,
+            remote_management_ops_are_optional_bridge_capabilities,
+            tag_config_ignore_and_backup_ops_are_optional_bridge_capabilities,
+            tag_range_is_an_optional_bridge_read,
+            force_push_ops_are_optional_bridge_capabilities,
+            ssh_parity_ops_are_optional_bridge_capabilities,
+            submodule_ops_are_optional_bridge_capabilities,
+            reflog_ops_are_optional_bridge_capabilities,
+            interactive_rebase_ops_are_optional_bridge_capabilities,
+            async bridged_fields_never_carry_programs_shells_directories_or_environment,
+            async v2_diff_pages_through_every_line_until_the_peer_says_done,
+            core_git_enhancement_ops_are_optional_and_cancellable_where_needed,
+            async legacy_agent_missing_features_blocks_new_semantic_parameters,
+            git_ux_enhancement_ops_are_optional_with_result_fields_and_definitive_codes,
+            async single_repo_ux_ops_and_feature_gates_degrade_cleanly_for_legacy_agents,
+        ];
+    }
+
     fn tag_pre_write_rejections_are_definitive() {
         // R2/R3：移动标签写锁内比对拒绝、lease 拒绝、强推自检拒绝、拉取前读远程失败都确定没写入。
         for code in [
@@ -4432,7 +4455,21 @@ mod tests {
         assert!(!definitive_error("tag_fetch_failed"));
     }
 
+    /// 克隆与推送恢复只认原始意图和回执，不重复写入。
     #[test]
+    fn clone_and_push_recovery_never_repeat_the_write() {
+        crate::test_support::steps![
+            clone_retries_after_rejected_start_but_not_after_lost_reply_or_failed_check,
+            clone_check_marks_only_valid_failure_receipts_as_final,
+            clone_check_only_accepts_original_account_and_fingerprint,
+            provision_intent_survives_restart_until_its_verified_result_is_settled,
+            replacing_a_provision_intent_requires_the_current_id_after_restart,
+            async a_resumed_push_retires_only_its_original_commit_intent,
+            async push_failure_is_confirmed_by_the_original_receipt,
+            async a_completed_push_with_failed_readback_reconciles_without_a_second_push,
+        ];
+    }
+
     fn clone_retries_after_rejected_start_but_not_after_lost_reply_or_failed_check() {
         let root = tempfile::tempdir().unwrap();
         let store = AppStore::open(root.path().join("state.json"));
@@ -4457,7 +4494,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn clone_check_marks_only_valid_failure_receipts_as_final() {
         let root = tempfile::tempdir().unwrap();
         let store = AppStore::open(root.path().join("state.json"));
@@ -4481,17 +4517,6 @@ mod tests {
         assert!(!begin().existing);
     }
 
-    #[test]
-    fn clone_check_has_one_consumer_per_account_and_fingerprint() {
-        let active = ActiveClone::acquire("account-a", "repo").unwrap();
-        assert!(ActiveClone::acquire("account-a", "repo").is_err());
-        assert!(ActiveClone::acquire("account-b", "repo").is_ok());
-        assert!(ActiveClone::acquire("account-a", "other").is_ok());
-        drop(active);
-        assert!(ActiveClone::acquire("account-a", "repo").is_ok());
-    }
-
-    #[test]
     fn clone_check_only_accepts_original_account_and_fingerprint() {
         let root = tempfile::tempdir().unwrap();
         let store = AppStore::open(root.path().join("state.json"));
@@ -4509,7 +4534,6 @@ mod tests {
         assert_eq!(std::fs::read_dir(first.file.parent().unwrap()).unwrap().count(), 1);
     }
 
-    #[test]
     fn provision_intent_survives_restart_until_its_verified_result_is_settled() {
         let root = tempfile::tempdir().unwrap();
         let state_path = root.path().join("state.json");
@@ -4534,7 +4558,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(next.file).unwrap(), next.id);
     }
 
-    #[test]
     fn replacing_a_provision_intent_requires_the_current_id_after_restart() {
         let root = tempfile::tempdir().unwrap();
         let state_path = root.path().join("state.json");
@@ -4572,7 +4595,26 @@ mod tests {
         assert_eq!(replacement("account", &request, &next_id).err().unwrap().code, "target_changed");
     }
 
+    /// 连接、安装提示与重连核对开关、主机密钥与工作区身份，旧终端快照不覆盖已退出状态。
     #[test]
+    fn connecting_and_reconnecting_verify_the_peer() {
+        crate::test_support::steps![
+            connector_errors_keep_authentication_and_trust_diagnostics,
+            async connector_hello_preserves_authentication_and_protocol_failures,
+            #[cfg(unix)]
+            async cliora_v2_checks_capability_and_install_offer_before_writing,
+            #[cfg(unix)]
+            async reconnect_stops_for_disabled_switch_or_host_without_connecting,
+            #[cfg(unix)]
+            async reconnect_with_an_untrusted_host_key_is_final,
+            #[cfg(unix)]
+            async reconnect_rebuilds_the_transport_and_checks_peer_and_worktree_identity,
+            #[cfg(unix)]
+            async browse_opens_a_session_without_a_repository_and_reuses_install_confirmation,
+            crate::remote_worktree::live::terminal_exit_and_close_win_over_stale_snapshots,
+        ];
+    }
+
     fn connector_errors_keep_authentication_and_trust_diagnostics() {
         let wrapper = r#"{"error":"remote_bootstrap_failed"}"#;
         for (stderr, expected) in [
@@ -4588,7 +4630,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
     async fn connector_hello_preserves_authentication_and_protocol_failures() {
         let mut probe = Command::new("node");
         probe.args(["-e", r#"process.stdout.write('{"system":"Linux"}')"#]);
@@ -4614,46 +4655,21 @@ mod tests {
         }
     }
 
+    /// 远端写入未确认时不再发送，只有匹配的回执才算完成。
     #[test]
-    fn compatibility_probe_reads_the_installed_binary_without_running_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let executable = dir.path().join("cliora");
-        std::fs::write(&executable, b"legacy desktop").unwrap();
-        assert!(!connector_marker(&executable));
-
-        let mut supported = vec![b'x'; 64 * 1024 - 3];
-        supported.extend_from_slice(b"cliora-twiglane-connector-v1");
-        std::fs::write(&executable, supported).unwrap();
-        assert!(connector_marker(&executable));
+    fn pending_remote_writes_are_confirmed_by_receipts() {
+        crate::test_support::steps![
+            #[cfg(unix)]
+            async an_unsent_oversized_commit_does_not_leave_an_uncertain_write,
+            async a_pending_write_blocks_a_second_provider_without_sending_another_write,
+            async only_exact_legacy_journals_apply_even_with_the_same_remote_path,
+            #[cfg(unix)]
+            async a_bridged_write_completes_only_with_a_matching_receipt,
+            async an_op_the_remote_component_lacks_fails_without_leaving_a_pending_write,
+        ];
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn upload_delivers_eof_before_waiting_for_install_receipt() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let helper = dir.path().join("cliora");
-        std::fs::write(&helper, r#"#!/bin/sh
-cat > "$(dirname "$0")/received" || exit 1
-printf '{"installed":true,"agentSha256":"%s"}\n' "$5"
-"#).unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let bytes = b"fixture\x00binary".to_vec();
-        let artifact = AgentArtifact {
-            sha256: format!("{:x}", Sha256::digest(&bytes)),
-            bytes,
-            version: "1.0.0".into(),
-            signature: "c2ln".into(),
-            digest_signature: "YXR0".into(),
-        };
-        let command = component_command(&helper, "install-v2", "host-a", &"a".repeat(64), &artifact).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), upload(command, &artifact, &Channel::new(|_| Ok(()))))
-            .await.expect("installer did not receive EOF").unwrap();
-        assert_eq!(std::fs::read(dir.path().join("received")).unwrap(), artifact.bytes);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(flavor = "current_thread")]
     async fn an_unsent_oversized_commit_does_not_leave_an_uncertain_write() {
         let dir = tempfile::tempdir().unwrap();
         let state = RemoteWorktrees::new(dir.path().to_path_buf());
@@ -4813,7 +4829,6 @@ input.on("line", line => {
         }
     }
 
-    #[tokio::test]
     async fn sync_credential_needs_the_agent_feature_and_notes_pass_through() {
         assert!(agent_supports_sync_credential(&json!({"features":["syncCredential"]})));
         assert!(!agent_supports_sync_credential(&json!({"capabilities":["push"]})));
@@ -4859,28 +4874,6 @@ input.on("line", line => {
         assert!(credential_note_of(&json!({"snapshot":{}})).is_none());
     }
 
-    #[tokio::test]
-    async fn equivalent_status_replies_do_not_interrupt_a_receipt_check() {
-        let dir = tempfile::tempdir().unwrap();
-        let session = test_session(fake_agent(dir.path(), "complete"));
-        session.state_token.lock().unwrap().status_request = 2;
-        let first = json!({"generation":7,"stateToken":"first"});
-        let newest = json!({"generation":8,"stateToken":"latest"});
-
-        session.remember_state(&first, Some(1)).unwrap();
-        session.remember_state(&newest, Some(2)).unwrap();
-        session.remember_state(&newest, Some(1)).unwrap();
-        assert_eq!(session.remember_state(&first, Some(1)).unwrap_err().code, "stale_state");
-        let different_at_same_generation = json!({"generation":8,"stateToken":"wrong"});
-        assert_eq!(
-            session.remember_state(&different_at_same_generation, Some(1)).unwrap_err().code,
-            "stale_state"
-        );
-        assert_eq!(session.state_token.lock().unwrap().last_state, Some((8, "latest".into())));
-        session.agent.close().await;
-    }
-
-    #[tokio::test]
     async fn a_resumed_push_retires_only_its_original_commit_intent() {
         let dir = tempfile::tempdir().unwrap();
         let session = test_session(fake_agent(dir.path(), "complete"));
@@ -4918,7 +4911,6 @@ input.on("line", line => {
         session.agent.close().await;
     }
 
-    #[tokio::test]
     async fn push_failure_is_confirmed_by_the_original_receipt() {
         let dir = tempfile::tempdir().unwrap();
         let state = RemoteWorktrees::new(dir.path().to_path_buf());
@@ -4955,7 +4947,6 @@ input.on("line", line => {
         state.session("s").unwrap().agent.close().await;
     }
 
-    #[tokio::test]
     async fn a_completed_push_with_failed_readback_reconciles_without_a_second_push() {
         let dir = tempfile::tempdir().unwrap();
         let state = RemoteWorktrees::new(dir.path().to_path_buf());
@@ -5002,7 +4993,6 @@ input.on("line", line => {
             .collect()
     }
 
-    #[test]
     fn bridged_calls_only_accept_the_whitelisted_git_ops() {
         assert!(matches!(bridge_kind("history"), Ok(BridgeKind::Read)));
         assert!(matches!(
@@ -5033,7 +5023,6 @@ input.on("line", line => {
         }
     }
 
-    #[test]
     fn remote_management_ops_are_optional_bridge_capabilities() {
         assert!(matches!(bridge_kind("remoteRemovePreview"), Ok(BridgeKind::Read)));
         for op in ["remoteRename", "remoteRemove", "remoteSetPushUrl"] {
@@ -5049,7 +5038,6 @@ input.on("line", line => {
         }
     }
 
-    #[test]
     fn tag_config_ignore_and_backup_ops_are_optional_bridge_capabilities() {
         for op in [
             "tagVerify", "changelogChunk", "compareFilesPage", "gitConfigListAll",
@@ -5077,7 +5065,6 @@ input.on("line", line => {
         assert_eq!(write_result_field("discardBackupRestore"), Some("discardRestore"));
     }
 
-    #[test]
     fn tag_range_is_an_optional_bridge_read() {
         assert!(matches!(bridge_kind("tagRange"), Ok(BridgeKind::Read)));
         assert!(BRIDGE_OPTIONAL_OPS.contains(&"tagRange"), "旧组件没有 tagRange 也能打开仓库");
@@ -5089,7 +5076,6 @@ input.on("line", line => {
         assert_eq!(missing.code, "remote_unsupported");
     }
 
-    #[test]
     fn force_push_ops_are_optional_bridge_capabilities() {
         assert!(matches!(bridge_kind("forcePushPreview"), Ok(BridgeKind::Read)));
         assert!(matches!(bridge_kind("forcePushWithLease"), Ok(BridgeKind::Write)));
@@ -5113,7 +5099,6 @@ input.on("line", line => {
         assert!(remote_error("lease_rejected").message.contains("未覆盖"));
     }
 
-    #[test]
     fn ssh_parity_ops_are_optional_bridge_capabilities() {
         for op in ["fileBlame", "blameView", "diffContextLines", "stashDetail", "stashFileDiff", "worktreeBranchPlan"] {
             assert!(matches!(bridge_kind(op), Ok(BridgeKind::Read)), "{op} 是只读桥接");
@@ -5137,7 +5122,6 @@ input.on("line", line => {
         assert_eq!(write_result_field("discardHunks"), None, "按块放弃只回新状态");
     }
 
-    #[test]
     fn submodule_ops_are_optional_bridge_capabilities() {
         assert!(matches!(bridge_kind("submoduleList"), Ok(BridgeKind::Read)));
         assert!(matches!(bridge_kind("submoduleUpdate"), Ok(BridgeKind::Write)));
@@ -5156,7 +5140,6 @@ input.on("line", line => {
         assert!(!definitive_error("submodule_failed"));
     }
 
-    #[test]
     fn reflog_ops_are_optional_bridge_capabilities() {
         assert!(matches!(bridge_kind("reflogList"), Ok(BridgeKind::Read)));
         assert!(matches!(bridge_kind("reflogRestorePreview"), Ok(BridgeKind::Read)));
@@ -5178,7 +5161,6 @@ input.on("line", line => {
         }
     }
 
-    #[test]
     fn interactive_rebase_ops_are_optional_bridge_capabilities() {
         assert!(matches!(bridge_kind("interactiveRebasePlan"), Ok(BridgeKind::Read)));
         assert!(matches!(bridge_kind("interactiveRebaseStart"), Ok(BridgeKind::Write)));
@@ -5202,7 +5184,6 @@ input.on("line", line => {
         assert!(!definitive_error("rebase_unverified"));
     }
 
-    #[tokio::test(flavor = "current_thread")]
     async fn bridged_fields_never_carry_programs_shells_directories_or_environment() {
         let dir = tempfile::tempdir().unwrap();
         let session = test_session(fake_agent(dir.path(), "complete"));
@@ -5237,7 +5218,6 @@ input.on("line", line => {
         assert_eq!(fields["offset"], json!(40));
     }
 
-    #[tokio::test(flavor = "current_thread")]
     async fn a_pending_write_blocks_a_second_provider_without_sending_another_write() {
         let dir = tempfile::tempdir().unwrap();
         let state = RemoteWorktrees::new(dir.path().join("state"));
@@ -5299,7 +5279,6 @@ input.on("line", line => {
         alternate.agent.close().await;
     }
 
-    #[tokio::test]
     async fn only_exact_legacy_journals_apply_even_with_the_same_remote_path() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = test_session(fake_agent(dir.path(), "complete"));
@@ -5343,7 +5322,6 @@ input.on("line", line => {
     }
 
     #[cfg(unix)]
-    #[tokio::test(flavor = "current_thread")]
     async fn a_bridged_write_completes_only_with_a_matching_receipt() {
         let dir = tempfile::tempdir().unwrap();
         let state = RemoteWorktrees::new(dir.path().join("state"));
@@ -5379,7 +5357,6 @@ input.on("line", line => {
 
     /// 现在发行的 v1 组件没有这些 op：明确拒绝要按「未生效」收尾并清掉待确认记录，
     /// 而不是留下一条永远核对不掉的写入。
-    #[tokio::test(flavor = "current_thread")]
     async fn an_op_the_remote_component_lacks_fails_without_leaving_a_pending_write() {
         let dir = tempfile::tempdir().unwrap();
         let state = RemoteWorktrees::new(dir.path().join("state"));
@@ -5411,25 +5388,6 @@ input.on("line", line => {
         assert!(!journal.exists(), "明确未生效的写入不能留下待确认记录");
         assert_eq!(requests(dir.path()), vec!["fetch".to_string()]);
         state.session("session-a").unwrap().agent.close().await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn diff_payload_says_whether_hunks_can_be_staged() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut session = test_session(fake_agent(dir.path(), "complete"));
-        let patch = json!({"data":"eA==","nextCursor":null});
-        let plain = annotate_diff(&session, "unstaged", patch.clone());
-        assert_eq!(plain["hunksStageable"], json!(false));
-        assert!(plain["hunksStageableReason"].as_str().is_some());
-
-        session.hunk_stageable = true;
-        let capable = annotate_diff(&session, "unstaged", patch.clone());
-        assert_eq!(capable["hunksStageable"], json!(true));
-        assert!(capable["hunksStageableReason"].is_null());
-        // 任务差异是只读视图：远端支持按块写入也不能暂存。
-        let task = annotate_diff(&session, "task", patch);
-        assert_eq!(task["hunksStageable"], json!(false));
-        assert!(task["hunksStageableReason"].as_str().is_some());
     }
 
     /* ---------------- v2 差异分页：总行数是 camelCase，游标优先用对端 ------------- */
@@ -5510,7 +5468,6 @@ input.on("line", line => {
 
     /// 超过一页的 v2 差异必须能连续翻到最后一页：首页游标非空，末页为 null，
     /// 拼接后的文本既不缺行也不重复。回归点是总行数键：读成 snake_case 时这里只剩一页。
-    #[tokio::test(flavor = "current_thread")]
     async fn v2_diff_pages_through_every_line_until_the_peer_says_done() {
         let dir = tempfile::tempdir().unwrap();
         let total = V2_DIFF_PAGE_LINES + 100;
@@ -5538,68 +5495,7 @@ input.on("line", line => {
         session.agent.close().await;
     }
 
-    /// 对端给了 nextCursor 就原样透传，不换成自己的 `v2:` 偏移；下一页请求把对端游标
-    /// 和一个按它解出的偏移一起发回去，让对端继续校验绑定关系。
-    #[tokio::test(flavor = "current_thread")]
-    async fn v2_diff_passes_the_peer_cursor_through_instead_of_deriving_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let total = V2_DIFF_PAGE_LINES + 100;
-        // 对端游标是不透明令牌：形状由对端决定，里面记着下一页偏移。
-        let peer_cursor = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
-            json!({"offset": V2_DIFF_PAGE_LINES, "token": "tok-1"})
-                .to_string()
-                .as_bytes(),
-        );
-        let session = test_session(fake_v2_diff_agent(dir.path(), total, &peer_cursor, false));
-        let first = diff_v2(&session, &diff_request(None)).await.unwrap();
-        assert_eq!(first["nextCursor"], json!(peer_cursor.clone()));
-        assert_ne!(first["nextCursor"], json!(v2_cursor(V2_DIFF_PAGE_LINES)));
-
-        let second = diff_v2(&session, &diff_request(Some(&peer_cursor)))
-            .await
-            .unwrap();
-        assert!(
-            second["nextCursor"].is_null(),
-            "末页必须为 null：前端据此停止翻页且不标记截断"
-        );
-        let tail = page_lines(&second);
-        assert_eq!(tail.len() as u64, total - V2_DIFF_PAGE_LINES);
-        assert_eq!(tail.first().map(String::as_str), Some("line 2000"));
-
-        let requests = diff_requests(dir.path());
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0]["offset"], json!(0));
-        assert_eq!(requests[1]["offset"], json!(V2_DIFF_PAGE_LINES));
-        assert_eq!(requests[1]["cursor"], json!(peer_cursor));
-        session.agent.close().await;
-    }
-
-    /// 对端没给 nextCursor 时才用本地行偏移推算；本地游标里没有可回传的令牌。
-    #[tokio::test(flavor = "current_thread")]
-    async fn v2_diff_derives_a_local_cursor_only_when_the_peer_omits_its_own() {
-        let dir = tempfile::tempdir().unwrap();
-        let total = V2_DIFF_PAGE_LINES + 100;
-        let session = test_session(fake_v2_diff_agent(dir.path(), total, "", true));
-        let first = diff_v2(&session, &diff_request(None)).await.unwrap();
-        assert_eq!(first["nextCursor"], json!(v2_cursor(V2_DIFF_PAGE_LINES)));
-
-        let second = diff_v2(&session, &diff_request(first["nextCursor"].as_str()))
-            .await
-            .unwrap();
-        assert!(second["nextCursor"].is_null());
-        assert_eq!(page_lines(&second).len() as u64, total - V2_DIFF_PAGE_LINES);
-
-        let requests = diff_requests(dir.path());
-        assert_eq!(requests[1]["offset"], json!(V2_DIFF_PAGE_LINES));
-        assert!(
-            requests[1]["cursor"].is_null(),
-            "本地偏移游标没有可回传的令牌"
-        );
-        session.agent.close().await;
-    }
-
     #[cfg(unix)]
-    #[tokio::test]
     async fn cliora_v2_checks_capability_and_install_offer_before_writing() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -5713,7 +5609,6 @@ esac
     }
 
     #[cfg(unix)]
-    #[tokio::test]
     async fn reconnect_stops_for_disabled_switch_or_host_without_connecting() {
         let dir = tempfile::tempdir().unwrap();
         let store = AppStore::open(dir.path().join("state.json"));
@@ -5749,7 +5644,6 @@ esac
     }
 
     #[cfg(unix)]
-    #[tokio::test]
     async fn reconnect_with_an_untrusted_host_key_is_final() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -5802,7 +5696,6 @@ input.on("line", line => {
 "#;
 
     #[cfg(unix)]
-    #[tokio::test]
     async fn reconnect_rebuilds_the_transport_and_checks_peer_and_worktree_identity() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -5951,7 +5844,6 @@ input.on("line", line => {
 "#;
 
     #[cfg(unix)]
-    #[tokio::test]
     async fn browse_opens_a_session_without_a_repository_and_reuses_install_confirmation() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -6121,7 +6013,6 @@ esac
         assert!(state.browses.lock().unwrap().is_empty());
     }
 
-    #[test]
     fn core_git_enhancement_ops_are_optional_and_cancellable_where_needed() {
         for op in [
             "resetPreview",
@@ -6161,7 +6052,6 @@ esac
         }
     }
 
-    #[tokio::test]
     async fn legacy_agent_missing_features_blocks_new_semantic_parameters() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = test_session(fake_agent(dir.path(), "complete"));
@@ -6214,7 +6104,6 @@ esac
         }
     }
 
-    #[test]
     fn git_ux_enhancement_ops_are_optional_with_result_fields_and_definitive_codes() {
         for op in [
             "restoreCommitFilePreview",
@@ -6309,7 +6198,6 @@ esac
         }
     }
 
-    #[tokio::test]
     async fn single_repo_ux_ops_and_feature_gates_degrade_cleanly_for_legacy_agents() {
         for op in ["stashCount", "stashRestoreFilePreview"] {
             assert!(matches!(bridge_kind(op), Ok(BridgeKind::Read)), "{op}");

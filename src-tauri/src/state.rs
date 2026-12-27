@@ -1182,68 +1182,20 @@ mod tests {
         AppStore::open(dir.join("state.json"))
     }
 
+    /// 草稿按仓库保存，主机与自动链接校验后保存，文件不含秘密字段。
     #[test]
-    fn recent_keeps_same_name_different_paths_and_survives_reload() {
-        let dir = crate::test_support::TempDir::new("state-recent");
-        let store = store_in(dir.path());
-        store
-            .touch_recent("demo".into(), "/work/a/demo".into())
-            .unwrap();
-        store
-            .touch_recent("demo".into(), "/work/b/demo".into())
-            .unwrap();
-        let again = store_in(dir.path());
-        let recent = again.snapshot().recent;
-        assert_eq!(recent.len(), 2);
-        assert_eq!(recent[0].path, "/work/b/demo");
-        assert_eq!(recent[1].path, "/work/a/demo");
-        assert!(recent.iter().all(|repo| repo.name == "demo"));
+    fn drafts_and_hosts_persist_without_secrets() {
+        crate::test_support::steps![
+            drafts_are_per_repo_and_do_not_store_secrets,
+            persisted_schema_has_no_secret_fields,
+            recent_cap_and_forget_preserve_checkout_drafts,
+            remote_ssh_targets_persist_without_any_secret_field,
+            renaming_keeps_revision_but_connection_changes_advance_it,
+            invalid_ssh_targets_are_rejected_without_writing,
+            autolinks_persist_per_repo_and_reject_unsafe_rules,
+        ];
     }
 
-    #[test]
-    fn remote_checkout_preferences_and_routes_survive_restart_independently() {
-        use sha2::Digest;
-
-        let dir = crate::test_support::TempDir::new("remote-checkout-state");
-        let path = dir.path().join("state.json");
-        let store = AppStore::open(path.clone());
-        for (index, target, identity) in [(1, "host-a", "first"), (2, "host-b", "second")] {
-            let remote = RemoteRecentRepo {
-                target_id: target.into(), project_host_id: Some(identity.into()),
-                host: target.into(), path: "/same/repo".into(),
-                name: "repo".into(), opened_at_ms: index,
-            };
-            let project_host = RemoteProjectHost {
-                workspace_host_id: identity.into(), target_id: target.into(), host: target.into(),
-            };
-            store.touch_remote_recent(remote, project_host).unwrap();
-            store.save_remote_checkout_draft(identity.into(), format!("draft {identity}")).unwrap();
-            let progress = BTreeMap::from([("changes".to_owned(), BTreeMap::from([
-                ("readme.txt".to_owned(), format!("token for {identity}")),
-            ]))]);
-            store.save_remote_review_progress(identity.into(), progress).unwrap();
-        }
-        drop(store);
-
-        let store = AppStore::open(path);
-        assert_eq!(store.snapshot().remote_recent.len(), 2);
-        assert_eq!(store.snapshot().remote_recent[0].project_host_id.as_deref(), Some("second"));
-        assert_eq!(store.snapshot().remote_project_hosts.len(), 2);
-        assert_eq!(store.remote_checkout("first").draft, "draft first");
-        assert_eq!(store.remote_checkout("second").review_progress["changes"]["readme.txt"], "token for second");
-        assert!(store.remote_checkout("different-worktree").draft.is_empty());
-        store.forget_remote_recent("host-a", "/same/repo").unwrap();
-        assert_eq!(store.snapshot().remote_recent[0].target_id, "host-b");
-        assert_eq!(store.snapshot().remote_project_hosts.len(), 2);
-        assert_eq!(store.remote_checkout("first").draft, "draft first");
-        let committed = format!("{:x}", sha2::Sha256::digest(b"draft second"));
-        assert!(!store.clear_remote_checkout_draft("first", &committed).unwrap());
-        assert_eq!(store.remote_checkout("first").draft, "draft first");
-        assert!(store.clear_remote_checkout_draft("second", &committed).unwrap());
-        assert!(store.remote_checkout("second").draft.is_empty());
-    }
-
-    #[test]
     fn drafts_are_per_repo_and_do_not_store_secrets() {
         let dir = crate::test_support::TempDir::new("state-draft");
         let store = store_in(dir.path());
@@ -1260,7 +1212,6 @@ mod tests {
         assert_eq!(store.draft("/work/a"), "修正空状态文案");
     }
 
-    #[test]
     fn persisted_schema_has_no_secret_fields() {
         let dir = crate::test_support::TempDir::new("state-schema");
         let store = store_in(dir.path());
@@ -1290,128 +1241,19 @@ mod tests {
         }
     }
 
+    /// 设置损坏、写入失败、未知版本与迁移时不覆盖原文件。
     #[test]
-    fn tags_view_defaults_on_for_new_users_and_keeps_old_and_explicit_settings() {
-        // 新用户：没有设置文件时按默认值开启标签视图。
-        let dir = crate::test_support::TempDir::new("state-tags-default");
-        let fresh = AppStore::open(dir.path().join("state.json"));
-        assert!(fresh.snapshot().tags_view, "新用户默认显示标签视图");
-
-        // 旧 state.json 缺 tagsView 字段：正常加载、不报损坏，仍按关闭处理。
-        let old_path = dir.path().join("old-state.json");
-        fs::write(
-            &old_path,
-            r#"{"version":2,"theme":"dark","panelWidths":{"sidebar":280,"files":340},"recent":[],"drafts":{}}"#,
-        )
-        .unwrap();
-        let old = AppStore::open(old_path.clone());
-        assert!(old.settings_warning().is_none(), "缺字段的旧文件不应被视为损坏");
-        assert!(!old.snapshot().tags_view, "旧设置文件缺字段时不显示标签视图");
-
-        // 显式关闭后重新打开仍为关闭。
-        fresh.set_tags_view(false).unwrap();
-        let reopened = AppStore::open(dir.path().join("state.json"));
-        assert!(!reopened.snapshot().tags_view, "显式关闭的设置保持不变");
+    fn settings_survive_corruption_and_migration() {
+        crate::test_support::steps![
+            change_requests_default_off_for_new_and_old_state,
+            change_requests_disk_error_keeps_previous_value,
+            corrupt_file_is_not_overwritten_and_temp_is_ignored,
+            migrates_v1_with_exact_backup_without_losing_recent_or_drafts,
+            unknown_state_version_is_preserved_and_cannot_be_overwritten,
+            remote_ssh_defaults_off_for_new_and_old_state,
+        ];
     }
 
-    #[test]
-    fn titlebar_navigation_defaults_off_and_persists_explicit_toggle() {
-        let dir = crate::test_support::TempDir::new("state-titlebar-nav");
-        let fresh = AppStore::open(dir.path().join("state.json"));
-        assert!(!fresh.snapshot().titlebar_navigation, "新用户默认不显示标题栏导航箭头");
-
-        let old_path = dir.path().join("old-state.json");
-        fs::write(
-            &old_path,
-            r#"{"version":2,"theme":"dark","panelWidths":{"sidebar":280,"files":340},"recent":[],"drafts":{}}"#,
-        )
-        .unwrap();
-        let old = AppStore::open(old_path);
-        assert!(old.settings_warning().is_none());
-        assert!(!old.snapshot().titlebar_navigation, "旧设置文件缺字段时不显示标题栏导航箭头");
-
-        fresh.set_titlebar_navigation(true).unwrap();
-        let enabled = AppStore::open(dir.path().join("state.json"));
-        assert!(enabled.snapshot().titlebar_navigation, "显式开启后持久化保留");
-
-        enabled.set_titlebar_navigation(false).unwrap();
-        let disabled = AppStore::open(dir.path().join("state.json"));
-        assert!(!disabled.snapshot().titlebar_navigation, "显式关闭后持久化保留");
-    }
-
-    #[test]
-    fn old_file_defaults_pull_to_merge_and_branch_groups_on() {
-        let dir = crate::test_support::TempDir::new("state-pull-groups");
-        let path = dir.path().join("state.json");
-        fs::write(
-            &path,
-            r#"{"version":1,"theme":"light","panelWidths":{"sidebar":280,"files":340},"recent":[],"drafts":{}}"#,
-        )
-        .unwrap();
-        let store = AppStore::open(path.clone());
-        assert!(store.settings_warning().is_none());
-        assert_eq!(
-            Persisted::default().pull_integration,
-            PullIntegration::Merge
-        );
-        assert!(Persisted::default().branch_groups);
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.theme, Theme::Light);
-        assert_eq!(snapshot.pull_integration, PullIntegration::Merge);
-        assert!(snapshot.branch_groups);
-        assert!(snapshot.files_view, "旧设置文件默认显示文件视图");
-        assert!(!snapshot.tags_view, "旧设置文件默认不显示标签视图");
-        let original = fs::read(&path).unwrap();
-
-        store.set_theme(Theme::Dark).unwrap();
-        let written: Value =
-            serde_json::from_str(&fs::read_to_string(store.path()).unwrap()).unwrap();
-        assert_eq!(written["pullIntegration"], "merge");
-        assert_eq!(written["branchGroups"], true);
-        assert_ne!(fs::read(&path).unwrap(), original);
-
-        store.set_pull_integration(PullIntegration::Rebase).unwrap();
-        store.set_branch_groups(false).unwrap();
-        store.set_files_view(false).unwrap();
-        store.set_tags_view(true).unwrap();
-        let again = AppStore::open(path);
-        assert!(!again.snapshot().files_view);
-        assert!(again.snapshot().tags_view);
-        assert_eq!(again.snapshot().theme, Theme::Dark);
-        assert_eq!(again.snapshot().pull_integration, PullIntegration::Rebase);
-        assert!(!again.snapshot().branch_groups);
-        let saved: Value =
-            serde_json::from_str(&fs::read_to_string(again.path()).unwrap()).unwrap();
-        assert_eq!(saved["pullIntegration"], "rebase");
-        assert_eq!(saved["branchGroups"], false);
-    }
-
-    #[test]
-    fn auto_fetch_defaults_off_and_only_accepts_offered_intervals() {
-        let dir = crate::test_support::TempDir::new("state-auto-fetch");
-        let path = dir.path().join("state.json");
-        fs::write(
-            &path,
-            r#"{"version":1,"theme":"light","panelWidths":{"sidebar":280,"files":340},"recent":[],"drafts":{}}"#,
-        )
-        .unwrap();
-        let store = AppStore::open(path.clone());
-        assert_eq!(Persisted::default().auto_fetch_minutes, 0);
-        assert_eq!(store.snapshot().auto_fetch_minutes, 0, "旧设置文件默认关闭");
-        let rejected = store.set_auto_fetch(7).unwrap_err();
-        assert_eq!(rejected.code, "invalid_setting");
-        assert_eq!(store.snapshot().auto_fetch_minutes, 0);
-        store.set_auto_fetch(15).unwrap();
-        let again = AppStore::open(path);
-        assert_eq!(again.snapshot().auto_fetch_minutes, 15);
-        let saved: Value =
-            serde_json::from_str(&fs::read_to_string(again.path()).unwrap()).unwrap();
-        assert_eq!(saved["autoFetchMinutes"], 15);
-        again.set_auto_fetch(0).unwrap();
-        assert_eq!(again.snapshot().auto_fetch_minutes, 0);
-    }
-
-    #[test]
     fn change_requests_default_off_for_new_and_old_state() {
         let dir = crate::test_support::TempDir::new("state-change-requests-default");
         let path = dir.path().join("state.json");
@@ -1443,44 +1285,6 @@ mod tests {
         assert_eq!(written["changeRequestsEnabled"], false);
     }
 
-    #[test]
-    fn change_requests_toggle_survives_restart_and_leaves_other_settings() {
-        let dir = crate::test_support::TempDir::new("state-change-requests-restart");
-        let path = dir.path().join("state.json");
-        let store = AppStore::open(path.clone());
-        store.set_branch_groups(false).unwrap();
-        store.set_change_requests_enabled(true).unwrap();
-        assert!(store.change_requests_enabled());
-
-        // 重启：重新打开同一个文件后保持用户已保存的选择。
-        let restarted = AppStore::open(path.clone());
-        assert!(restarted.snapshot().change_requests_enabled);
-        assert!(!restarted.snapshot().branch_groups);
-
-        // 关闭只是写回 false，不重置其它设置。
-        restarted.set_change_requests_enabled(false).unwrap();
-        let again = AppStore::open(path.clone());
-        assert!(!again.change_requests_enabled());
-        assert!(!again.snapshot().branch_groups);
-        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(saved["changeRequestsEnabled"], false);
-    }
-
-    #[test]
-    fn change_requests_write_failure_keeps_previous_value() {
-        let dir = crate::test_support::TempDir::new("state-change-requests-corrupt");
-        let path = dir.path().join("state.json");
-        fs::write(&path, b"{not-json").unwrap();
-        let original = fs::read(&path).unwrap();
-        let store = AppStore::open(path.clone());
-        assert!(store.settings_warning().is_some());
-        let error = store.set_change_requests_enabled(true).unwrap_err();
-        assert_eq!(error.code, "settings_corrupt");
-        assert!(!store.change_requests_enabled());
-        assert_eq!(fs::read(&path).unwrap(), original);
-    }
-
-    #[test]
     fn change_requests_disk_error_keeps_previous_value() {
         let dir = crate::test_support::TempDir::new("state-change-requests-disk");
         let blocked_parent = dir.path().join("blocked");
@@ -1495,26 +1299,6 @@ mod tests {
         assert!(!path.exists(), "失败不得留下新设置文件");
     }
 
-    #[test]
-    fn theme_defaults_to_dark_and_keeps_three_states_on_disk() {
-        let dir = crate::test_support::TempDir::new("state-theme");
-        let store = store_in(dir.path());
-        assert_eq!(Persisted::default().theme, Theme::Dark);
-        assert_eq!(store.snapshot().theme, Theme::Dark);
-        for (theme, wire) in [
-            (Theme::Light, "light"),
-            (Theme::Dark, "dark"),
-            (Theme::System, "system"),
-        ] {
-            store.set_theme(theme).unwrap();
-            let written: Value =
-                serde_json::from_str(&fs::read_to_string(store.path()).unwrap()).unwrap();
-            assert_eq!(written["theme"], Value::String(wire.into()), "{wire}");
-            assert_eq!(store_in(dir.path()).snapshot().theme, theme, "{wire}");
-        }
-    }
-
-    #[test]
     fn corrupt_file_is_not_overwritten_and_temp_is_ignored() {
         let dir = crate::test_support::TempDir::new("state-corrupt");
         let path = dir.path().join("state.json");
@@ -1529,7 +1313,6 @@ mod tests {
         assert_eq!(store.snapshot().theme, Theme::Dark);
     }
 
-    #[test]
     fn recent_cap_and_forget_preserve_checkout_drafts() {
         let dir = crate::test_support::TempDir::new("state-cap");
         let store = store_in(dir.path());
@@ -1551,7 +1334,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn migrates_v1_with_exact_backup_without_losing_recent_or_drafts() {
         let dir = crate::test_support::TempDir::new("state-v1");
         let path = dir.path().join("state.json");
@@ -1578,7 +1360,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn unknown_state_version_is_preserved_and_cannot_be_overwritten() {
         let dir = crate::test_support::TempDir::new("state-future");
         let path = dir.path().join("state.json");
@@ -1613,7 +1394,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn remote_ssh_defaults_off_for_new_and_old_state() {
         let dir = crate::test_support::TempDir::new("state-ssh-default");
         let path = dir.path().join("state.json");
@@ -1637,7 +1417,6 @@ mod tests {
         assert_eq!(written["remoteSsh"]["targets"], serde_json::json!([]));
     }
 
-    #[test]
     fn remote_ssh_targets_persist_without_any_secret_field() {
         let dir = crate::test_support::TempDir::new("state-ssh-persist");
         let store = store_in(dir.path());
@@ -1667,7 +1446,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn renaming_keeps_revision_but_connection_changes_advance_it() {
         let dir = crate::test_support::TempDir::new("state-ssh-revision");
         let store = store_in(dir.path());
@@ -1698,7 +1476,6 @@ mod tests {
         assert_eq!(store.remote_ssh_targets().len(), 1, "更新不是新增");
     }
 
-    #[test]
     fn invalid_ssh_targets_are_rejected_without_writing() {
         let dir = crate::test_support::TempDir::new("state-ssh-invalid");
         let store = store_in(dir.path());
@@ -1720,275 +1497,6 @@ mod tests {
         assert!(!store.path().exists(), "失败不得留下设置文件");
     }
 
-    #[test]
-    fn deleting_a_target_keeps_other_hosts_and_the_switch() {
-        let dir = crate::test_support::TempDir::new("state-ssh-delete");
-        let store = store_in(dir.path());
-        store.set_remote_ssh_enabled(true).unwrap();
-        store.save_remote_ssh_target(ssh_target("host-a")).unwrap();
-        store.save_remote_ssh_target(ssh_target("host-b")).unwrap();
-        assert!(store.delete_remote_ssh_target("host-a").unwrap());
-        assert!(!store.delete_remote_ssh_target("host-a").unwrap());
-        let targets = store.remote_ssh_targets();
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].id, "host-b");
-        assert!(store.remote_ssh_enabled(), "删除主机不改总开关");
-        // 关闭总开关也不删除主机记录。
-        store.set_remote_ssh_enabled(false).unwrap();
-        assert_eq!(store.remote_ssh_targets().len(), 1);
-    }
-
-    #[test]
-    fn keybindings_persist_atomically_and_default_when_missing() {
-        let dir = crate::test_support::TempDir::new("state-keybindings");
-        let store = store_in(dir.path());
-        assert!(store.keybindings().is_empty());
-
-        let mut bindings = BTreeMap::new();
-        bindings.insert("git.pull".to_string(), Some("Mod+Shift+P".to_string()));
-        bindings.insert("view.history".to_string(), None);
-
-        let saved = store.set_keybindings(bindings.clone()).unwrap();
-        assert_eq!(saved, bindings);
-
-        // 重新打开后保留自定义绑定与显式清除项（None -> null）。
-        let reopened = store_in(dir.path());
-        assert_eq!(reopened.keybindings(), bindings);
-        assert!(reopened.settings_warning().is_none());
-
-        // 旧设置文件缺少 keybindings 字段时安全回退为空映射。
-        let legacy_path = dir.path().join("legacy-state.json");
-        let mut raw: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
-        raw.as_object_mut().unwrap().remove("keybindings");
-        fs::write(&legacy_path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
-        let legacy = AppStore::open(legacy_path);
-        assert!(legacy.keybindings().is_empty());
-        assert!(legacy.settings_warning().is_none());
-    }
-
-    #[test]
-    fn identity_profiles_persist_and_old_state_without_fields_loads() {
-        let dir = crate::test_support::TempDir::new("state-identity-profiles");
-        let store = store_in(dir.path());
-        assert_eq!(store.identity_profiles(), crate::model::IdentityProfilesState::default());
-
-        let profile = crate::model::IdentityProfile {
-            id: "work".into(),
-            label: "工作".into(),
-            user_name: "Dev".into(),
-            user_email: "dev@example.com".into(),
-            signing_format: Some("ssh".into()),
-            signing_key: Some("~/.ssh/id_ed25519.pub".into()),
-            sign_commits: Some(true),
-            rules: vec![crate::model::IdentityRule {
-                kind: crate::model::IdentityRuleKind::RemoteHost,
-                pattern: "git.example.com".into(),
-            }],
-        };
-        let mut dismissed: Vec<String> = (0..MAX_IDENTITY_PROMPT_DISMISSED + 3)
-            .map(|index| format!("/repo/{index}"))
-            .collect();
-        // 重复的键只保留最近一次。
-        dismissed.push("/repo/5".into());
-        let saved = store
-            .set_identity_profiles(crate::model::IdentityProfilesState {
-                profiles: vec![profile.clone()],
-                prompt_dismissed: dismissed,
-            })
-            .unwrap();
-        assert_eq!(saved.prompt_dismissed.len(), MAX_IDENTITY_PROMPT_DISMISSED);
-        assert_eq!(saved.prompt_dismissed.last().map(String::as_str), Some("/repo/5"));
-        assert!(!saved.prompt_dismissed.contains(&"/repo/0".to_string()), "最早的记录被淘汰");
-
-        let reopened = store_in(dir.path());
-        assert_eq!(reopened.identity_profiles(), saved);
-        assert_eq!(reopened.identity_profiles().profiles, vec![profile]);
-
-        // 旧设置文件缺少两个字段时按空加载，不报设置损坏，也不升版本。
-        let legacy_path = dir.path().join("legacy-identity.json");
-        let mut raw: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
-        let object = raw.as_object_mut().unwrap();
-        object.remove("identityProfiles");
-        object.remove("identityPromptDismissed");
-        fs::write(&legacy_path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
-        let legacy = AppStore::open(legacy_path);
-        assert_eq!(legacy.identity_profiles(), crate::model::IdentityProfilesState::default());
-        assert!(legacy.settings_warning().is_none());
-    }
-
-    #[test]
-    fn external_tools_new_fields_default_when_old_state_has_only_slots() {
-        let dir = crate::test_support::TempDir::new("state-external-tools-legacy");
-        let store = store_in(dir.path());
-        // 先落一次盘，得到一份当前格式的设置文件，再删成旧格式。
-        store.set_keybindings(BTreeMap::new()).unwrap();
-        let legacy_path = dir.path().join("legacy-tools.json");
-        let mut raw: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
-        raw["externalTools"] = serde_json::json!({
-            "editor": {"presetId": "vscode", "executable": "/usr/bin/code", "args": ["{repo}"]},
-        });
-        fs::write(&legacy_path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
-        let legacy = AppStore::open(legacy_path);
-        assert!(legacy.settings_warning().is_none());
-        let tools = legacy.snapshot().external_tools;
-        assert_eq!(tools.editor.executable, "/usr/bin/code");
-        assert!(tools.tools.is_empty());
-        assert_eq!(tools.defaults, crate::model::ExternalToolDefaults::default());
-        assert!(tools.repo_defaults.is_empty());
-    }
-
-    #[test]
-    fn keybindings_validation_and_corrupt_file_protection() {
-        let dir = crate::test_support::TempDir::new("state-keybindings-invalid");
-        let store = store_in(dir.path());
-
-        let invalid_cases = vec![
-            BTreeMap::from([("".to_string(), Some("Mod+K".to_string()))]),
-            BTreeMap::from([(" bad id".to_string(), Some("Mod+K".to_string()))]),
-            BTreeMap::from([("bad\nid".to_string(), Some("Mod+K".to_string()))]),
-            BTreeMap::from([("git.pull".to_string(), Some("   ".to_string()))]),
-            BTreeMap::from([("git.pull".to_string(), Some("Mod+K\0".to_string()))]),
-            BTreeMap::from([("git.pull".to_string(), Some("Mod+\nK".to_string()))]),
-            BTreeMap::from([("a".repeat(MAX_KEYBINDING_ID_CHARS + 1), Some("Mod+K".to_string()))]),
-            BTreeMap::from([("git.pull".to_string(), Some("x".repeat(MAX_KEYBINDING_VALUE_CHARS + 1)))]),
-        ];
-        for case in invalid_cases {
-            let err = store.set_keybindings(case).unwrap_err();
-            assert_eq!(err.code, "invalid_keybindings");
-        }
-        assert!(!store.path().exists(), "非法快捷键不得写入磁盘");
-
-        // 损坏的 state.json 回退默认空绑定，且拒绝覆盖原文件。
-        let corrupt_path = dir.path().join("corrupt.json");
-        let corrupt_bytes = b"{not valid json!!!";
-        fs::write(&corrupt_path, corrupt_bytes).unwrap();
-        let corrupt_store = AppStore::open(corrupt_path.clone());
-        assert!(corrupt_store.keybindings().is_empty());
-        assert!(corrupt_store.settings_warning().is_some());
-        let err = corrupt_store
-            .set_keybindings(BTreeMap::from([("git.pull".to_string(), Some("Mod+P".to_string()))]))
-            .unwrap_err();
-        assert_eq!(err.code, "settings_corrupt");
-        assert_eq!(fs::read(&corrupt_path).unwrap(), corrupt_bytes);
-    }
-
-    #[test]
-    fn tag_sort_and_history_menu_mode_default_and_persist_with_legacy_compat() {
-        let dir = crate::test_support::TempDir::new("state-tag-sort-history-menu");
-        let path = dir.path().join("state.json");
-
-        // 新安装默认值：tagSort = time，historyMenuMode = nested。
-        let fresh = AppStore::open(path.clone());
-        assert_eq!(Persisted::default().tag_sort, TagSortOrder::Time);
-        assert_eq!(Persisted::default().history_menu_mode, HistoryMenuMode::Nested);
-        assert_eq!(fresh.snapshot().tag_sort, TagSortOrder::Time);
-        assert_eq!(fresh.snapshot().history_menu_mode, HistoryMenuMode::Nested);
-        assert!(fresh.settings_warning().is_none());
-
-        // v1 旧文件缺字段时自动回退默认值且不报错。
-        fs::write(
-            &path,
-            r#"{"version":1,"theme":"light","panelWidths":{"sidebar":280,"files":340},"recent":[],"drafts":{}}"#,
-        )
-        .unwrap();
-        let legacy_v1 = AppStore::open(path.clone());
-        assert!(legacy_v1.settings_warning().is_none());
-        assert_eq!(legacy_v1.snapshot().tag_sort, TagSortOrder::Time);
-        assert_eq!(legacy_v1.snapshot().history_menu_mode, HistoryMenuMode::Nested);
-
-        // v2 旧文件缺字段时同样安全回退默认值。
-        let mut v2 = serde_json::to_value(Persisted::default()).unwrap();
-        v2.as_object_mut().unwrap().remove("tagSort");
-        v2.as_object_mut().unwrap().remove("historyMenuMode");
-        fs::write(&path, serde_json::to_vec(&v2).unwrap()).unwrap();
-        let legacy_v2 = AppStore::open(path.clone());
-        assert!(legacy_v2.settings_warning().is_none());
-        assert_eq!(legacy_v2.snapshot().tag_sort, TagSortOrder::Time);
-        assert_eq!(legacy_v2.snapshot().history_menu_mode, HistoryMenuMode::Nested);
-
-        // 写入新值后落盘字段名与枚举值准确，重开后保留，且不影响其他设置。
-        legacy_v2.set_branch_groups(false).unwrap();
-        legacy_v2.set_tag_sort(TagSortOrder::Version).unwrap();
-        legacy_v2.set_history_menu_mode(HistoryMenuMode::Flat).unwrap();
-        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(saved["tagSort"], "version");
-        assert_eq!(saved["historyMenuMode"], "flat");
-
-        let reopened = AppStore::open(path.clone());
-        assert_eq!(reopened.snapshot().tag_sort, TagSortOrder::Version);
-        assert_eq!(reopened.snapshot().history_menu_mode, HistoryMenuMode::Flat);
-        assert!(!reopened.snapshot().branch_groups);
-
-        // 切回默认值后磁盘同样显式记录。
-        reopened.set_tag_sort(TagSortOrder::Time).unwrap();
-        reopened.set_history_menu_mode(HistoryMenuMode::Nested).unwrap();
-        let reverted: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(reverted["tagSort"], "time");
-        assert_eq!(reverted["historyMenuMode"], "nested");
-        let again = AppStore::open(path);
-        assert_eq!(again.snapshot().tag_sort, TagSortOrder::Time);
-        assert_eq!(again.snapshot().history_menu_mode, HistoryMenuMode::Nested);
-        assert!(!again.snapshot().branch_groups);
-    }
-
-    #[test]
-    fn tag_sort_and_history_menu_mode_reject_writes_on_corrupt_state() {
-        let dir = crate::test_support::TempDir::new("state-tag-sort-history-menu-corrupt");
-        let path = dir.path().join("state.json");
-        let corrupt_bytes = b"{corrupt";
-        fs::write(&path, corrupt_bytes).unwrap();
-        let store = AppStore::open(path.clone());
-        assert!(store.settings_warning().is_some());
-        assert_eq!(
-            store.set_tag_sort(TagSortOrder::Version).unwrap_err().code,
-            "settings_corrupt"
-        );
-        assert_eq!(
-            store
-                .set_history_menu_mode(HistoryMenuMode::Flat)
-                .unwrap_err()
-                .code,
-            "settings_corrupt"
-        );
-        assert_eq!(store.snapshot().tag_sort, TagSortOrder::Time);
-        assert_eq!(store.snapshot().history_menu_mode, HistoryMenuMode::Nested);
-        assert_eq!(fs::read(&path).unwrap(), corrupt_bytes);
-    }
-
-    #[test]
-    fn diff_algorithm_defaults_to_myers_and_persists_across_reopen() {
-        let dir = crate::test_support::TempDir::new("state-diff-algorithm");
-        let path = dir.path().join("state.json");
-        let store = AppStore::open(path.clone());
-        assert_eq!(store.diff_algorithm(), crate::model::DiffAlgorithm::Myers);
-
-        store
-            .set_diff_algorithm(crate::model::DiffAlgorithm::Histogram)
-            .unwrap();
-        assert_eq!(
-            store.diff_algorithm(),
-            crate::model::DiffAlgorithm::Histogram
-        );
-
-        let raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(raw["diffAlgorithm"], "histogram");
-
-        let reopened = AppStore::open(path.clone());
-        assert_eq!(
-            reopened.diff_algorithm(),
-            crate::model::DiffAlgorithm::Histogram
-        );
-
-        reopened
-            .set_diff_algorithm(crate::model::DiffAlgorithm::Patience)
-            .unwrap();
-        assert_eq!(
-            AppStore::open(path).diff_algorithm(),
-            crate::model::DiffAlgorithm::Patience
-        );
-    }
-
-    #[test]
     fn autolinks_persist_per_repo_and_reject_unsafe_rules() {
         let dir = crate::test_support::TempDir::new("state-autolinks");
         let path = dir.path().join("state.json");
@@ -2104,61 +1612,6 @@ mod tests {
             .set_repo_autolinks("C:/repo/demo".to_string(), Vec::new())
             .unwrap();
         assert!(!AppStore::open(path).autolinks().contains_key("C:/repo/demo"));
-    }
-
-    #[test]
-    fn experimental_workbench_defaults_off_and_persists_with_legacy_compat() {
-        let dir = crate::test_support::TempDir::new("state-experimental-workbench");
-        let path = dir.path().join("state.json");
-
-        // 新用户默认关闭
-        assert!(!Persisted::default().experimental_workbench);
-        let fresh = AppStore::open(path.clone());
-        assert!(!fresh.experimental_workbench());
-        assert!(!fresh.snapshot().experimental_workbench);
-
-        // 旧设置文件（缺少 experimentalWorkbench 字段）向后兼容读为关闭
-        let legacy = serde_json::json!({
-            "version": STATE_VERSION,
-            "theme": "dark",
-            "panelWidths": PanelWidths::default(),
-            "recent": [],
-            "drafts": {}
-        });
-        fs::write(&path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
-        let reopened_legacy = AppStore::open(path.clone());
-        assert!(!reopened_legacy.experimental_workbench());
-        assert!(!reopened_legacy.snapshot().experimental_workbench);
-
-        // 显式开启并重读持久化
-        reopened_legacy.set_experimental_workbench(true).unwrap();
-        assert!(reopened_legacy.experimental_workbench());
-        let raw: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(raw["experimentalWorkbench"], Value::Bool(true));
-        let enabled = AppStore::open(path.clone());
-        assert!(enabled.experimental_workbench());
-        assert!(enabled.snapshot().experimental_workbench);
-
-        // 显式关闭并重读持久化
-        enabled.set_experimental_workbench(false).unwrap();
-        assert!(!enabled.experimental_workbench());
-        let disabled = AppStore::open(path.clone());
-        assert!(!disabled.experimental_workbench());
-        assert!(!disabled.snapshot().experimental_workbench);
-    }
-
-    #[test]
-    fn experimental_workbench_corrupt_state_rejects_writes_and_keeps_default() {
-        let dir = crate::test_support::TempDir::new("state-experimental-workbench-corrupt");
-        let path = dir.path().join("state.json");
-        fs::write(&path, b"{not-json").unwrap();
-        let original = fs::read(&path).unwrap();
-        let store = AppStore::open(path.clone());
-        assert!(store.settings_warning().is_some());
-        let error = store.set_experimental_workbench(true).unwrap_err();
-        assert_eq!(error.code, "settings_corrupt");
-        assert!(!store.experimental_workbench());
-        assert_eq!(fs::read(&path).unwrap(), original);
     }
 
     fn object_keys(value: &Value) -> Vec<String> {

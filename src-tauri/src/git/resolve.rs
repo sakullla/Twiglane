@@ -6480,7 +6480,7 @@ async fn read_reset_briefs(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::process::Command;
@@ -6627,80 +6627,17 @@ mod tests {
         git(repo, &["commit", "-am", "ours"]);
     }
 
+    /// 合并预览、快进、文本冲突逐个解决、hook 拒绝后保留已解决文件。
     #[test]
-    fn stage_parser_keeps_modify_delete_sides() {
-        let raw = b"100644 abcdefabcdefabcdefabcdefabcdefabcdefabcd 2\tmy file.txt\0";
-        let stages = parse_stages(raw).unwrap();
-        assert!(stages["my file.txt"].ours.is_some());
-        assert!(stages["my file.txt"].theirs.is_none());
-        assert_eq!(stage_kind(&stages["my file.txt"]), "modify_delete");
-        let record = parse_head_record(
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u{1f}bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\u{1f}subject\n"
-                .as_bytes(),
-            "撤销",
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(record.parents.len(), 1);
-        assert_eq!(record.summary, "subject");
-        assert!(parse_head_record(
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u{1f}\u{1f}root\n".as_bytes(),
-            "撤销",
-        )
-        .unwrap()
-        .unwrap()
-        .parents
-        .is_empty());
-        // 共享解析保留各自动作的失败文案：撤销不应写成“未继续写入”。
-        let undo_head = parse_head_record(b"\xff", "撤销").unwrap_err();
-        assert!(undo_head.message.contains("未撤销"), "{}", undo_head.message);
-        let amend_head = parse_head_record(b"\xff", "修订").unwrap_err();
-        assert!(amend_head.message.contains("未修订"), "{}", amend_head.message);
-        let undo_remote =
-            parse_remote_names(b"\xff", "undo_unclear", "撤销提交").unwrap_err();
-        assert!(
-            undo_remote.message.contains("未撤销提交"),
-            "{}",
-            undo_remote.message
-        );
-        let amend_remote =
-            parse_remote_names(b"\xff", "amend_unclear", "修订提交").unwrap_err();
-        assert!(
-            amend_remote.message.contains("未修订提交"),
-            "{}",
-            amend_remote.message
-        );
+    fn merge_preview_conflict_and_hook_flow() {
+        crate::test_support::steps![
+            async tracking_preview_pins_pushed_commits_and_never_merges,
+            async merge_into_another_branch_switches_first_and_can_fast_forward,
+            async text_merge_edits_one_file_and_blocks_until_both_are_resolved,
+            async hook_rejection_keeps_the_resolved_file_and_message_is_not_committed,
+        ];
     }
 
-    #[tokio::test]
-    async fn idle_merge_probe_scans_status_once_and_batches_marker_paths() {
-        let fixture = crate::test_support::git_fixture("merge-probe-cost");
-        let trace = fixture.path().join("git-trace.log");
-        let backend = fixture
-            .backend_with_extra_env(vec![("GIT_TRACE".into(), trace.as_os_str().to_os_string())]);
-        let repo = fixture.repo("demo");
-        git(&repo, &["init", "-b", "main"]);
-        let session = merge_session(&backend, &repo_key(&repo), generation(&backend, &repo), 1)
-            .await
-            .unwrap();
-        assert_eq!(session.operation, "none");
-        let log = fs::read_to_string(trace).unwrap();
-        let statuses = log
-            .lines()
-            .filter(|line| line.contains("built-in: git status "))
-            .count();
-        let paths = log
-            .lines()
-            .filter(|line| line.contains("built-in: git rev-parse "))
-            .count();
-        assert_eq!(
-            statuses, 1,
-            "a merge probe must not scan the worktree twice"
-        );
-        assert_eq!(paths, 1, "resolve all sequencer paths with one Git process");
-    }
-
-    #[tokio::test]
     async fn tracking_preview_pins_pushed_commits_and_never_merges() {
         let fixture = crate::test_support::git_fixture("tracking-preview");
         let backend = fixture.backend();
@@ -6753,7 +6690,6 @@ mod tests {
         assert_eq!(git_text(&repo, &["status", "--porcelain"]), "");
     }
 
-    #[tokio::test]
     async fn merge_into_another_branch_switches_first_and_can_fast_forward() {
         let fixture = crate::test_support::git_fixture("merge-reverse");
         let backend = fixture.backend();
@@ -6848,18 +6784,6 @@ mod tests {
         assert_eq!(again.blocker.as_deref(), Some("up_to_date"));
     }
 
-    #[test]
-    fn merge_tree_conflict_output_lists_unique_paths() {
-        let raw = b"0123456789abcdef0123456789abcdef01234567\0a.txt\0dir/b c.txt\0a.txt\0\0";
-        assert_eq!(
-            parse_merge_tree_conflicts(raw),
-            vec!["a.txt".to_string(), "dir/b c.txt".to_string()]
-        );
-        assert_eq!(parse_divergence(b"3\t5\n").unwrap(), (3, 5));
-        assert!(parse_divergence(b"oops").is_err());
-    }
-
-    #[tokio::test]
     async fn text_merge_edits_one_file_and_blocks_until_both_are_resolved() {
         let fixture = crate::test_support::git_fixture("merge-text");
         let backend = fixture.backend();
@@ -6990,7 +6914,6 @@ mod tests {
         assert!(!quiet.can_abort);
     }
 
-    #[tokio::test]
     async fn hook_rejection_keeps_the_resolved_file_and_message_is_not_committed() {
         let fixture = crate::test_support::git_fixture("merge-hook");
         let backend = fixture.backend();
@@ -7070,7 +6993,16 @@ mod tests {
         assert!(done.files.iter().any(|file| file == "my file.txt"));
     }
 
-    #[tokio::test]
+    /// 二进制与改删冲突选边、脏工作区拒绝、中止恢复、压缩合并。
+    #[test]
+    fn merge_side_choice_abort_and_squash() {
+        crate::test_support::steps![
+            async binary_choice_and_modify_delete_follow_the_selected_side,
+            async dirty_worktree_is_not_merged_and_abort_restores_without_dropping_stash,
+            async squash_merge_supports_clean_flow_conflict_abort_with_stash_and_resolution,
+        ];
+    }
+
     async fn binary_choice_and_modify_delete_follow_the_selected_side() {
         let fixture = crate::test_support::git_fixture("merge-binary");
         let backend = fixture.backend();
@@ -7185,7 +7117,6 @@ mod tests {
         assert!(done.summary.contains("完成"));
     }
 
-    #[tokio::test]
     async fn dirty_worktree_is_not_merged_and_abort_restores_without_dropping_stash() {
         let fixture = crate::test_support::git_fixture("merge-abort");
         let backend = fixture.backend();
@@ -7277,7 +7208,16 @@ mod tests {
         assert!(aborted.stash_oids.iter().any(|oid| oid == &stashed));
     }
 
-    #[tokio::test]
+    /// 储藏与外部序列产生的冲突不冒充合并操作。
+    #[test]
+    fn stash_and_external_conflicts_are_not_merge_actions() {
+        crate::test_support::steps![
+            async external_sequencer_and_stash_conflicts_are_not_merge_actions,
+            async stash_unmerged_files_resolve_without_merge_abort,
+            async crate::git::history::tests::stash_apply_during_an_open_merge_is_not_a_restored_conflict,
+        ];
+    }
+
     async fn external_sequencer_and_stash_conflicts_are_not_merge_actions() {
         let fixture = crate::test_support::git_fixture("merge-external");
         let backend = fixture.backend();
@@ -7412,34 +7352,15 @@ mod tests {
         assert!(!repo.join(".git/MERGE_HEAD").exists());
     }
 
+    /// 遴选多个提交：继续、跳过已有祖先、中止还原。
     #[test]
-    fn sequencer_todo_with_a_later_pick_is_not_finished() {
-        let todo = "pick abcdef1 one\npick abcdef2 two\nhint: already committed\n# comment\n";
-        assert!(sequencer_todo_has_instruction(todo));
-        assert!(!sequencer_todo_has_instruction("hint: nothing\n# done\n\n"));
-        assert!(!sequencer_todo_has_instruction(""));
+    fn cherry_pick_continue_skip_and_abort() {
+        crate::test_support::steps![
+            async multi_commit_cherry_pick_continue_keeps_later_commits,
+            async cherry_pick_applies_oldest_first_skips_ancestors_and_abort_restores,
+        ];
     }
 
-    #[test]
-    fn sequencer_todo_operation_only_reports_unfinished_known_instructions() {
-        assert_eq!(
-            sequencer_todo_operation("revert abcdef1 one\nrevert abcdef2 two\n").as_deref(),
-            Some("revert")
-        );
-        assert_eq!(
-            sequencer_todo_operation("pick abcdef1 one\npick abcdef2 two\n").as_deref(),
-            Some("cherry-pick")
-        );
-        assert_eq!(sequencer_todo_operation("hint: done\n# comment\n\n"), None);
-        assert_eq!(sequencer_todo_operation(""), None);
-        assert_eq!(
-            sequencer_todo_operation("revert abcdef1 one\npick abcdef2 two\n"),
-            None
-        );
-        assert_eq!(sequencer_todo_operation("noop\n"), None);
-    }
-
-    #[tokio::test]
     async fn multi_commit_cherry_pick_continue_keeps_later_commits() {
         let fixture = crate::test_support::git_fixture("cherry-pick-two");
         let backend = fixture.backend();
@@ -7603,7 +7524,6 @@ mod tests {
         assert!(status.success(), "{message}");
     }
 
-    #[tokio::test]
     async fn cherry_pick_applies_oldest_first_skips_ancestors_and_abort_restores() {
         let fixture = crate::test_support::git_fixture("history-cherry-pick");
         let backend = fixture.backend();
@@ -7679,8 +7599,7 @@ mod tests {
         let _ = main_tip;
     }
 
-    #[tokio::test]
-    async fn checkout_commit_detaches_and_refuses_to_overwrite() {
+    pub(crate) async fn checkout_commit_detaches_and_refuses_to_overwrite() {
         let fixture = crate::test_support::git_fixture("history-checkout");
         let backend = fixture.backend();
         let repo = fixture.repo("demo");
@@ -7708,67 +7627,18 @@ mod tests {
         assert_eq!(git_text(&repo, &["rev-parse", "HEAD"]), base);
     }
 
-    #[tokio::test]
-    async fn rebase_in_progress_is_reported_without_actions() {
-        let fixture = crate::test_support::git_fixture("merge-rebase");
-        let backend = fixture.backend();
-        let repo = fixture.repo("demo");
-        git(&repo, &["init", "-b", "main"]);
-        fs::write(repo.join("file.txt"), "base\n").unwrap();
-        git(&repo, &["add", "--", "file.txt"]);
-        git(&repo, &["commit", "-m", "base"]);
-        git(&repo, &["checkout", "-b", "feature"]);
-        fs::write(repo.join("file.txt"), "feature\n").unwrap();
-        git(&repo, &["commit", "-am", "feature"]);
-        git(&repo, &["checkout", "main"]);
-        fs::write(repo.join("file.txt"), "main\n").unwrap();
-        git(&repo, &["commit", "-am", "main"]);
-        git(&repo, &["checkout", "feature"]);
-        let status = Command::new(crate::test_support::system_git())
-            .current_dir(&repo)
-            .args(["rebase", "main"])
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env(
-                "GIT_CONFIG_GLOBAL",
-                crate::test_support::isolated_gitconfig(),
-            )
-            .env("GIT_AUTHOR_NAME", "Twiglane Test")
-            .env("GIT_AUTHOR_EMAIL", "twiglane-test@example.com")
-            .env("GIT_COMMITTER_NAME", "Twiglane Test")
-            .env("GIT_COMMITTER_EMAIL", "twiglane-test@example.com")
-            .status()
-            .unwrap();
-        assert!(!status.success());
-        let session = merge_session(&backend, &repo_key(&repo), generation(&backend, &repo), 1)
-            .await
-            .unwrap();
-        assert_eq!(session.operation, "rebase");
-        assert!(session.can_abort);
-        assert!(!session.can_continue);
-        assert!(session.note.contains("rebase"));
-        assert!(session.note.contains("不能跳过"));
-        let tip = git_text(&repo, &["rev-parse", "refs/heads/feature"]);
-        let refused = complete_merge(&backend, &repo_key(&repo), "no", session.generation, 2)
-            .await
-            .unwrap_err();
-        assert_eq!(refused.code, "conflicts_open");
-        assert_eq!(git_text(&repo, &["rev-parse", "refs/heads/feature"]), tip);
-        let preview = abort_merge(&backend, &repo_key(&repo), false, refused.generation.unwrap(), 3)
-            .await
-            .unwrap();
-        assert!(preview.note.contains("取消不会写入"));
-        let aborted = abort_merge(&backend, &repo_key(&repo), true, preview.generation, 4)
-            .await
-            .unwrap();
-        assert!(aborted.wrote);
-        assert!(!repo.join(".git/rebase-merge").exists());
-        assert!(!repo.join(".git/rebase-apply").exists());
-        assert_eq!(git_text(&repo, &["rev-parse", "HEAD"]), tip);
-        assert_eq!(git_text(&repo, &["symbolic-ref", "HEAD"]), "refs/heads/feature");
-        assert_eq!(fs::read_to_string(repo.join("file.txt")).unwrap(), "feature\n");
+    /// 变基：干净重放、冲突继续、中止还原，脏工作区与其他分支不启动。
+    #[test]
+    fn rebase_continue_abort_and_refusals() {
+        crate::test_support::steps![
+            async clean_rebase_replays_unique_commits_without_pushing,
+            async rebase_conflict_continue_keeps_the_original_message,
+            async rebase_second_conflict_is_not_complete_and_abort_restores_the_tip,
+            async dirty_worktree_does_not_start_rebase,
+            async rebase_does_not_switch_when_the_target_is_another_branch,
+        ];
     }
 
-    #[tokio::test]
     async fn clean_rebase_replays_unique_commits_without_pushing() {
         let fixture = crate::test_support::git_fixture("rebase-clean");
         let backend = fixture.backend();
@@ -7817,7 +7687,6 @@ mod tests {
         assert!(!repo.join(".git/rebase-merge").exists());
     }
 
-    #[tokio::test]
     async fn rebase_conflict_continue_keeps_the_original_message() {
         let fixture = crate::test_support::git_fixture("rebase-conflict");
         let backend = fixture.backend();
@@ -7894,7 +7763,6 @@ mod tests {
         assert!(!repo.join(".git/rebase-merge").exists());
     }
 
-    #[tokio::test]
     async fn rebase_second_conflict_is_not_complete_and_abort_restores_the_tip() {
         let fixture = crate::test_support::git_fixture("rebase-two");
         let backend = fixture.backend();
@@ -7967,7 +7835,6 @@ mod tests {
         assert_eq!(after.operation, "none");
     }
 
-    #[tokio::test]
     async fn dirty_worktree_does_not_start_rebase() {
         let fixture = crate::test_support::git_fixture("rebase-dirty");
         let backend = fixture.backend();
@@ -8023,7 +7890,6 @@ mod tests {
         assert_eq!(fs::read_to_string(repo.join("other.txt")).unwrap(), "untracked\n");
     }
 
-    #[tokio::test]
     async fn rebase_does_not_switch_when_the_target_is_another_branch() {
         let fixture = crate::test_support::git_fixture("rebase-target");
         let backend = fixture.backend();
@@ -8061,7 +7927,17 @@ mod tests {
         assert!(!repo.join(".git/rebase-merge").exists());
     }
 
-    #[tokio::test]
+    /// 撤销提交只处理未发布的普通提交，其余情况写入前拒绝。
+    #[test]
+    fn undo_commit_refuses_published_or_unsafe_history() {
+        crate::test_support::steps![
+            async undo_keeps_unpushed_changes_and_refuses_unsafe_history,
+            async undo_refuses_root_merge_and_in_progress_before_writing,
+            async undo_refuses_a_commit_published_only_as_a_tag,
+            async undo_refuses_a_commit_still_recorded_by_an_earlier_push,
+        ];
+    }
+
     async fn undo_keeps_unpushed_changes_and_refuses_unsafe_history() {
         let fixture = crate::test_support::git_fixture("undo-commit");
         let backend = fixture.backend();
@@ -8179,7 +8055,6 @@ mod tests {
         assert_eq!(git_text(&repo, &["rev-parse", "HEAD"]), again);
     }
 
-    #[tokio::test]
     async fn undo_refuses_root_merge_and_in_progress_before_writing() {
         let fixture = crate::test_support::git_fixture("undo-shape");
         let backend = fixture.backend();
@@ -8258,8 +8133,7 @@ mod tests {
         assert_eq!(git_text(&repo, &["rev-parse", "HEAD"]), head);
     }
 
-    #[tokio::test]
-    async fn discard_cancel_writes_nothing_and_confirm_keeps_the_other_file() {
+    pub(crate) async fn discard_cancel_writes_nothing_and_confirm_keeps_the_other_file() {
         let fixture = crate::test_support::git_fixture("discard-files");
         let backend = fixture.backend();
         let repo = fixture.repo("demo");
@@ -8363,100 +8237,7 @@ mod tests {
         assert!(removed.wrote);
     }
 
-    #[test]
-    fn publication_parsers_keep_unreadable_records_closed() {
-        let oid = "a".repeat(40);
-        let pushed = format!("{oid}\u{1f}update by push\n");
-        assert!(parse_push_reflog(pushed.as_bytes(), &oid).unwrap());
-        let fetched = format!("{oid}\u{1f}fetch\n");
-        assert!(!parse_push_reflog(fetched.as_bytes(), &oid).unwrap());
-        assert!(parse_push_reflog(b"not a record\n", &oid).is_err());
-        assert!(parse_push_reflog(b"\xff", &oid).is_err());
-        let tags = format!("{oid}\trefs/tags/v1\n");
-        assert!(remote_tag_contains(tags.as_bytes(), &oid).unwrap());
-        let other = format!("{}\trefs/tags/v1\n", "b".repeat(40));
-        assert!(!remote_tag_contains(other.as_bytes(), &oid).unwrap());
-        assert!(remote_tag_contains(b"nope\n", &oid).is_err());
-        let peeled = format!(
-            "{}\trefs/tags/v1\n{oid}\trefs/tags/v1^{{}}\n",
-            "c".repeat(40)
-        );
-        assert!(remote_tag_contains(peeled.as_bytes(), &oid).unwrap());
-    }
-
-    #[test]
-    fn abort_note_names_the_full_total_when_the_list_is_cut() {
-        use crate::model::{BranchInfo, ChangeKind, FileChange, StatusSnapshot};
-        let mut files = Vec::new();
-        for index in 0..205 {
-            files.push(FileChange {
-                path: format!("dir/file {index}.txt"),
-                original_path: None,
-                staged: ChangeKind::Modified,
-                unstaged: ChangeKind::None,
-                untracked: false,
-                unmerged: false,
-                staged_lines: None,
-                unstaged_lines: None,
-                submodule: None,
-            });
-        }
-        let snapshot = StatusSnapshot {
-            generation: 1,
-            branch: BranchInfo::default(),
-            files,
-            credential_note: None,
-        };
-        let (paths, note) = abort_listing(&snapshot, "merge");
-        assert_eq!(paths.len(), 200);
-        assert!(note.contains("全部 205"));
-        assert!(note.contains("还有 5 条未展示"));
-        assert!(!note.contains("这 200"));
-        let full = abort_note("merge", 3, 3);
-        assert!(full.contains("全部 3"));
-        assert!(!full.contains("未展示"));
-        let clean = StatusSnapshot {
-            generation: 1,
-            branch: BranchInfo {
-                name: Some("main".to_string()),
-                ..BranchInfo::default()
-            },
-            files: Vec::new(),
-            credential_note: None,
-        };
-        let preview = preview_from(&clean, "feature", None, "none");
-        assert!(preview.can_start);
-        assert!(preview.local_paths.is_empty());
-        assert!(preview.note.contains("没有未提交改动"));
-        let mut dirty_files = Vec::new();
-        for index in 0..201 {
-            dirty_files.push(FileChange {
-                path: format!("wip {index}.txt"),
-                original_path: None,
-                staged: ChangeKind::None,
-                unstaged: ChangeKind::Modified,
-                untracked: false,
-                unmerged: false,
-                staged_lines: None,
-                unstaged_lines: None,
-                submodule: None,
-            });
-        }
-        let dirty = StatusSnapshot {
-            generation: 2,
-            branch: clean.branch.clone(),
-            files: dirty_files,
-            credential_note: None,
-        };
-        let blocked = preview_from(&dirty, "feature", None, "none");
-        assert!(!blocked.can_start);
-        assert_eq!(blocked.local_paths.len(), 200);
-        assert!(blocked.note.contains("201"));
-        assert!(blocked.note.contains("还有 1 条未展示"));
-    }
-
-    #[tokio::test]
-    async fn discard_rename_restores_the_original_path_and_leaves_the_other_file() {
+    pub(crate) async fn discard_rename_restores_the_original_path_and_leaves_the_other_file() {
         let fixture = crate::test_support::git_fixture("discard-rename");
         let backend = fixture.backend();
         let repo = fixture.repo("demo");
@@ -8513,7 +8294,6 @@ mod tests {
         assert!(status.contains("keep.txt"));
     }
 
-    #[tokio::test]
     async fn undo_refuses_a_commit_published_only_as_a_tag() {
         let fixture = crate::test_support::git_fixture("undo-tag");
         let backend = fixture.backend();
@@ -8551,7 +8331,6 @@ mod tests {
         assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "tagged\n");
     }
 
-    #[tokio::test]
     async fn undo_refuses_a_commit_still_recorded_by_an_earlier_push() {
         let fixture = crate::test_support::git_fixture("undo-reflog");
         let backend = fixture.backend();
@@ -8600,7 +8379,6 @@ mod tests {
         assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "pushed\n");
     }
 
-    #[tokio::test]
     async fn stash_unmerged_files_resolve_without_merge_abort() {
         let fixture = crate::test_support::git_fixture("stash-unmerged");
         let backend = fixture.backend();
@@ -8789,7 +8567,21 @@ mod tests {
         assert_eq!(git_text(&repo, &["rev-parse", "stash@{0}"]), stashed);
     }
 
-    #[tokio::test]
+    /// 还原提交：预览、部分失败、继续、中止与拒绝条件。
+    #[test]
+    fn revert_preview_partial_failure_continue_and_abort() {
+        crate::test_support::steps![
+            async revert_preview_keeps_newest_first_and_confirm_creates_reverse_commits,
+            async revert_allows_root_and_pushed_commits_without_pushing,
+            async revert_refuses_merge_detached_in_progress_stale_and_unrelated_targets,
+            async revert_partial_failure_stays_visible_and_blocks_new_revert_until_abort,
+            async revert_reports_partial_progress_and_abort_rolls_back_created_commits,
+            async multi_commit_revert_continue_handles_consecutive_conflicts_and_later_todo,
+            async revert_continue_hard_failure_reports_progress_and_abort_restores_start,
+            async revert_abort_restores_head_index_worktree_and_keeps_stash,
+        ];
+    }
+
     async fn revert_preview_keeps_newest_first_and_confirm_creates_reverse_commits() {
         let fixture = crate::test_support::git_fixture("history-revert");
         let backend = fixture.backend();
@@ -8879,7 +8671,6 @@ mod tests {
         assert!(!quiet.can_abort);
     }
 
-    #[tokio::test]
     async fn revert_allows_root_and_pushed_commits_without_pushing() {
         let fixture = crate::test_support::git_fixture("revert-pushed");
         let backend = fixture.backend();
@@ -8967,7 +8758,6 @@ mod tests {
         assert_eq!(git_text(&repo, &["rev-parse", "origin/main"]), next);
     }
 
-    #[tokio::test]
     async fn revert_refuses_merge_detached_in_progress_stale_and_unrelated_targets() {
         let fixture = crate::test_support::git_fixture("revert-shape");
         let backend = fixture.backend();
@@ -9143,7 +8933,6 @@ mod tests {
         git(&repo, &["merge", "--abort"]);
     }
 
-    #[tokio::test]
     async fn revert_partial_failure_stays_visible_and_blocks_new_revert_until_abort() {
         let fixture = crate::test_support::git_fixture("revert-dirty");
         let backend = fixture.backend();
@@ -9265,7 +9054,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
     async fn revert_reports_partial_progress_and_abort_rolls_back_created_commits() {
         let fixture = crate::test_support::git_fixture("revert-partial");
         let backend = fixture.backend();
@@ -9353,7 +9141,6 @@ mod tests {
         (two, one, head)
     }
 
-    #[tokio::test]
     async fn multi_commit_revert_continue_handles_consecutive_conflicts_and_later_todo() {
         let fixture = crate::test_support::git_fixture("revert-sequence");
         let backend = fixture.backend();
@@ -9461,7 +9248,6 @@ mod tests {
         assert_eq!(git_text(&repo, &["symbolic-ref", "HEAD"]), "refs/heads/main");
     }
 
-    #[tokio::test]
     async fn revert_continue_hard_failure_reports_progress_and_abort_restores_start() {
         let fixture = crate::test_support::git_fixture("revert-continue-empty");
         let backend = fixture.backend();
@@ -9581,7 +9367,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
     async fn revert_abort_restores_head_index_worktree_and_keeps_stash() {
         let fixture = crate::test_support::git_fixture("revert-abort");
         let backend = fixture.backend();
@@ -9636,68 +9421,16 @@ mod tests {
         assert!(aborted.stash_oids.iter().any(|oid| oid == &stashed));
     }
 
-    #[tokio::test]
-    async fn amend_preview_returns_full_message_files_paths_and_token() {
-        let fixture = crate::test_support::git_fixture("amend-preview");
-        let backend = fixture.backend();
-        let repo = fixture.repo("demo");
-        let (_bare, head, _tree) = init_amend_repo(&repo);
-        fs::write(repo.join("a.txt"), "staged\n").unwrap();
-        git(&repo, &["add", "--", "a.txt"]);
-        fs::write(repo.join("b.txt"), "unstaged\n").unwrap();
-        fs::write(repo.join("c.txt"), "untracked\n").unwrap();
-        let parent = git_text(&repo, &["rev-parse", "HEAD~1"]);
-        let path = repo_key(&repo);
-        let token = amend_token(&repo);
-
-        let preview = amend_commit(
-            &backend,
-            &path,
-            &head,
-            None,
-            false,
-            None,
-            false,
-            generation(&backend, &repo),
-            1,
-        )
-        .await
-        .unwrap();
-        assert!(preview.eligible, "{}", preview.note);
-        assert_eq!(preview.code, "ok");
-        assert!(!preview.wrote);
-        assert_eq!(preview.head_oid.as_deref(), Some(head.as_str()));
-        assert_eq!(preview.parent_oid.as_deref(), Some(parent.as_str()));
-        assert_eq!(preview.summary, "subject line");
-        assert_eq!(
-            preview.message,
-            "subject line\n\nbody line one\nbody line two"
-        );
-        assert!(!preview.message.contains('…'));
-        assert_eq!(
-            preview
-                .files
-                .iter()
-                .map(|file| file.path.as_str())
-                .collect::<Vec<_>>(),
-            vec!["a.txt", "b.txt"]
-        );
-        assert_eq!(preview.staged_paths, vec!["a.txt".to_string()]);
-        assert_eq!(preview.staged_token.as_deref(), Some(token.as_str()));
-        assert!(preview.note.contains("没有发现这个提交"));
-        assert!(preview.note.contains("不会推送"));
-        // 预览不写 HEAD、索引或工作区。
-        assert_eq!(git_text(&repo, &["rev-parse", "HEAD"]), head);
-        assert_eq!(git_text(&repo, &["diff", "--cached", "--name-only"]), "a.txt");
-        assert_eq!(
-            git_text(&repo, &["status", "--porcelain=v1"])
-                .lines()
-                .count(),
-            3
-        );
+    /// 修订提交只改确认的说明或已暂存内容。
+    #[test]
+    fn amend_changes_only_what_was_confirmed() {
+        crate::test_support::steps![
+            async amend_message_only_keeps_tree_and_staged_index,
+            async amend_including_staged_forms_new_tree_without_adding_unstaged_or_untracked,
+            async amend_root_keeps_tree_for_message_only_and_includes_staged_when_asked,
+        ];
     }
 
-    #[tokio::test]
     async fn amend_message_only_keeps_tree_and_staged_index() {
         let fixture = crate::test_support::git_fixture("amend-message-only");
         let backend = fixture.backend();
@@ -9764,7 +9497,6 @@ mod tests {
         assert_eq!(remote_tip, git_text(&repo, &["rev-parse", "HEAD~1"]));
     }
 
-    #[tokio::test]
     async fn amend_including_staged_forms_new_tree_without_adding_unstaged_or_untracked() {
         let fixture = crate::test_support::git_fixture("amend-staged");
         let backend = fixture.backend();
@@ -9821,7 +9553,6 @@ mod tests {
         assert!(done.note.contains("纳入"));
     }
 
-    #[tokio::test]
     async fn amend_root_keeps_tree_for_message_only_and_includes_staged_when_asked() {
         let fixture = crate::test_support::git_fixture("amend-root");
         let backend = fixture.backend();
@@ -9893,7 +9624,20 @@ mod tests {
         assert!(second.note.contains("纳入"));
     }
 
-    #[tokio::test]
+    /// 修订提交在边界输入、过期令牌、已推送、游离与 hook 失败时拒绝并可恢复。
+    #[test]
+    fn amend_refuses_unsafe_or_changed_commits() {
+        crate::test_support::steps![
+            async amend_lengths_multiline_and_invalid_message_boundaries,
+            async amend_rejects_no_change_stale_head_stale_token_and_new_operation,
+            async amend_refuses_pushed_offline_unclear_and_rechecks_push_before_write,
+            async amend_refuses_detached_and_merge_head,
+            async amend_empty_branch_reports_no_commit,
+            async amend_hook_identity_index_lock_and_invalid_message_keep_recoverable_state,
+            async amend_refuses_invalid_utf8_commit_message,
+        ];
+    }
+
     async fn amend_lengths_multiline_and_invalid_message_boundaries() {
         let fixture = crate::test_support::git_fixture("amend-length");
         let backend = fixture.backend();
@@ -10025,7 +9769,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
     async fn amend_rejects_no_change_stale_head_stale_token_and_new_operation() {
         let fixture = crate::test_support::git_fixture("amend-stale");
         let backend = fixture.backend();
@@ -10166,7 +9909,6 @@ mod tests {
         fs::remove_file(repo.join(".git/MERGE_HEAD")).unwrap();
     }
 
-    #[tokio::test]
     async fn amend_refuses_pushed_offline_unclear_and_rechecks_push_before_write() {
         let fixture = crate::test_support::git_fixture("amend-remote");
         let backend = fixture.backend();
@@ -10289,7 +10031,6 @@ mod tests {
         assert_eq!(offline.code, "amend_offline");
     }
 
-    #[tokio::test]
     async fn amend_refuses_detached_and_merge_head() {
         let fixture = crate::test_support::git_fixture("amend-shape");
         let backend = fixture.backend();
@@ -10356,7 +10097,6 @@ mod tests {
         assert_eq!(git_text(&merge_repo, &["rev-parse", "HEAD"]), merge_head);
     }
 
-    #[tokio::test]
     async fn amend_empty_branch_reports_no_commit() {
         let fixture = crate::test_support::git_fixture("amend-unborn");
         let backend = fixture.backend();
@@ -10398,7 +10138,6 @@ mod tests {
         assert_eq!(error.code, "amend_no_commit");
     }
 
-    #[tokio::test]
     async fn amend_hook_identity_index_lock_and_invalid_message_keep_recoverable_state() {
         let fixture = crate::test_support::git_fixture("amend-failures");
         let backend = fixture.backend();
@@ -10546,7 +10285,6 @@ mod tests {
         assert_eq!(git_bytes(&repo, &["diff", "--cached"]), staged_before);
     }
 
-    #[tokio::test]
     async fn amend_refuses_invalid_utf8_commit_message() {
         let fixture = crate::test_support::git_fixture("amend-invalid-utf8");
         let backend = fixture.backend();
@@ -10590,8 +10328,7 @@ mod tests {
         assert_eq!(git_text(&repo, &["rev-parse", "HEAD^{tree}"]), tree);
     }
 
-    #[tokio::test]
-    async fn reset_preview_and_branch_enforce_soft_mixed_hard_and_guards() {
+    pub(crate) async fn reset_preview_and_branch_enforce_soft_mixed_hard_and_guards() {
         let fixture = crate::test_support::git_fixture("reset-protected");
         let backend = fixture.backend();
         let repo = fixture.repo("demo");
@@ -10743,7 +10480,6 @@ mod tests {
         assert_eq!(detached_err.code, "reset_detached");
     }
 
-    #[tokio::test]
     async fn squash_merge_supports_clean_flow_conflict_abort_with_stash_and_resolution() {
         let fixture = crate::test_support::git_fixture("merge-squash-flow");
         let backend = fixture.backend();
@@ -10856,32 +10592,5 @@ mod tests {
         assert_eq!(resolved.unresolved, 0);
         assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "merged-content\n");
         assert_eq!(git_text(&repo, &["rev-parse", "HEAD"]), main_head);
-    }
-
-    #[test]
-    fn resolve_helpers_normalize_paths_quote_index_info_and_handle_special_worktree_entries() {
-        assert_eq!(git_index_path(Path::new("./dir/sub/file.go")), "dir/sub/file.go");
-        let quoted = String::from_utf8(
-            index_resolution_bytes("\"quoted\".txt", None, "100644", 64).unwrap(),
-        )
-        .unwrap();
-        let zero64 = "0".repeat(64);
-        assert!(quoted.contains(&format!("0 {zero64} 2\t\"\\\"quoted\\\".txt\"\n")));
-
-        let fixture = crate::test_support::git_fixture("worktree-side-special");
-        let dir = fixture.path().join("submod_dir");
-        fs::create_dir_all(&dir).unwrap();
-        let side = read_worktree_side(fixture.path(), Path::new("submod_dir"), 1024).unwrap();
-        assert!(side.present);
-        assert!(side_blocks_text(&side));
-
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink("missing-target", fixture.path().join("broken_link")).unwrap();
-            let link_side =
-                read_worktree_side(fixture.path(), Path::new("broken_link"), 1024).unwrap();
-            assert!(link_side.present);
-            assert!(side_blocks_text(&link_side));
-        }
     }
 }

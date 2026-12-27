@@ -607,22 +607,18 @@ mod tests {
         repo
     }
 
+    /// 忽略文件写入检测冲突、保留原内容，目标不能越出仓库。
     #[test]
-    fn collector_keeps_limit_and_counts_rest_across_chunks() {
-        let mut collector = NulPathCollector::new(2);
-        collector.feed(b"a.log\0b.");
-        collector.feed(b"log\0c.log\0d");
-        collector.feed(b".log");
-        let (paths, total) = collector.finish();
-        assert_eq!(paths, ["a.log", "b.log"]);
-        assert_eq!(total, 4);
-
-        let mut empty = NulPathCollector::new(5);
-        empty.feed(b"");
-        assert_eq!(empty.finish(), (Vec::<String>::new(), 0));
+    fn ignore_files_stay_inside_the_repository_and_detect_conflicts() {
+        crate::test_support::steps![
+            untrack_paths_are_relative_deduplicated_and_bounded,
+            async reads_and_writes_ignore_files_with_hash_conflict_detection,
+            async lists_ignored_tracked_files_and_untracks_without_deleting,
+            crate::git::workspace::tests::appending_keeps_existing_content_and_line_endings,
+            crate::git::workspace::tests::targets_must_stay_inside_the_repository,
+        ];
     }
 
-    #[test]
     fn untrack_paths_are_relative_deduplicated_and_bounded() {
         assert_eq!(
             normalize_untrack_paths(&["a/b.log".into(), "./a/b.log".into(), "c.log".into()])
@@ -650,7 +646,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
     async fn reads_and_writes_ignore_files_with_hash_conflict_detection() {
         let fixture = crate::test_support::git_fixture("ignore-file-edit");
         let repo = init_repo(&fixture);
@@ -768,7 +763,6 @@ mod tests {
         assert_eq!(invalid.code, "ignore_file_invalid");
     }
 
-    #[tokio::test]
     async fn lists_ignored_tracked_files_and_untracks_without_deleting() {
         let fixture = crate::test_support::git_fixture("ignore-untrack");
         let repo = init_repo(&fixture);

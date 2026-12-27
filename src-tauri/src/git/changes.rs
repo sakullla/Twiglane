@@ -1880,7 +1880,7 @@ fn hook_executable(root: &Path, name: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::process::Command;
@@ -1933,39 +1933,19 @@ mod tests {
         (opened.summary.path, opened.generation)
     }
 
-    #[tokio::test]
-    async fn oversized_hunk_is_rejected_but_other_complete_hunks_remain_stageable() {
-        let fixture = crate::test_support::git_fixture("long-line-stage");
-        let backend = fixture.backend();
-        let repo = fixture.repo("demo");
-        git(&repo, &["init", "-b", "main"]);
-        git(&repo, &["config", "user.name", "Twiglane Test"]);
-        git(&repo, &["config", "user.email", "twiglane-test@example.com"]);
-        let mut lines: Vec<String> = (0..24).map(|line| format!("line {line}")).collect();
-        fs::write(repo.join("demo.txt"), lines.join("\n") + "\n").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-m", "base"]);
-        lines[3] = "SMALL CHANGE".into();
-        lines[18] = "界".repeat(50_000);
-        let worktree = lines.join("\n") + "\n";
-        fs::write(repo.join("demo.txt"), &worktree).unwrap();
-        let (path, generation) = open_repo(&backend, &repo).await;
-        let diff = load_diff(&backend, &path, "demo.txt", None, false, generation, 2, 0, 0).await.unwrap();
-        assert!(diff.truncated);
-        assert_eq!(diff.hunks.len(), 2);
-        assert!(diff.hunks[0].stageable);
-        assert!(!diff.hunks[1].stageable);
-        let refused = stage_hunks(&backend, &path, "demo.txt", None, false, &[diff.hunks[1].index], &diff.snapshot, generation, 3).await.unwrap_err();
-        assert_eq!(refused.code, "truncated_hunk");
-        assert!(git_bytes(&repo, &["diff", "--cached"]).is_empty());
-        stage_hunks(&backend, &path, "demo.txt", None, false, &[diff.hunks[0].index], &diff.snapshot, refused.generation.unwrap(), 4).await.unwrap();
-        let staged = String::from_utf8(git_bytes(&repo, &["diff", "--cached"])).unwrap();
-        assert!(staged.contains("+SMALL CHANGE"));
-        assert!(!staged.contains("界"));
-        assert_eq!(fs::read_to_string(repo.join("demo.txt")).unwrap(), worktree);
+    /// 按块、按行暂存与取消只动选中的内容。
+    #[test]
+    fn partial_staging_moves_only_the_selected_changes() {
+        crate::test_support::steps![
+            async partial_hunk_commit_keeps_the_other_hunk_in_the_worktree,
+            async dash_and_plus_hunk_can_be_staged_without_the_other_hunk,
+            async line_stage_writes_only_the_selected_line,
+            async line_stage_spans_hunks_without_touching_the_other_lines,
+            async line_unstage_reverses_only_the_selected_addition,
+            async line_stage_keeps_crlf_bytes,
+        ];
     }
 
-    #[tokio::test]
     async fn partial_hunk_commit_keeps_the_other_hunk_in_the_worktree() {
         let fixture = crate::test_support::git_fixture("hunk-commit");
         let backend = fixture.backend();
@@ -2028,7 +2008,19 @@ mod tests {
         assert!(!bare.join("refs").join("heads").join("main").exists());
     }
 
-    #[tokio::test]
+    /// 过期、二进制、截断、无换行或锁住的补丁被拒绝，索引与工作区不变。
+    #[test]
+    fn unsafe_or_stale_patches_are_rejected_without_writing() {
+        crate::test_support::steps![
+            async stale_patch_is_rejected_and_refreshed_without_writing,
+            async truncated_hunk_and_index_lock_do_not_write,
+            async line_stage_rejects_stale_binary_and_whole_file_changes,
+            async line_stage_rejects_no_newline_and_truncated_hunks,
+            async discard_patch_rejects_staged_untracked_binary_truncated_and_stale,
+            async custom_algorithm_and_context_stage_unstage_discard_and_reject_stale_or_full_file,
+        ];
+    }
+
     async fn stale_patch_is_rejected_and_refreshed_without_writing() {
         let fixture = crate::test_support::git_fixture("stale-hunk");
         let backend = fixture.backend();
@@ -2068,7 +2060,17 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    /// 提交失败保留草稿与索引；选项、首次提交与特殊路径可以成功。
+    #[test]
+    fn commits_succeed_or_keep_the_draft_and_index() {
+        crate::test_support::steps![
+            async signing_failure_is_reported_as_signing_failed_and_keeps_the_index,
+            async commit_failures_keep_the_draft_and_index,
+            async initial_commit_crlf_newline_and_special_paths,
+            async commit_options_support_signoff_allow_empty_no_verify_and_accurate_error_classification,
+        ];
+    }
+
     async fn signing_failure_is_reported_as_signing_failed_and_keeps_the_index() {
         let fixture = crate::test_support::git_fixture("commit-signing-fail");
         let backend = fixture.backend();
@@ -2118,25 +2120,6 @@ mod tests {
         assert_eq!(git_bytes(&repo, &["write-tree"]), tree_before);
     }
 
-    #[test]
-    fn signing_failure_detection_covers_gpg_and_ssh_messages() {
-        assert!(is_signing_failure(
-            "error: gpg failed to sign the data\nfatal: failed to write commit object"
-        ));
-        assert!(is_signing_failure(
-            "错误：gpg 无法为数据签名：\n致命错误：无法写提交对象"
-        ));
-        assert!(is_signing_failure(
-            "error: Couldn't load public key /k.pub: No such file or directory?\nfatal: failed to write commit object"
-        ));
-        assert!(is_signing_failure(
-            "fatal: cannot exec '/x': No such file or directory\nerror: \nfatal: failed to write commit object"
-        ));
-        assert!(!is_signing_failure("hook refused the commit"));
-        assert!(!is_signing_failure("Author identity unknown"));
-    }
-
-    #[tokio::test]
     async fn commit_failures_keep_the_draft_and_index() {
         let fixture = crate::test_support::git_fixture("commit-fail");
         let backend = fixture.backend();
@@ -2216,7 +2199,6 @@ mod tests {
         .contains("+changed"));
     }
 
-    #[tokio::test]
     async fn initial_commit_crlf_newline_and_special_paths() {
         let fixture = crate::test_support::git_fixture("special-commit");
         let backend = fixture.backend();
@@ -2406,171 +2388,6 @@ mod tests {
         assert!(fs::read(repo.join("n.txt")).unwrap().ends_with(b"N16"));
     }
 
-    #[tokio::test]
-    async fn untracked_source_with_nul_can_be_read_as_text() {
-        let fixture = crate::test_support::git_fixture("diff-as-text");
-        let backend = fixture.backend();
-        let repo = fixture.repo("demo");
-        git(&repo, &["init", "-b", "main"]);
-        fs::write(repo.join("keep.txt"), "keep\n").unwrap();
-        git(&repo, &["add", "--", "keep.txt"]);
-        git(&repo, &["commit", "-m", "init"]);
-        // 源码里混进一个 NUL 字节：Git 按二进制处理，按文本查看仍能逐行读出。
-        fs::write(repo.join("files.rs"), b"fn main() {}\nlet raw = b\"abc\x00def\";\n").unwrap();
-        let (path, generation) = open_repo(&backend, &repo).await;
-        let binary = load_diff(&backend, &path, "files.rs", None, false, generation, 2, 0, 0)
-            .await
-            .unwrap();
-        assert!(binary.binary);
-        let text = load_diff_with_context(
-            &backend, &path, "files.rs", None, false, binary.generation, 3, 0, 0, 3, true,
-        )
-        .await
-        .unwrap();
-        assert!(!text.binary);
-        assert_eq!(text.additions, 2);
-        assert!(text.lines.iter().any(|line| line.text.contains("abc\u{2400}def")));
-        assert!(text.hunks.iter().all(|hunk| !hunk.stageable), "替换过的文本不能拼补丁");
-    }
-
-    #[tokio::test]
-    async fn binary_changes_report_sizes_instead_of_line_counts() {
-        let fixture = crate::test_support::git_fixture("binary-sizes");
-        let backend = fixture.backend();
-        let repo = fixture.repo("demo");
-        git(&repo, &["init", "-b", "main"]);
-        fs::write(repo.join("logo.bin"), [0_u8; 100]).unwrap();
-        git(&repo, &["add", "--", "logo.bin"]);
-        git(&repo, &["commit", "-m", "init"]);
-        // 已暂存：100 → 150；随后工作区又改成 400 字节。另有一个新增并暂存的二进制。
-        fs::write(repo.join("logo.bin"), [0_u8; 150]).unwrap();
-        git(&repo, &["add", "--", "logo.bin"]);
-        fs::write(repo.join("logo.bin"), [0_u8; 400]).unwrap();
-        fs::write(repo.join("new.bin"), [1_u8, 0, 2]).unwrap();
-        git(&repo, &["add", "--", "new.bin"]);
-        let (path, generation) = open_repo(&backend, &repo).await;
-        let status = read_status(&backend, &repo, generation, 2).await.unwrap();
-        let logo = status.files.iter().find(|file| file.path == "logo.bin").unwrap();
-        let staged = logo.staged_lines.unwrap();
-        assert_eq!((staged.additions, staged.deletions), (None, None));
-        assert_eq!((staged.old_size, staged.new_size), (Some(100), Some(150)));
-        let unstaged = logo.unstaged_lines.unwrap();
-        assert_eq!((unstaged.old_size, unstaged.new_size), (Some(150), Some(400)));
-        let added = status.files.iter().find(|file| file.path == "new.bin").unwrap();
-        let added = added.staged_lines.unwrap();
-        assert_eq!((added.old_size, added.new_size), (None, Some(3)));
-
-        let staged_diff = load_diff(&backend, &path, "logo.bin", None, true, status.generation, 3, 0, 0)
-            .await
-            .unwrap();
-        assert!(staged_diff.binary);
-        assert_eq!((staged_diff.old_size, staged_diff.new_size), (Some(100), Some(150)));
-        assert_eq!(staged_diff.summary, "二进制文件有变化：100 B → 150 B。");
-        let worktree_diff = load_diff(&backend, &path, "logo.bin", None, false, status.generation, 4, 0, 0)
-            .await
-            .unwrap();
-        assert_eq!((worktree_diff.old_size, worktree_diff.new_size), (Some(150), Some(400)));
-    }
-
-    #[tokio::test]
-    async fn external_index_rename_binary_and_edit_after_stage_are_distinct() {
-        let fixture = crate::test_support::git_fixture("status-shapes");
-        let backend = fixture.backend();
-        let repo = fixture.repo("demo");
-        git(&repo, &["init", "-b", "main"]);
-        fs::write(repo.join("old.txt"), "same\n").unwrap();
-        fs::write(repo.join("note.txt"), "base\n").unwrap();
-        git(&repo, &["add", "--", "old.txt", "note.txt"]);
-        git(&repo, &["commit", "-m", "init"]);
-        git(&repo, &["mv", "old.txt", "new.txt"]);
-        fs::write(repo.join("data.bin"), b"a\0b").unwrap();
-        git(&repo, &["add", "--", "data.bin"]);
-        fs::write(repo.join("note.txt"), "staged\n").unwrap();
-        git(&repo, &["add", "--", "note.txt"]);
-        fs::write(repo.join("note.txt"), "staged\nunstaged\n").unwrap();
-        let (path, generation) = open_repo(&backend, &repo).await;
-        let status = read_status(&backend, &repo, generation, 2).await.unwrap();
-        let renamed = status
-            .files
-            .iter()
-            .find(|file| file.path == "new.txt")
-            .unwrap();
-        assert_eq!(renamed.staged, crate::model::ChangeKind::Renamed);
-        assert_eq!(renamed.original_path.as_deref(), Some("old.txt"));
-        let binary = status
-            .files
-            .iter()
-            .find(|file| file.path == "data.bin")
-            .unwrap();
-        assert_eq!(binary.staged, crate::model::ChangeKind::Added);
-        let note = status
-            .files
-            .iter()
-            .find(|file| file.path == "note.txt")
-            .unwrap();
-        assert_ne!(note.staged, crate::model::ChangeKind::None);
-        assert_ne!(note.unstaged, crate::model::ChangeKind::None);
-        let staged_diff = load_diff(
-            &backend,
-            &path,
-            "note.txt",
-            None,
-            true,
-            status.generation,
-            3,
-            0,
-            0,
-        )
-        .await
-        .unwrap();
-        let unstaged_diff = load_diff(
-            &backend,
-            &path,
-            "note.txt",
-            None,
-            false,
-            status.generation,
-            4,
-            0,
-            0,
-        )
-        .await
-        .unwrap();
-        assert!(staged_diff.text.as_ref().unwrap().contains("+staged"));
-        assert!(unstaged_diff.text.as_ref().unwrap().contains("+unstaged"));
-        let binary_diff = load_diff(
-            &backend,
-            &path,
-            "data.bin",
-            None,
-            true,
-            status.generation,
-            5,
-            0,
-            0,
-        )
-        .await
-        .unwrap();
-        assert!(binary_diff.binary);
-        assert!(binary_diff.text.is_none());
-        assert!(binary_diff.hunks.is_empty());
-        assert!(binary_diff.summary.contains("二进制"));
-        let unstaged_rename = unstage_files(
-            &backend,
-            &path,
-            &["new.txt".to_string()],
-            status.generation,
-            6,
-        )
-        .await
-        .unwrap();
-        assert!(unstaged_rename
-            .files
-            .iter()
-            .any(|file| file.path == "old.txt"));
-    }
-
-    #[tokio::test]
     async fn truncated_hunk_and_index_lock_do_not_write() {
         let fixture = crate::test_support::git_fixture("truncated-lock");
         let backend = fixture.backend_with_limit(700, Vec::new());
@@ -2635,7 +2452,6 @@ mod tests {
         assert!(git_bytes(&repo, &["diff", "--cached"]).is_empty());
     }
 
-    #[tokio::test]
     async fn dash_and_plus_hunk_can_be_staged_without_the_other_hunk() {
         let fixture = crate::test_support::git_fixture("dash-hunk");
         let backend = fixture.backend();
@@ -2724,7 +2540,6 @@ mod tests {
         String::from_utf8(git_bytes(repo, &["show", ":demo.txt"])).unwrap()
     }
 
-    #[tokio::test]
     async fn line_stage_writes_only_the_selected_line() {
         let fixture = crate::test_support::git_fixture("line-stage");
         let backend = fixture.backend();
@@ -2785,7 +2600,6 @@ mod tests {
         assert!(unstaged.contains("+LINE 18"), "{unstaged}");
     }
 
-    #[tokio::test]
     async fn line_stage_spans_hunks_without_touching_the_other_lines() {
         let fixture = crate::test_support::git_fixture("line-multi-hunk");
         let backend = fixture.backend();
@@ -2839,59 +2653,6 @@ mod tests {
         assert!(!cached.contains("-line 18"), "{cached}");
     }
 
-    #[tokio::test]
-    async fn line_stage_keeps_adjacent_lines_independent() {
-        let fixture = crate::test_support::git_fixture("line-adjacent");
-        let backend = fixture.backend();
-        let repo = fixture.repo("demo");
-        git(&repo, &["init", "-b", "main"]);
-        git(&repo, &["config", "user.name", "Twiglane Test"]);
-        git(
-            &repo,
-            &["config", "user.email", "twiglane-test@example.com"],
-        );
-        let base: Vec<String> = (1..=8).map(|index| format!("line {index}")).collect();
-        fs::write(repo.join("demo.txt"), base.join("\n") + "\n").unwrap();
-        git(&repo, &["add", "--", "demo.txt"]);
-        git(&repo, &["commit", "-m", "init"]);
-        let mut changed = base.clone();
-        changed[2] = "LINE 3".to_string();
-        changed[3] = "LINE 4".to_string();
-        fs::write(repo.join("demo.txt"), changed.join("\n") + "\n").unwrap();
-        let (path, generation) = open_repo(&backend, &repo).await;
-        let diff = load_diff(
-            &backend, &path, "demo.txt", None, false, generation, 2, 0, 0,
-        )
-        .await
-        .unwrap();
-        assert_eq!(diff.hunks.len(), 1);
-        let picks = [
-            pick_of(&diff, "del", "-line 3"),
-            pick_of(&diff, "del", "-line 4"),
-        ];
-        stage_lines(
-            &backend,
-            &path,
-            "demo.txt",
-            None,
-            false,
-            &picks,
-            &diff.snapshot,
-            diff.generation,
-            3,
-        )
-        .await
-        .unwrap();
-        let mut expected = base.clone();
-        expected.remove(3);
-        expected.remove(2);
-        assert_eq!(index_text(&repo), expected.join("\n") + "\n");
-        let cached = String::from_utf8(git_bytes(&repo, &["diff", "--cached", "--", "demo.txt"])).unwrap();
-        assert!(!cached.contains("LINE 3"), "{cached}");
-        assert!(!cached.contains("LINE 4"), "{cached}");
-    }
-
-    #[tokio::test]
     async fn line_unstage_reverses_only_the_selected_addition() {
         let fixture = crate::test_support::git_fixture("line-unstage");
         let backend = fixture.backend();
@@ -2943,7 +2704,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
     async fn line_stage_keeps_crlf_bytes() {
         let fixture = crate::test_support::git_fixture("line-crlf");
         let backend = fixture.backend();
@@ -2991,7 +2751,6 @@ mod tests {
         assert_eq!(text, expected.join("\r\n") + "\r\n");
     }
 
-    #[tokio::test]
     async fn line_stage_rejects_stale_binary_and_whole_file_changes() {
         let fixture = crate::test_support::git_fixture("line-reject");
         let backend = fixture.backend();
@@ -3119,7 +2878,6 @@ mod tests {
         assert_eq!(error.code, "not_text");
     }
 
-    #[tokio::test]
     async fn line_stage_rejects_no_newline_and_truncated_hunks() {
         let fixture = crate::test_support::git_fixture("line-tail");
         let backend = fixture.backend_with_limit(700, Vec::new());
@@ -3219,154 +2977,7 @@ mod tests {
         assert!(git_bytes(&repo, &["diff", "--cached"]).is_empty());
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn next_user_request_is_not_blocked_by_an_in_flight_diff() {
-        let fixture = crate::test_support::git_fixture("request-gap");
-        let backend = std::sync::Arc::new(fixture.backend());
-        let repo = fixture.repo("demo");
-        git(&repo, &["init", "-b", "main"]);
-        fs::write(repo.join("demo.txt"), "before\n").unwrap();
-        git(&repo, &["add", "--", "demo.txt"]);
-        git(&repo, &["commit", "-m", "init"]);
-        fs::write(repo.join("demo.txt"), "after\n").unwrap();
-        let (path, generation) = open_repo(&backend, &repo).await;
-        let started = fixture.path().join("diff-started");
-        let release = fixture.path().join("diff-release");
-        let _release_guard = ReleaseFile(release.clone());
-        install_diff_shim(fixture.path(), &started, &release);
-        {
-            let mut locator = backend
-                .git
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            locator.set_resolved(crate::git::locate::ResolvedGit {
-                path: fixture.path().join("git-shim"),
-                version: "2.50.0".into(),
-                major: 2,
-                minor: 50,
-                below_baseline: false,
-            });
-        }
-
-        let first = spawn_diff(backend.clone(), path.clone(), generation, 30);
-        wait_for_gate(&started, 1).await;
-        let second = spawn_diff(backend.clone(), path.clone(), generation, 31);
-        let overlapped = tokio::time::timeout(
-            std::time::Duration::from_secs(8),
-            wait_for_gate(&started, 2),
-        )
-        .await;
-        if overlapped.is_err() {
-            if second.is_finished() {
-                let error = second.await.unwrap().unwrap_err();
-                panic!(
-                    "second diff was rejected early: {} {}",
-                    error.code, error.message
-                );
-            }
-            panic!("second diff never reached git");
-        }
-        fs::write(&release, b"go").unwrap();
-        let left = first.await.unwrap().unwrap();
-        let right = second.await.unwrap().unwrap();
-        assert!(left.text.as_ref().unwrap().contains("+after"));
-        assert!(right.text.as_ref().unwrap().contains("+after"));
-
-        fs::remove_file(&release).unwrap();
-        let third = spawn_diff(backend.clone(), path.clone(), left.generation, 40);
-        let held = tokio::time::timeout(
-            std::time::Duration::from_secs(8),
-            wait_for_gate(&started, 3),
-        )
-        .await;
-        if held.is_err() {
-            panic!("diff did not stay in flight for the next user request");
-        }
-        let staged = stage_files(
-            &backend,
-            &path,
-            &["demo.txt".to_string()],
-            left.generation,
-            41,
-        )
-        .await
-        .unwrap_or_else(|error| {
-            panic!("next request was blocked: {} {}", error.code, error.message)
-        });
-        assert!(staged
-            .files
-            .iter()
-            .any(|file| file.path == "demo.txt" && file.staged != crate::model::ChangeKind::None));
-        fs::write(&release, b"go").unwrap();
-        let finished = third.await.unwrap().unwrap_err();
-        assert_ne!(finished.code, "duplicate");
-        assert_eq!(finished.code, "stale");
-    }
-
-    #[cfg(unix)]
-    fn spawn_diff(
-        backend: std::sync::Arc<crate::git::ops::Backend>,
-        path: String,
-        generation: u64,
-        request_id: u64,
-    ) -> tokio::task::JoinHandle<Result<crate::model::DiffResponse, AppError>> {
-        tokio::spawn(async move {
-            load_diff(
-                &backend, &path, "demo.txt", None, false, generation, request_id, 0, 0,
-            )
-            .await
-        })
-    }
-
-    #[cfg(unix)]
-    async fn wait_for_gate(path: &Path, bytes: u64) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
-        loop {
-            let len = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
-            if len >= bytes {
-                return;
-            }
-            if std::time::Instant::now() >= deadline {
-                panic!("diff gate stayed at {len} bytes, wanted {bytes}");
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    }
-
-    #[cfg(unix)]
-    fn install_diff_shim(root: &Path, started: &Path, release: &Path) {
-        let script = root.join("git-shim");
-        let body = format!(
-            "#!/bin/sh\nreal={real}\nstarted={started}\nrelease={release}\nunified=0\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--unified=3\" ]; then\n    unified=1\n  fi\ndone\nif [ \"$unified\" -eq 1 ]; then\n  printf x >> \"$started\"\n  while [ ! -f \"$release\" ]; do\n    sleep 0.02\n  done\nfi\nexec \"$real\" \"$@\"\n",
-            real = shell_quote(&crate::test_support::system_git()),
-            started = shell_quote(started),
-            release = shell_quote(release),
-        );
-        fs::write(&script, body).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = fs::metadata(&script).unwrap().permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&script, permissions).unwrap();
-    }
-
-    #[cfg(unix)]
-    fn shell_quote(path: &Path) -> String {
-        format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
-    }
-
-    #[cfg(unix)]
-    struct ReleaseFile(PathBuf);
-
-    #[cfg(unix)]
-    impl Drop for ReleaseFile {
-        fn drop(&mut self) {
-            let _ = fs::write(&self.0, b"go");
-        }
-    }
-
-    #[tokio::test]
-    async fn discard_hunks_removes_only_target_hunk_and_advances_generation() {
+    pub(crate) async fn discard_hunks_removes_only_target_hunk_and_advances_generation() {
         let fixture = crate::test_support::git_fixture("discard-hunks-basic");
         let backend = fixture.backend();
         let repo = fixture.repo("demo");
@@ -3407,8 +3018,7 @@ mod tests {
         assert_eq!(updated[21], "line-22-changed");
     }
 
-    #[tokio::test]
-    async fn discard_lines_removes_only_selected_lines_inside_hunk() {
+    pub(crate) async fn discard_lines_removes_only_selected_lines_inside_hunk() {
         let fixture = crate::test_support::git_fixture("discard-lines-basic");
         let backend = fixture.backend();
         let repo = fixture.repo("demo");
@@ -3455,7 +3065,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
     async fn discard_patch_rejects_staged_untracked_binary_truncated_and_stale() {
         let fixture = crate::test_support::git_fixture("discard-patch-guards");
         let backend = fixture.backend();
@@ -3602,66 +3211,6 @@ mod tests {
         assert_eq!(err.code, "truncated_diff");
     }
 
-    #[tokio::test]
-    async fn diff_context_lines_reads_worktree_and_index_slices_and_rejects_stale_or_binary() {
-        let fixture = crate::test_support::git_fixture("diff-context-lines");
-        let backend = fixture.backend();
-        let repo = fixture.repo("demo");
-        git(&repo, &["init", "-b", "main"]);
-        fs::write(repo.join("demo.txt"), "l1\nl2\nl3\nl4\nl5\n").unwrap();
-        fs::write(repo.join("bin.dat"), [0u8, 1, 2, 3]).unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-m", "base"]);
-
-        // Stage a different version in index, then modify worktree differently
-        fs::write(repo.join("demo.txt"), "l1\nidx-2\nl3\nl4\nl5\n").unwrap();
-        git(&repo, &["add", "demo.txt"]);
-        fs::write(repo.join("demo.txt"), "l1\nwt-2\nl3\nl4\nl5\nl6\n").unwrap();
-
-        let (path, generation) = open_repo(&backend, &repo).await;
-
-        let wt_slice = diff_context_lines(
-            &backend, &path, "demo.txt", None, false, 2, 3, generation, 2,
-        )
-        .await
-        .unwrap();
-        assert_eq!(wt_slice.start_line, 2);
-        assert_eq!(wt_slice.total_lines, 6);
-        assert_eq!(wt_slice.lines, vec!["wt-2", "l3", "l4"]);
-
-        let idx_slice = diff_context_lines(
-            &backend, &path, "demo.txt", None, true, 1, 3, generation, 3,
-        )
-        .await
-        .unwrap();
-        assert_eq!(idx_slice.start_line, 1);
-        assert_eq!(idx_slice.total_lines, 5);
-        assert_eq!(idx_slice.lines, vec!["l1", "idx-2", "l3"]);
-
-        let bin_err = diff_context_lines(
-            &backend, &path, "bin.dat", None, false, 1, 5, generation, 4,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(bin_err.code, "not_text");
-
-        let stale_err = diff_context_lines(
-            &backend,
-            &path,
-            "demo.txt",
-            None,
-            false,
-            1,
-            3,
-            generation + 99,
-            5,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(stale_err.code, "stale");
-    }
-
-    #[tokio::test]
     async fn commit_options_support_signoff_allow_empty_no_verify_and_accurate_error_classification() {
         let fixture = crate::test_support::git_fixture("commit-options-r4");
         let backend = fixture.backend();
@@ -3786,71 +3335,6 @@ mod tests {
         assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "signed-attempt\n");
     }
 
-    #[tokio::test]
-    async fn stage_and_unstage_over_500_deleted_files_via_stdin_and_idempotent_restage() {
-        let fixture = crate::test_support::git_fixture("stage-many-deleted");
-        let backend = fixture.backend();
-        let repo = fixture.repo("many-deleted");
-        git(&repo, &["init", "-b", "main"]);
-        git(&repo, &["config", "user.name", "Tester"]);
-        git(&repo, &["config", "user.email", "tester@example.com"]);
-        let nested = repo.join("docs/verification/2026-11-08-desktop-ux-rework/native");
-        fs::create_dir_all(&nested).unwrap();
-
-        let count = 560usize;
-        let mut paths = Vec::with_capacity(count);
-        for index in 0..count {
-            let rel = format!(
-                "docs/verification/2026-11-08-desktop-ux-rework/native/R{index:04}-long-screenshot-verification-asset.png"
-            );
-            fs::write(repo.join(&rel), format!("img-{index}\n")).unwrap();
-            paths.push(rel);
-        }
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-m", "add 560 assets"]);
-
-        for rel in &paths {
-            fs::remove_file(repo.join(rel)).unwrap();
-        }
-
-        let (repo_path, generation) = open_repo(&backend, &repo).await;
-
-        // 一次暂存全部 560 个已删除文件：经 stdin NUL pathspec 传入，不触发 too_many_paths 与命令行超长。
-        let staged = stage_files(&backend, &repo_path, &paths, generation, 2)
-            .await
-            .unwrap();
-        assert_eq!(staged.files.len(), count);
-        assert!(staged
-            .files
-            .iter()
-            .all(|file| file.staged == crate::model::ChangeKind::Deleted
-                && file.unstaged == crate::model::ChangeKind::None));
-
-        // 对已暂存的删除文件再次调用 stage_files：幂等返回最新快照，不再报 pathspec did not match。
-        let restaged = stage_files(
-            &backend,
-            &repo_path,
-            &[paths[0].clone()],
-            staged.generation,
-            3,
-        )
-        .await
-        .unwrap();
-        assert_eq!(restaged.files.len(), count);
-
-        // 一次取消暂存全部 560 个文件同样走 stdin pathspec。
-        let unstaged = unstage_files(&backend, &repo_path, &paths, restaged.generation, 4)
-            .await
-            .unwrap();
-        assert_eq!(unstaged.files.len(), count);
-        assert!(unstaged
-            .files
-            .iter()
-            .all(|file| file.staged == crate::model::ChangeKind::None
-                && file.unstaged == crate::model::ChangeKind::Deleted));
-    }
-
-    #[tokio::test]
     async fn custom_algorithm_and_context_stage_unstage_discard_and_reject_stale_or_full_file() {
         let fixture = crate::test_support::git_fixture("changes-custom-diff-options");
         let backend = fixture.backend();

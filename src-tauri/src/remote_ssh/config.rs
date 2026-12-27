@@ -538,11 +538,10 @@ fn program_data() -> Result<PathBuf, AppError> {
 }
 
 #[cfg(all(test, windows))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    #[test]
-    fn native_windows_ssh_defaults_are_frozen_as_absolute_trust_files() {
+    pub(crate) fn native_windows_ssh_defaults_are_frozen_as_absolute_trust_files() {
         let target = SshTarget {
             id: "windows-profile".into(),
             display_name: "Windows OpenSSH".into(),
@@ -579,8 +578,7 @@ mod tests {
         assert!(checked.status.success(), "{:?}", checked.status);
     }
 
-    #[test]
-    fn windows_program_data_token_rejects_paths_outside_the_default_pair() {
+    pub(crate) fn windows_program_data_token_rejects_paths_outside_the_default_pair() {
         for path in [
             r"__PROGRAMDATA__\..\ssh_known_hosts",
             r"__PROGRAMDATA__\ssh\ssh_known_hosts:alternate",

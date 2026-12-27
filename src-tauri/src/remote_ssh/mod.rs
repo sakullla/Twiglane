@@ -844,8 +844,6 @@ fn offer_bytes(context: &Context<'_>, digest: &str) -> Result<Vec<u8>> {
         .map(|artifact| artifact.bytes)
 }
 
-#[cfg(test)]
-mod live;
 #[cfg(all(test, unix))]
 mod tests;
 
@@ -1134,16 +1132,6 @@ pub(crate) struct AgentProbe {
     shell: transport::Shell,
 }
 
-/// 一条已拉起的 v2 会话：传输 + 本次连接的私有目录。
-///
-/// 目录里是冻结配置、known_hosts 副本与一次性 askpass 脚本，必须活到会话结束，
-/// 因此与传输一起持有，不能在使用后提前释放。
-#[cfg(test)]
-pub(crate) struct AgentSession {
-    pub(crate) transport: crate::remote_worktree_transport::AgentTransport,
-    _folder: tempfile::TempDir,
-}
-
 /// 只在测试里指定 ssh 可执行文件与环境；生产一律走 PATH 上的 ssh。
 #[cfg(test)]
 impl RemoteSsh {
@@ -1211,34 +1199,6 @@ pub(crate) async fn probe_agent(
     })
 }
 
-/// 拉起 v2 会话：命令串先核对远端已安装组件的摘要，标准输入输出此后专属于 agent 协议。
-#[cfg(test)]
-pub(crate) async fn open_session(
-    store: &AppStore,
-    ssh: &RemoteSsh,
-    target: &SshTarget,
-    digest: &str,
-) -> Result<AgentSession> {
-    let context = Context::new(store, ssh);
-    let probe = probe_target(&context, target).await?;
-    let snapshot = context.snapshot(target).await?;
-    let folder = Context::private_dir()?;
-    let mut command = context.build(
-        target,
-        &snapshot,
-        folder.path(),
-        &probe.shell.connect(digest, false)?,
-        false,
-        false,
-    )?;
-    let transport = crate::remote_worktree_transport::AgentTransport::spawn_v2(&mut command)
-        .map_err(|_| ssh_unavailable())?;
-    Ok(AgentSession {
-        transport,
-        _folder: folder,
-    })
-}
-
 /// 预备通过原探测验证的同一 SSH 连接，供仓库协议接管三条标准管道。
 pub(crate) async fn prepare_session(
     store: &AppStore,
@@ -1264,21 +1224,5 @@ pub(crate) async fn install_verified_artifact(
     let context = Context::new(store, ssh);
     let command = probe.shell.install(&artifact.sha256, true)?;
     let connection = spawn_connection(&context, target, &command, Some(&probe.peer_revision), probe.host_identity.as_deref()).await?;
-    upload_bytes(connection, &artifact.sha256, &artifact.bytes, progress).await
-}
-
-/// 安装 v2 产物：上传后由远端脚本核对摘要并原子替换，进度按已写入字节回传。
-#[cfg(test)]
-pub(crate) async fn install_artifact(
-    store: &AppStore,
-    ssh: &RemoteSsh,
-    target: &SshTarget,
-    artifact: &AgentArtifact,
-    progress: &(dyn Fn(u64, u64) + Send + Sync),
-) -> Result<()> {
-    let context = Context::new(store, ssh);
-    let probe = probe_target(&context, target).await?;
-    let command = probe.shell.install(&artifact.sha256, false)?;
-    let connection = spawn_connection(&context, target, &command, None, None).await?;
     upload_bytes(connection, &artifact.sha256, &artifact.bytes, progress).await
 }

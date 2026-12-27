@@ -546,11 +546,10 @@ pub(super) fn move_entry(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    #[test]
-    fn late_reparse_target_does_not_redirect_the_edit() {
+    pub(crate) fn late_reparse_target_does_not_redirect_the_edit() {
         let workspace = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(workspace.path()).unwrap();
         let root = base.join("repo");
@@ -589,8 +588,7 @@ mod tests {
         assert_eq!(fs::read(&outside).unwrap(), b"outside\n");
     }
 
-    #[test]
-    fn editing_preserves_the_file_acl_and_named_streams() {
+    pub(crate) fn editing_preserves_the_file_acl_and_named_streams() {
         let workspace = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(workspace.path()).unwrap();
         let boundary = EditBoundary {
@@ -630,8 +628,7 @@ mod tests {
         assert_eq!(fs::read(stream).unwrap(), b"secondary stream");
     }
 
-    #[test]
-    fn publishing_through_the_bound_handle_preserves_a_late_target() {
+    pub(crate) fn publishing_through_the_bound_handle_preserves_a_late_target() {
         let workspace = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(workspace.path()).unwrap();
         let boundary = EditBoundary {
@@ -652,8 +649,7 @@ mod tests {
         assert!(!root.join("staging").exists());
     }
 
-    #[test]
-    fn bound_writes_preserve_targets_and_reject_nested_repositories() {
+    pub(crate) fn bound_writes_preserve_targets_and_reject_nested_repositories() {
         let workspace = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(workspace.path()).unwrap();
         let boundary = EditBoundary {

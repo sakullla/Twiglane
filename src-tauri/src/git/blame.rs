@@ -25,13 +25,6 @@ fn is_oid(text: &str) -> bool {
     (text.len() == 40 || text.len() == 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// 指定版本时只追溯这个提交里的内容（`git blame <oid> -- path`）；版本必须是完整的提交号，
-/// 不接受分支名或表达式，避免把用户输入当成 Git 选项或修订语法。
-#[cfg(test)]
-pub fn blame_command_at(git: &Path, root: &Path, relative: &Path, revision: Option<&str>) -> (PathBuf, Vec<OsString>) {
-    blame_command_with(git, root, relative, revision, BlameOptions::default(), None)
-}
-
 /// 同上，带只读选项：`-w`、`-M -C` 与仓库声明的忽略提交清单（只在文件存在时传入）。
 pub fn blame_command_with(
     git: &Path,
@@ -208,14 +201,6 @@ async fn run_blame(
     ))
 }
 
-/// 解析 `git blame --porcelain`：每一行先是「提交 原行号 现行号 [组行数]」，
-/// 提交第一次出现时跟着它的元数据，最后是以制表符开头的行内容。
-#[cfg(test)]
-pub fn parse_blame_porcelain(bytes: &[u8], path: &str) -> (Vec<BlameCommit>, Vec<BlameRange>, u32) {
-    let (commits, ranges, lines, _) = parse_blame_porcelain_with_text(bytes, path);
-    (commits, ranges, lines)
-}
-
 /// 同上，并按现行号收集每一行的内容（去掉开头的制表符与行尾的 CR）。
 pub fn parse_blame_porcelain_with_text(bytes: &[u8], path: &str) -> (Vec<BlameCommit>, Vec<BlameRange>, u32, Vec<String>) {
     let text = String::from_utf8_lossy(bytes);
@@ -313,7 +298,7 @@ pub fn parse_blame_porcelain_with_text(bytes: &[u8], path: &str) -> (Vec<BlameCo
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::process::Command;
@@ -335,75 +320,7 @@ mod tests {
         assert!(status.success(), "{args:?}");
     }
 
-    #[test]
-    fn porcelain_groups_consecutive_lines_and_reuses_commit_metadata() {
-        let a = "a".repeat(40);
-        let b = "b".repeat(40);
-        let zero = "0".repeat(40);
-        let text = format!(
-            "{a} 1 1 2\nauthor Alice\nauthor-time 100\nsummary first\nfilename f.txt\n\tone\n{a} 2 2\n\ttwo\n\
-             {b} 3 3 1\nauthor Bob\nauthor-time 200\nsummary second\nprevious {a} old.txt\nfilename old.txt\n\tthree\n\
-             {zero} 4 4 1\nauthor Not Committed Yet\nauthor-time 300\nsummary Version of f.txt from f.txt\nfilename f.txt\n\tfour\n\
-             {a} 5 5 1\n\tfive\n"
-        );
-        let (commits, ranges, lines) = parse_blame_porcelain(text.as_bytes(), "f.txt");
-        assert_eq!(lines, 5);
-        assert_eq!(commits.len(), 3);
-        assert_eq!((commits[0].author.as_str(), commits[0].author_time, commits[0].summary.as_str()), ("Alice", 100, "first"));
-        assert_eq!(commits[1].previous_path.as_deref(), Some("old.txt"));
-        assert_eq!(commits[1].previous_oid.as_deref(), Some(a.as_str()));
-        assert_eq!(commits[1].previous_file.as_deref(), Some("old.txt"));
-        assert_eq!(commits[0].previous_oid, None);
-        assert!(commits[2].uncommitted);
-        assert_eq!(commits[2].author, "尚未提交");
-        let spans: Vec<_> = ranges.iter().map(|range| (range.start, range.count, range.commit)).collect();
-        assert_eq!(spans, vec![(1, 2, 0), (3, 1, 1), (4, 1, 2), (5, 1, 0)]);
-    }
-
-    #[test]
-    fn porcelain_with_text_keeps_line_contents_in_final_order() {
-        let a = "a".repeat(40);
-        let text = format!("{a} 1 1 2\nauthor A\nauthor-time 1\nsummary s\nfilename f.txt\n\tone\r\n{a} 2 2\n\t\ttabbed\n");
-        let (_, _, lines, contents) = parse_blame_porcelain_with_text(text.as_bytes(), "f.txt");
-        assert_eq!(lines, 2);
-        assert_eq!(contents, vec!["one".to_string(), "\ttabbed".to_string()]);
-    }
-
-    #[test]
-    fn blame_options_become_read_only_flags_before_the_path_separator() {
-        let options = BlameOptions { ignore_whitespace: true, detect_moves: true, ignore_revs: true };
-        let (_, args) = blame_command_with(
-            Path::new("git"),
-            Path::new("/repo"),
-            Path::new("a.txt"),
-            None,
-            options,
-            Some(Path::new("/repo/.git-blame-ignore-revs")),
-        );
-        let args: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
-        let dash = args.iter().position(|arg| arg == "--").unwrap();
-        for flag in ["-w", "-M", "-C", "--ignore-revs-file"] {
-            let at = args.iter().rposition(|arg| arg == flag).unwrap();
-            assert!(at < dash, "{flag} 必须在 -- 之前");
-        }
-        let file = args.iter().position(|arg| arg == "--ignore-revs-file").unwrap();
-        assert_eq!(args[file + 1], "/repo/.git-blame-ignore-revs");
-        let (_, plain) = blame_command_at(Path::new("git"), Path::new("/repo"), Path::new("a.txt"), None);
-        assert!(!plain.iter().any(|arg| arg == "-w" || arg == "--ignore-revs-file"));
-    }
-
-    #[test]
-    fn blame_at_revision_puts_the_oid_before_the_path_separator() {
-        let oid = "c".repeat(40);
-        let (_, args) = blame_command_at(Path::new("git"), Path::new("/repo"), Path::new("a.txt"), Some(&oid));
-        let args: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
-        let dash = args.iter().position(|arg| arg == "--").unwrap();
-        assert_eq!(args[dash - 1], oid);
-        assert_eq!(args[dash + 1], "a.txt");
-    }
-
-    #[tokio::test]
-    async fn blames_worktree_lines_including_uncommitted_and_reports_untracked() {
+    pub(crate) async fn blames_worktree_lines_including_uncommitted_and_reports_untracked() {
         let fixture = crate::test_support::git_fixture("blame");
         let backend = fixture.backend();
         let repo = fixture.repo("demo");

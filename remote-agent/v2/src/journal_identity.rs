@@ -169,12 +169,13 @@ fn owned_state(_metadata: &fs::Metadata) -> bool {
     true
 }
 
+// 由 tests/protocol.rs 引入本模块后运行；二进制目标自身不跑测试。
 #[cfg(test)]
-mod tests {
+#[allow(dead_code)]
+pub(crate) mod tests {
     use super::*;
 
-    #[test]
-    fn persisted_identity_distinguishes_stores_and_preserves_corruption() {
+    pub(crate) fn persisted_identity_distinguishes_stores_and_preserves_corruption() {
         let root = tempfile::tempdir().unwrap();
         let first = root.path().join("first");
         let second = root.path().join("second");

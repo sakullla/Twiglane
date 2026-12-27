@@ -206,6 +206,10 @@ pub(crate) fn apply_noninteractive(
 ) {
     let overridden = |name: &str| extra_env.iter().any(|(key, _)| key == name);
     command.env("GIT_TERMINAL_PROMPT", "0");
+    // 错误分类按英文提示识别。只换提示语言，不动 LC_ALL，免得改变钩子和外部工具的字符编码。
+    if !overridden("LANGUAGE") {
+        command.env("LANGUAGE", "en");
+    }
     if !overridden("GCM_INTERACTIVE") {
         command.env("GCM_INTERACTIVE", "Never");
     }
@@ -459,6 +463,7 @@ mod tests {
     #[test]
     fn child_processes_are_drained_bounded_and_reaped() {
         crate::test_support::steps![
+            git_messages_stay_english_without_changing_encoding,
             #[cfg(windows)]
             pinned_directory_blocks_target_and_ancestor_renames,
             #[cfg(windows)]
@@ -470,6 +475,24 @@ mod tests {
             async shutdown_kills_a_sleeping_process,
             async crate::git::stream::tests::cancelling_a_job_kills_the_child_process,
         ];
+    }
+
+    fn git_messages_stay_english_without_changing_encoding() {
+        let env_of = |extra: &[(std::ffi::OsString, std::ffi::OsString)], name: &str| {
+            let mut command = Command::new("git");
+            for (key, value) in extra {
+                command.env(key, value);
+            }
+            apply_noninteractive(&mut command, extra);
+            command
+                .as_std()
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value.map(ToOwned::to_owned))
+        };
+        assert_eq!(env_of(&[], "LANGUAGE"), Some("en".into()));
+        assert_eq!(env_of(&[], "LC_ALL"), None, "不改字符编码");
+        assert_eq!(env_of(&[("LANGUAGE".into(), "C".into())], "LANGUAGE"), Some("C".into()));
     }
 
     #[cfg(windows)]

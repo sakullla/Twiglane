@@ -216,8 +216,9 @@
   const invalidSelection = $derived(selected.some((row) => !canSelect(row)));
   const disabledReason = $derived(busy || blockedReason || (invalidSelection ? "请重新核对不可用的位置" : selected.length ? null : "请先勾选仓库"));
   const eligible = $derived(plans.filter((item) => item.state === "ready"));
-  const listStatus = $derived(busy || info || blockedReason || (removed ? removed + " 个位置失效，已取消勾选"
-    : isFiltered ? "显示 " + matches.length + " / 共 " + locations.length : ""));
+  // 批量目标被自动缩减时必须说明。放在最前并与其他原因并存，只有读取进度会暂时替代它。
+  const listNotice = $derived(busy || [removed ? removed + " 个位置失效，已取消勾选" : "", info || blockedReason].filter(Boolean).join(" · "));
+  const listStatus = $derived(listNotice || (isFiltered ? "显示 " + matches.length + " / 共 " + locations.length : ""));
   const footShown = $derived(stage !== "list" || preparing || selected.length > 0);
   const ready = $derived(eligible.filter((item) => !excluded.has(item.location.key)).length);
   const skipped = $derived(plans.filter((item) => item.state === "skipped").length);
@@ -1191,7 +1192,7 @@
     {#if preparing || writing}
       <progress aria-label={busy} value={progress} max={Math.max(1, totalSteps)}></progress>
     {/if}
-    <span role="status" class="foot-status" title={busy || info || blockedReason || undefined}>{stage === "list" ? busy || info || blockedReason || "" : busy || info || (stage === "result"
+    <span role="status" class="foot-status" title={(stage === "list" ? listNotice : busy || info || blockedReason) || undefined}>{stage === "list" ? listNotice : busy || info || (stage === "result"
       ? "成功 " + completed + " · 失败 " + failed.length + " · 待核对 " + uncertain + " · 跳过 " + skipped
       : blockedReason || (stage === "preview" ? plans.length + " 个位置 · " + ready + " 项可执行 · 跳过 " + skipped + (excluded.size ? " · 排除 " + excluded.size : "") + (failed.length ? " · 失败 " + failed.length : "") : ""))}</span>
     {#if preparing}

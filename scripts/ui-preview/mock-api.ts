@@ -1251,7 +1251,10 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       const main = previewParams.has("projects") ? path.endsWith("/twiglane") : index === 0;
       const incoming = previewParams.has("projects") && (path.endsWith("/beta/demo")
         || (previewParams.get("batch") === "many" && path.endsWith("service-04")));
-      const missing = (previewParams.has("projects") ? path.endsWith("service-02") : index === 2) && !linked(path);
+      // 场景可写入 window.__missingRepo，模拟仓库在两次读取之间被移走。
+      const gone = (window as unknown as { __missingRepo?: string }).__missingRepo;
+      const missing = (previewParams.has("projects") ? path.endsWith("service-02") : index === 2) && !linked(path)
+        || !!gone && path.endsWith(gone);
       const stale = mode === "stale" && main;
       return {
         path,

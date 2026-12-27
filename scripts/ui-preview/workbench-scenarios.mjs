@@ -394,6 +394,8 @@ export function workbenchScenarios(clickText) {
       const rows = ".overview .rows";
       const checked = ".overview .location input:checked";
       await d.until("document.querySelectorAll('.overview .location').length === 60", "加载 60 个仓库");
+      // 行先于本机读取出现，读取期间勾选框均为禁用。
+      await present(d, ".overview .location input:enabled", "本机读取后可以勾选");
       await d.click(".overview .location input:enabled");
       await present(d, checked, "已勾选仓库");
       await d.wheel(rows, 940);
@@ -405,6 +407,31 @@ export function workbenchScenarios(clickText) {
       await d.until(`Math.abs(${node(rows)}?.scrollTop - ${top}) < 2 && !${node(checked)}`, "原项目恢复阅读位置且无勾选");
       await reachable(d, "[data-overview-search]");
     }, { viewport: wide, params: "projects=1" }),
+
+    ...[[narrow, "dark"], [wide, "light"]].map(([viewport, theme]) =>
+      scene(`总览部分勾选失效时保留提示与批量操作 ${viewport.width}`, async (d) => {
+        await present(d, ".repo-tab-overview", "总览");
+        await d.click(".repo-tab-overview");
+        await present(d, ".entry[data-project]", "可用项目");
+        if (!await d.evaluate(`!!${node(".entry[data-project][aria-current]")}`)) await d.click(".entry[data-project]");
+        for (const name of ["/work/beta/demo", "service-04"]) {
+          const selector = '.overview .location input[aria-label*="' + name + '"]:enabled';
+          await present(d, selector, name);
+          await d.click(selector);
+        }
+        await d.until(`${node(".overview .foot")}?.innerText.includes("已选 2 个位置")`, "已勾选两项");
+        await d.evaluate('window.__missingRepo = "service-04"; true');
+        await clickText(d, ".overview-head button", "刷新本机");
+        const status = node(".overview .foot-status");
+        await d.until(`${status}?.innerText === "1 个位置失效，已取消勾选" && ${status}.scrollWidth <= ${status}.clientWidth`, "完整显示失效提示");
+        await d.until(`${node(".overview .foot")}.innerText.includes("已选 1 个位置")`, "保留另一项");
+        await d.evaluate(`[...document.querySelectorAll(".overview .foot .btn")].forEach((el, i) => el.setAttribute("data-foot-action", i)); true`);
+        const count = await d.evaluate(`document.querySelectorAll("[data-foot-action]").length`);
+        if (count !== 5) throw new Error("批量栏操作数量不符 " + count);
+        await reachable(d, ...Array.from({ length: count }, (_, i) => `[data-foot-action="${i}"]`));
+        const oneRow = `new Set([...document.querySelectorAll("[data-foot-action]")].map(el => Math.round(el.getBoundingClientRect().top))).size === 1`;
+        await d.until(oneRow, "批量操作仍在一行");
+      }, { viewport, theme, params: "projects=1&batch=many" })),
 
     scene("窄窗快进预览排除目标、搜索跨页改名并核对回执", async (d) => {
       await present(d, ".repo-tab-overview", "总览");

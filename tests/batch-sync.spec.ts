@@ -188,6 +188,57 @@ describe("项目总览与批量同步", () => {
     expect(screen.queryByRole("button", { name: /预览批量/ }), "没有勾选就没有批量操作").toBeNull();
   });
 
+  it.each(["刷新本机", "返回总览"])("%s后只有部分勾选失效时，批量栏播报减少的目标", async (route) => {
+    const gone = { ...status("/two"), missing: true, status: "missing" };
+    const memory: OverviewMemory = {};
+    mock.overview.mockResolvedValue({ items: locations.map((row) => status(row.path!)) });
+    const props = { locations, memory, nextId, currentPath: null, blockedReason: null, onWriting: noop };
+    const view = render(ProjectOverview, props);
+    await waitFor(() => expect(screen.getByLabelText("选择 repo /one")).toHaveProperty("disabled", false));
+    await fireEvent.click(screen.getByLabelText("选择 repo /one"));
+    await fireEvent.click(screen.getByLabelText("选择 repo /two"));
+    if (route === "刷新本机") {
+      mock.overview.mockResolvedValue({ items: [status("/one"), gone, status("/three")] });
+      await click(/刷新本机/);
+    } else {
+      // 离开期间清单已标记来源异常，由挂载时的剔除处理，不依赖随后的读取。
+      view.unmount();
+      render(ProjectOverview, { ...props, locations: locations.map((row) => row.path === "/two" ? { ...row, projectError: "来源失效" } : row) });
+    }
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("1 个位置失效，已取消勾选"));
+    expect(screen.getByRole("button", { name: "已选 1 个位置" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /预览批量获取/ })).toHaveProperty("disabled", false);
+    // 用户重新确认勾选范围后，提示才收起。
+    await fireEvent.click(screen.getByLabelText("选择 repo /three"));
+    expect(screen.getByRole("status").textContent).toBe("");
+  });
+
+  it("失效提示与阻断原因、错误信息并存，读取进度结束后仍在", async () => {
+    mock.overview.mockResolvedValue({ items: locations.map((row) => status(row.path!)) });
+    const props = { locations, nextId, currentPath: null, blockedReason: null, onWriting: noop };
+    const view = render(ProjectOverview, props);
+    await waitFor(() => expect(screen.getByLabelText("选择 repo /one")).toHaveProperty("disabled", false));
+    await fireEvent.click(screen.getByLabelText("选择 repo /one"));
+    await fireEvent.click(screen.getByLabelText("选择 repo /two"));
+    let finish!: (value: { items: WorktreeItem[] }) => void;
+    mock.overview.mockReturnValue(new Promise((resolve) => finish = resolve));
+    await click(/刷新本机/);
+    expect(screen.getByRole("status").textContent).toMatch(/本机/);
+    finish({ items: [status("/one"), { ...status("/two"), missing: true, status: "missing" }, status("/three")] });
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("1 个位置失效，已取消勾选"));
+    await view.rerender({ ...props, blockedReason: "写入忙" });
+    expect(screen.getByRole("status").textContent).toBe("1 个位置失效，已取消勾选 · 写入忙");
+    await view.rerender(props);
+    // 取消预览会留下说明，不能盖住目标已减少的事实。
+    let connect!: (value: BatchSyncSession) => void;
+    mock.connect.mockReturnValue(new Promise((resolve) => connect = resolve));
+    await click(/预览批量获取/);
+    await click(/停止预览/);
+    expect(screen.getByRole("status").textContent).toBe("正在结束当前读取…");
+    connect(session("one"));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("1 个位置失效，已取消勾选 · 已取消预览"));
+  });
+
   it("未核对的 SSH 不自动连接，未读位置不进入全选，本机刷新不覆盖过期记录", async () => {
     const remote = { ...locations[2], projectHostId: "remote", path: "ssh://host/repo" };
     mock.overview.mockResolvedValue({ items: [

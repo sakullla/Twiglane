@@ -1609,7 +1609,22 @@ fn null_device() -> &'static str {
 }
 
 pub(crate) const HISTORY_PAGE_SIZE: u32 = 100;
-pub(crate) const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const EMPTY_TREE_SHA256: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
+
+/// 与 `oid` 同一对象格式的空树。`oid` 是同一仓库里的完整提交标识：SHA-1 为 40 位，SHA-256 为 64 位。
+/// 两种格式的空树标识不同，用错时 Git 会报告找不到对象。
+pub(crate) fn empty_tree_for(oid: &str) -> &'static str {
+    if oid.len() == EMPTY_TREE_SHA256.len() {
+        EMPTY_TREE_SHA256
+    } else {
+        EMPTY_TREE_SHA1
+    }
+}
+
+pub(crate) fn is_empty_tree(oid: &str) -> bool {
+    oid == EMPTY_TREE_SHA1 || oid == EMPTY_TREE_SHA256
+}
 
 fn history_format() -> OsString {
     OsString::from("--pretty=format:%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s%x1e")
@@ -2927,7 +2942,7 @@ pub(crate) fn export_worktree_patch_command(
     (git.to_path_buf(), args)
 }
 
-/// R4：导出任意两个树/提交之间的完整二进制补丁（供储藏 `parent1..oid` 与 `EMPTY_TREE_OID..parent3` 拼接）。
+/// R4：导出任意两个树/提交之间的完整二进制补丁（供储藏 `parent1..oid` 与 `空树..parent3` 拼接）。
 #[allow(dead_code)]
 pub(crate) fn export_tree_diff_patch_command(
     git: &Path,
@@ -3983,12 +3998,12 @@ mod tests {
         let stash_patch = export_tree_diff_patch_command(
             git,
             root,
-            EMPTY_TREE_OID,
+            empty_tree_for("3333333333333333333333333333333333333333"),
             "3333333333333333333333333333333333333333",
         )
         .1;
         assert!(stash_patch.iter().any(|a| a == "--binary"));
         assert!(stash_patch.iter().any(|a| a == "--find-renames"));
-        assert_eq!(stash_patch[stash_patch.len() - 2], EMPTY_TREE_OID);
+        assert_eq!(stash_patch[stash_patch.len() - 2], EMPTY_TREE_SHA1);
     }
 }

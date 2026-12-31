@@ -725,7 +725,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(created.tags.len(), 1);
         assert_eq!(created.tags[0].name, "v1.0.0");
-        assert_eq!(created.tags[0].target_oid.len(), 40);
+        assert!(matches!(created.tags[0].target_oid.len(), 40 | 64));
         assert_eq!(created.tags[0].message, "release");
 
         let bare = fixture.path().join("remote.git");

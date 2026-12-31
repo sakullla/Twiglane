@@ -6,7 +6,7 @@ use crate::error::AppError;
 use crate::command::{
     ancestor_command, apply_patch_command, apply_patch_numstat_command,
     export_tree_diff_patch_command, export_worktree_patch_command, format_patch_single_command,
-    rev_parse_command, EMPTY_TREE_OID,
+    rev_parse_command, empty_tree_for,
 };
 use crate::gate::action_key;
 use crate::ops::{
@@ -1500,7 +1500,7 @@ pub async fn export_patch(
             let mut untracked_count: u32 = 0;
             if let Some(untracked_oid) = parent3 {
                 let (u_prog, u_args) =
-                    export_tree_diff_patch_command(&git.path, &root, EMPTY_TREE_OID, &untracked_oid);
+                    export_tree_diff_patch_command(&git.path, &root, empty_tree_for(&untracked_oid), &untracked_oid);
                 let untracked = backend
                     .scheduler
                     .execute(GitJob {

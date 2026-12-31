@@ -1392,8 +1392,8 @@ mod tests {
         let remote_value = || git_out(&bare, &["rev-parse", "refs/tags/v1"], None);
 
         // 期望值过时：拒绝覆盖，远程保持原样。
-        let stale = "0123456789abcdef0123456789abcdef01234567";
-        let error = tag_push_force(&backend, &path, "origin", "v1", Some(stale), moved.generation, 4, None)
+        let stale = "0123456789abcdef".repeat(4)[..first.len()].to_string();
+        let error = tag_push_force(&backend, &path, "origin", "v1", Some(&stale), moved.generation, 4, None)
             .await
             .unwrap_err();
         assert_eq!(error.code, "lease_rejected");

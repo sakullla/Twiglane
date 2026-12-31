@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use crate::error::AppError;
-use crate::command::EMPTY_TREE_OID;
+use crate::command::{empty_tree_for, is_empty_tree};
 use crate::ops::{git_failure, repo_key, require_git, run_git, Backend};
 use crate::patch::{apply_commit_numstat, numstat_map, parse_numstat_list};
 use crate::runner::ProcessOutput;
@@ -321,7 +321,7 @@ async fn apply_page_sizes(
     use crate::sizes::{object_sizes, tree_name};
     let mut names = Vec::new();
     for file in files.iter().filter(|file| file.binary) {
-        if base != EMPTY_TREE_OID {
+        if !is_empty_tree(base) {
             names.push(tree_name(base, file.original_path.as_deref().unwrap_or(&file.path)));
         }
         names.push(tree_name(head, &file.path));
@@ -368,7 +368,7 @@ pub async fn compare_files_page(
     };
     job.check()?;
     // 没有起点时显式和空树比。
-    let compare_base = base_oid.clone().unwrap_or_else(|| EMPTY_TREE_OID.to_string());
+    let compare_base = base_oid.clone().unwrap_or_else(|| empty_tree_for(&head_oid).to_string());
     let offset_u64 = u64::from(offset);
     let limit_u64 = u64::from(limit);
     let pass = |rename_detection: bool, stop: bool| {

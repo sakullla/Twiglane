@@ -17,7 +17,7 @@ use crate::command::{
     show_current_branch_command, stash_apply_command,
     stash_branch_command, stash_drop_command, stash_list_command, stash_push_options_command,
     status_command, switch_command, task_diff_command, unpushed_tips_command,
-    verify_branch_ref_command, verify_local_branch_command, HistoryLog, EMPTY_TREE_OID,
+    verify_branch_ref_command, verify_local_branch_command, HistoryLog, empty_tree_for, is_empty_tree,
     HISTORY_PAGE_SIZE, LINE_HISTORY_MARKER,
 };
 use crate::gate::action_key;
@@ -1612,19 +1612,19 @@ pub async fn compare_file_diff_with_options(
     algorithm: DiffAlgorithm,
 ) -> Result<crate::model::DiffResponse, AppError> {
     let root = repo_root(path)?;
+    let head = validate_oid(head)?;
     // 空起点按空树比较：历史多选的最早一个是首个提交时没有父提交。
     let base = if base.trim().is_empty() {
-        EMPTY_TREE_OID.to_string()
+        empty_tree_for(&head).to_string()
     } else {
         validate_oid(base)?
     };
-    let head = validate_oid(head)?;
     let requested = safe_relative(relative)?;
     let git = require_git(backend).await?;
     // 先确认两个提交都存在：同时作为本次读取的 generation 校验。
     let generation =
         verify_commit_exists(backend, &root, &git.path, &head, generation, request_id).await?;
-    let generation = if base == EMPTY_TREE_OID {
+    let generation = if is_empty_tree(&base) {
         generation
     } else {
         verify_commit_exists(
@@ -1672,11 +1672,11 @@ pub async fn compare_files(
         None => None,
     };
     // 没有起点时显式和空树比：`diff-tree --root` 对非根提交比的是它自己的父提交。
-    let compare_base = base.clone().unwrap_or_else(|| EMPTY_TREE_OID.to_string());
+    let compare_base = base.clone().unwrap_or_else(|| empty_tree_for(&head).to_string());
     let git = require_git(backend).await?;
     let generation =
         verify_commit_exists(backend, &root, &git.path, &head, generation, request_id).await?;
-    let generation = if compare_base == EMPTY_TREE_OID {
+    let generation = if is_empty_tree(&compare_base) {
         generation
     } else {
         verify_commit_exists(
@@ -2028,7 +2028,7 @@ async fn diff_file_between(
             "这个提交没有该文件的变化，未修改仓库。",
         ));
     };
-    let parent_oid = selected.as_deref().unwrap_or(EMPTY_TREE_OID);
+    let parent_oid = selected.as_deref().unwrap_or_else(|| empty_tree_for(&oid));
     let paths = diff_paths(file, requested)?;
     let (program, args) =
         commit_diff_command(git, root, parent_oid, &oid, &paths, context, as_text, algorithm);
@@ -2119,7 +2119,7 @@ async fn diff_file_between(
     if preview_wanted {
         // 提交文件状态是 "added"/"deleted"/"renamed" 这样的名称（见 parse_name_status）；
         // 新增与空树对比没有旧版本侧，删除没有新版本侧，绝不伪造不存在的一侧来源。
-        let old = if file.status == "added" || selected.as_deref() == Some(EMPTY_TREE_OID) {
+        let old = if file.status == "added" || selected.as_deref().is_some_and(is_empty_tree) {
             None
         } else {
             selected.as_ref().map(|revision| crate::preview::PreviewSource {
@@ -2140,7 +2140,7 @@ async fn diff_file_between(
     if crate::document::is_markdown(relative) || file.original_path.as_deref().is_some_and(crate::document::is_markdown) {
         // 提交文件状态是 "added"/"deleted"/"renamed" 这样的名称（见 parse_name_status），
         // 不是 diff 首字母；新增没有父提交侧，删除没有提交侧，都不提供正文来源。
-        let old = if file.status == "added" || selected.as_deref() == Some(EMPTY_TREE_OID) {
+        let old = if file.status == "added" || selected.as_deref().is_some_and(is_empty_tree) {
             None
         } else {
             selected.map(|revision| crate::preview::PreviewSource {
@@ -2568,7 +2568,7 @@ pub async fn stash_detail(
         .parents
         .first()
         .map(String::as_str)
-        .unwrap_or(EMPTY_TREE_OID);
+        .unwrap_or_else(|| empty_tree_for(&oid));
     let (tracked_files, mut generation) = load_commit_files(
         backend,
         &root,
@@ -2588,7 +2588,7 @@ pub async fn stash_detail(
             &root,
             &git.path,
             untracked_oid,
-            Some(EMPTY_TREE_OID),
+            Some(empty_tree_for(untracked_oid)),
             generation,
         )
         .await?;
@@ -2673,7 +2673,7 @@ pub(crate) async fn resolve_stash_parents(
         .parents
         .first()
         .cloned()
-        .unwrap_or_else(|| EMPTY_TREE_OID.to_string());
+        .unwrap_or_else(|| empty_tree_for(&oid).to_string());
     let parent3 = commit.parents.get(2).cloned();
     Ok((oid, parent1, parent3, generation))
 }
@@ -3031,7 +3031,7 @@ async fn stash_restore_file_in_guard(
         .parents
         .first()
         .cloned()
-        .unwrap_or_else(|| EMPTY_TREE_OID.to_string());
+        .unwrap_or_else(|| empty_tree_for(oid).to_string());
     let parent3 = commit.parents.get(2).cloned();
     let (source_entry, parent_entry) = if untracked {
         let Some(untracked_oid) = parent3 else {
@@ -3249,12 +3249,13 @@ pub async fn stash_file_diff_with_options(
                 "这条临时保存没有包含未跟踪文件，未修改仓库。",
             ));
         };
+        let empty_tree = empty_tree_for(&untracked_oid).to_string();
         diff_file_between(
             backend,
             &root,
             &git.path,
             untracked_oid,
-            Some(EMPTY_TREE_OID.to_string()),
+            Some(empty_tree),
             relative,
             &requested,
             generation,
@@ -3270,7 +3271,7 @@ pub async fn stash_file_diff_with_options(
             .parents
             .first()
             .cloned()
-            .unwrap_or_else(|| EMPTY_TREE_OID.to_string());
+            .unwrap_or_else(|| empty_tree_for(&oid).to_string());
         diff_file_between(
             backend,
             &root,
@@ -4131,7 +4132,7 @@ async fn load_commit_files(
         ));
     }
     let mut parsed = parse_name_status(&output.stdout)?;
-    let parent_oid = parent.unwrap_or(EMPTY_TREE_OID);
+    let parent_oid = parent.unwrap_or_else(|| empty_tree_for(oid));
     if let Ok((stats, stats_generation)) = read_output(
         backend,
         root,
@@ -6529,7 +6530,79 @@ pub(crate) mod tests {
             async pop_stash_deletes_on_clean_apply_and_keeps_on_conflict,
             async stash_options_support_partial_literal_staged_keep_index_and_stash_branch,
             async stash_branch_refuses_dirty_overlapping_worktree_untracked_collision_and_in_progress_op,
+            async root_commits_stashes_and_full_oid_starts_work_in_both_object_formats,
         ];
+    }
+
+    /// 空树标识与完整哈希长度随对象格式变化：同一组操作在 SHA-1 与 SHA-256 仓库里结果必须相同。
+    async fn root_commits_stashes_and_full_oid_starts_work_in_both_object_formats() {
+        for (format, width) in [("sha1", 40), ("sha256", 64)] {
+            let fixture = crate::test_support::git_fixture("object-format");
+            let repo = fixture.repo("demo");
+            git(&repo, &["init", "-b", "main", &format!("--object-format={format}")]);
+            fs::write(repo.join("file.txt"), "one\ntwo\n").unwrap();
+            git(&repo, &["add", "."]);
+            git(&repo, &["commit", "-m", "root"]);
+            let root_oid = git_text(&repo, &["rev-parse", "HEAD"]);
+            assert_eq!(root_oid.len(), width);
+            let backend = fixture.backend();
+            let opened = crate::ops::open_repository(&backend, &repo.to_string_lossy(), 1).await.unwrap();
+            let path = opened.summary.path.clone();
+            let now = || backend.scheduler.current_generation(&path);
+
+            // 首个提交与空起点对比。
+            let detail = commit_detail(&backend, &path, &root_oid, None, now(), 2).await.unwrap();
+            assert_eq!((detail.files.len(), detail.files[0].additions), (1, Some(2)), "{format}");
+            let diff = commit_file_diff(&backend, &path, &root_oid, None, "file.txt", now(), 3, 0, 100, 3, false)
+                .await
+                .unwrap();
+            assert_eq!(diff.additions, 2);
+            let listed = compare_files(&backend, &path, None, &root_oid, now(), 4).await.unwrap();
+            assert_eq!((listed.files.len(), listed.files[0].additions), (1, Some(2)));
+            let page = crate::range_files::compare_files_page(&backend, &path, None, &root_oid, 0, 10, None, now(), 5)
+                .await
+                .unwrap();
+            assert_eq!((page.total, page.files[0].additions), (1, Some(2)));
+            let compared = compare_file_diff(&backend, &path, "", &root_oid, "file.txt", now(), 6, 0, 100, 3)
+                .await
+                .unwrap();
+            assert_eq!(compared.additions, 2);
+
+            // 完整哈希作为分支与工作区起点；格式正确但不存在的哈希不留下分支。
+            crate::sync::create_branch_from(&backend, &path, "from-oid", &root_oid, false, now(), 7).await.unwrap();
+            assert_eq!(git_text(&repo, &["rev-parse", "from-oid"]), root_oid);
+            let parent = repo.parent().unwrap();
+            crate::sync::create_worktree(
+                &backend, &path, "wt-oid", &root_oid, &parent.to_string_lossy(), "wt-oid", now(), 8,
+            )
+            .await
+            .unwrap();
+            assert_eq!(git_text(&parent.join("wt-oid"), &["rev-parse", "HEAD"]), root_oid);
+            let missing = "d".repeat(width);
+            assert!(crate::sync::create_branch_from(&backend, &path, "nope", &missing, false, now(), 9).await.is_err());
+            assert_eq!(git_text(&repo, &["branch", "--list", "nope"]), "");
+
+            // 含未跟踪文件的储藏：详情、差异、导出并在干净工作区应用。
+            fs::write(repo.join("file.txt"), "one\nchanged\n").unwrap();
+            fs::write(repo.join("new.txt"), "hello\n").unwrap();
+            let saved = save_stash(&backend, &path, true, "wip", now(), 10).await.unwrap();
+            let stash = stash_detail(&backend, &path, &saved.oid, now(), 11).await.unwrap();
+            let mut files: Vec<_> = stash.files.iter().map(|file| (file.path.as_str(), file.untracked, file.additions)).collect();
+            files.sort();
+            assert_eq!(files, [("file.txt", false, Some(1)), ("new.txt", true, Some(1))]);
+            let untracked = stash_file_diff(&backend, &path, &saved.oid, "new.txt", None, true, now(), 12, 0, 100)
+                .await
+                .unwrap();
+            assert_eq!(untracked.additions, 1);
+            let source = crate::model::PatchExportSource::Stash { oid: saved.oid.clone() };
+            let exported = crate::patch::export_patch(&backend, &path, &source, now(), 13).await.unwrap();
+            assert_eq!((exported.file_count, exported.untracked_count), (2, Some(1)));
+            let patch = fixture.path().join("stash.patch");
+            fs::write(&patch, &exported.patch_text).unwrap();
+            git(&repo, &["apply", &patch.to_string_lossy()]);
+            assert_eq!(fs::read_to_string(repo.join("file.txt")).unwrap().replace("\r\n", "\n"), "one\nchanged\n");
+            assert_eq!(fs::read_to_string(repo.join("new.txt")).unwrap().replace("\r\n", "\n"), "hello\n");
+        }
     }
 
     async fn stash_declares_scope_keeps_records_and_checks_identity() {

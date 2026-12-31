@@ -1904,13 +1904,13 @@ fn validate_worktree_directory(directory: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// 起点：已知分支名原样使用；否则必须是 7–40 位十六进制提交标识。
+/// 起点：已知分支名原样使用；否则必须是 7 位至完整长度的十六进制提交标识（SHA-1 为 40 位，SHA-256 为 64 位）。
 fn validate_start_point(state: &BranchState, start: &str) -> Result<String, AppError> {
     let start = start.trim();
     if state.branches.iter().any(|branch| branch.name == start) {
         return Ok(start.to_string());
     }
-    let hex = start.len() >= 7 && start.len() <= 40 && start.chars().all(|c| c.is_ascii_hexdigit());
+    let hex = (7..=64).contains(&start.len()) && start.chars().all(|c| c.is_ascii_hexdigit());
     if hex {
         return Ok(start.to_ascii_lowercase());
     }
@@ -7335,7 +7335,8 @@ pub(crate) mod tests {
         git(&sup, &["init", "-b", "main"]);
         fs::write(sup.join(".gitmodules"), format!("[submodule \"lib\"]\n\tpath = lib\n\turl = http://127.0.0.1:{port}/lib.git\n")).unwrap();
         git(&sup, &["add", "--", ".gitmodules"]);
-        git(&sup, &["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,lib"]);
+        let width = if git_text(&sup, &["rev-parse", "--show-object-format"]) == "sha256" { 64 } else { 40 };
+        git(&sup, &["update-index", "--add", "--cacheinfo", &format!("160000,{},lib", "1".repeat(width))]);
         git(&sup, &["commit", "-m", "lib"]);
         let opened = add_repository(&backend, &repo_key(&sup), 1).await.unwrap();
         let path = opened.summary.path.clone();
@@ -7534,6 +7535,10 @@ pub(crate) mod start_point_tests {
             "origin/main"
         );
         assert_eq!(validate_start_point(&known, "ABCDEF1").unwrap(), "abcdef1");
+        for full in ["a".repeat(40), "b".repeat(64)] {
+            assert_eq!(validate_start_point(&known, &full).unwrap(), full);
+        }
+        assert_eq!(validate_start_point(&known, &"c".repeat(65)).unwrap_err().code, "branch_start_invalid");
         for bad in [
             "--orphan",
             "HEAD~1",

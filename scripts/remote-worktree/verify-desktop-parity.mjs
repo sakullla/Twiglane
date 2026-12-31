@@ -33,7 +33,6 @@ const platforms = ["linux", "macos", "windows"];
 const remoteTargets = [
   { platform: "linux", architecture: "x86_64" },
   { platform: "linux", architecture: "aarch64" },
-  { platform: "macos", architecture: "x86_64" },
   { platform: "macos", architecture: "aarch64" },
   { platform: "windows", architecture: "x86_64" },
 ];

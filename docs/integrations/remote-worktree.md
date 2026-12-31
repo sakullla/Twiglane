@@ -138,7 +138,7 @@ v2 产物是原生二进制，必须按目标 `system`/`architecture` 选择，�
 ```
 
 - 探测得到目标 `uname -s`/`uname -m` 后归一化（`amd64`/`x86_64`、`arm64`/`aarch64`），
-  只接受 Linux 与 macOS 的这两种架构。没有匹配项时返回 `agent_artifact_unavailable`，
+  只接受 Linux 的这两种架构、macOS 的 `aarch64` 和 Windows 的 `x86_64`。没有匹配项时返回 `agent_artifact_unavailable`，
   **在任何远端写入之前**失败，不下载也不本机编译替代品。
 - 清单缺失或格式无效返回 `agent_artifact_manifest`；产物摘要与清单不一致返回
   `agent_digest_mismatch`；签名为空返回 `agent_artifact_signature`。

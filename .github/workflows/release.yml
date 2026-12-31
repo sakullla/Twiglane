@@ -75,7 +75,7 @@ jobs:
             });
             const params = { ...context.repo, tag_name: tag, target_commitish: sha,
               name: `Twiglane ${tag}`, draft: true, prerelease: false,
-              body: `${notes.body}\n\nWindows x64: NSIS 安装包；macOS Apple Silicon: DMG；Linux x64: deb/AppImage。\n\n各安装包内置 Linux 和 macOS 的 x86_64、ARM64，以及 Windows x64 的已签名远端 Git 组件。\n\n测试分发：Windows 未签名；macOS 使用固定自签证书，未经过 Apple 公证。需要系统 Git；Windows 缺少 WebView2 时安装器会联网下载。` };
+              body: `${notes.body}\n\nWindows x64: NSIS 安装包；macOS Apple Silicon: DMG；Linux x64: deb/AppImage。\n\n各安装包内置 Linux x86_64 与 ARM64、macOS Apple Silicon，以及 Windows x64 的已签名远端 Git 组件。\n\n测试分发：Windows 未签名；macOS 使用固定自签证书，未经过 Apple 公证。需要系统 Git；Windows 缺少 WebView2 时安装器会联网下载。` };
             const { data: release } = existing
               ? await github.rest.repos.updateRelease({ ...params, release_id: existing.id })
               : await github.rest.repos.createRelease(params);
@@ -100,11 +100,6 @@ jobs:
             folder: Linux-aarch64
             system: linux
             arch: aarch64
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            folder: macOS-x86_64
-            system: macos
-            arch: x86_64
           - os: macos-15
             target: aarch64-apple-darwin
             folder: macOS-aarch64
@@ -193,7 +188,7 @@ jobs:
           agent_dir=src-tauri/agent-v2
           version=$(sed -nE 's/^version = "([^"]+)"$/\1/p' remote-agent/v2/Cargo.toml)
           pubkey=$(node -p "Buffer.from(require('./src-tauri/tauri.conf.json').plugins.updater.pubkey, 'base64').toString().trim().split('\n').at(-1)")
-          for agent in "$agent_dir"/{Linux-x86_64,Linux-aarch64,macOS-x86_64,macOS-aarch64}/twiglane-agent-v2 "$agent_dir"/Windows-x86_64/twiglane-agent-v2.exe; do
+          for agent in "$agent_dir"/{Linux-x86_64,Linux-aarch64,macOS-aarch64}/twiglane-agent-v2 "$agent_dir"/Windows-x86_64/twiglane-agent-v2.exe; do
             digest=$(sha256sum "$agent" | cut -d' ' -f1)
             statement="$RUNNER_TEMP/twiglane-agent-v2-digest.txt"
             printf 'twiglane-agent-v2 sha256:%s\n' "$digest" > "$statement"
@@ -205,11 +200,10 @@ jobs:
             minisign -Vm "$statement" -P "$pubkey" -x "$RUNNER_TEMP/twiglane-agent-v2.minisig"
             mv "$statement.sig" "$agent.digest.sig"
           done
-          for agent in "$agent_dir"/{macOS-x86_64,macOS-aarch64}/twiglane-agent-v2; do
-            gzip -n -- "$agent"
-            mv "$agent.sig" "$agent.gz.sig"
-            mv "$agent.digest.sig" "$agent.gz.digest.sig"
-          done
+          mac_agent="$agent_dir/macOS-aarch64/twiglane-agent-v2"
+          gzip -n -- "$mac_agent"
+          mv "$mac_agent.sig" "$mac_agent.gz.sig"
+          mv "$mac_agent.digest.sig" "$mac_agent.gz.digest.sig"
           node scripts/remote-worktree/agent-v2-manifest.mjs --write "$agent_dir" --version "$version" --require-all
           node scripts/remote-worktree/agent-v2-manifest.mjs --check "$agent_dir" --version "$version" --require-all
       - uses: actions/upload-artifact@v7

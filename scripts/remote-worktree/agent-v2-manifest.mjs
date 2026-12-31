@@ -18,7 +18,6 @@ const SIGNATURE = /^[A-Za-z0-9+/]+={0,2}$/;
 const TARGETS = [
   ["Linux-x86_64", "Linux", "x86_64"],
   ["Linux-aarch64", "Linux", "aarch64"],
-  ["macOS-x86_64", "macOS", "x86_64"],
   ["macOS-aarch64", "macOS", "aarch64"],
   ["Windows-x86_64", "Windows", "x86_64"],
 ];

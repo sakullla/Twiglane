@@ -84,7 +84,7 @@ pub(crate) fn normalize(system: &str, architecture: &str) -> Option<(String, Str
         _ => return None,
     };
     let architecture = match architecture.trim().to_ascii_lowercase().as_str() {
-        "x86_64" | "amd64" | "x64" => "x86_64",
+        "x86_64" | "amd64" | "x64" if system != "macos" => "x86_64",
         "aarch64" | "arm64" if system != "windows" => "aarch64",
         _ => return None,
     };
@@ -105,7 +105,7 @@ pub(crate) fn select(dir: &Path, system: &str, architecture: &str) -> Result<Art
     let Some((system, architecture)) = normalize(system, architecture) else {
         return Err(AppError::new(
             "agent_artifact_unavailable",
-            format!("不支持远端目标 {system}/{architecture}：支持 Linux、macOS 的 x86_64/aarch64 和 Windows x64。"),
+            format!("不支持远端目标 {system}/{architecture}：支持 Linux x86_64/aarch64、macOS Apple 芯片和 Windows x64。"),
         ));
     };
     let manifest = load_manifest(dir)?;
@@ -299,6 +299,10 @@ pub(crate) mod tests {
             select(dir.path(), "Darwin", "arm64").unwrap_err().code,
             "agent_digest_mismatch"
         );
+        // Intel Mac 不再提供远端组件，在读取清单和上传之前就说明不支持。
+        let intel = select(dir.path(), "Darwin", "x86_64").unwrap_err();
+        assert_eq!(intel.code, "agent_artifact_unavailable");
+        assert!(intel.message.contains("不支持远端目标 Darwin/x86_64"));
     }
 
     pub(crate) fn selects_the_artifact_for_the_probed_target_only() {
